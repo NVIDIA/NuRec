@@ -703,9 +703,13 @@ cc_library(
 
 # slang. A custom build (v2026.4 + PR #11040 + prelude bf16 fix): the only slang
 # that both compiles collector (broken on 2026.9+) and supports bf16 torch-binding.
+# Both archives are patched at fetch time: TensorView's byte offsets were 32-bit
+# products (deps/slang/tensorview-64bit-offsets.patch).
 http_archive(
     name = "slang_x86_64",
     build_file = "//deps/slang:slang.BUILD",
+    patch_strip = 1,
+    patches = ["//deps/slang:tensorview-64bit-offsets.patch"],
     sha256 = "d0a0540d24d7d2b3ef13d5a9ddb0397c7d1e882cefd13b43c70591d4d6a4071f",
     urls = ["file:///opt/nvidia/nurec-build-deps/archives/slang-2026.4-pr11040-linux-x86_64.tar.gz"],
 )
@@ -713,6 +717,8 @@ http_archive(
 http_archive(
     name = "slang_aarch64",
     build_file = "//deps/slang:slang.BUILD",
+    patch_strip = 1,
+    patches = ["//deps/slang:tensorview-64bit-offsets.patch"],
     sha256 = "d29268d1f62b3677c2b86729ab2baa43c07ec57ac16c5ec7eaa389ac3ff91082",
     urls = ["file:///opt/nvidia/nurec-build-deps/archives/slang-2026.4-pr11040-linux-aarch64.tar.gz"],
 )

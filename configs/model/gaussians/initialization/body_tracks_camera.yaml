@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+defaults:
+  - camera_dynamic_tracks
+  - _body_tracks_base
+  - _self_
+
+body_fallback_initializer: camera-dynamic-tracks

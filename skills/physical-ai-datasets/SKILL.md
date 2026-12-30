@@ -6,11 +6,10 @@ description: >-
   intelligence, manipulation, or neural-reconstruction workflows.
   Catalog of the NVIDIA `PhysicalAI-` datasets on Hugging Face as of the
   2026-04 snapshot — not guaranteed exhaustive; check the org listing for
-  anything newer. Organised by domain (AV, Robotics-Manipulation,
-  Robotics-GR00T, Robotics-mindmap, Robotics-NuRec, Spatial
+  anything newer. Organised by domain (AV, Robotics-NuRec, Spatial
   Intelligence, Grasping, Healthcare, Sim-Ready, Material properties),
   with per-dataset size, format, gating, license, and the downstream
-  companion skill (`ncore`, `nurec`, `asset-harvester`, `harmonizer`) or
+  companion skill (`ncore-data-conversion`, `nurec`, `asset-harvester`, `harmonizer`) or
   upstream tool (Isaac Sim, CARLA, Isaac-GR00T, Cosmos-*) that
   consumes it. Do NOT use as a runtime — it routes you elsewhere.
   Trigger keywords: nvidia physical ai dataset, PhysicalAI- dataset,
@@ -62,8 +61,8 @@ Help the agent find, evaluate, and download an NVIDIA `PhysicalAI-*`
 dataset on Hugging Face that fits the user's downstream task —
 autonomous-vehicle reconstruction, robotics manipulation, GR00T
 post-training, spatial-intelligence research, grasping, or sim-ready
-content — and then hand off to the companion skill (`ncore`, `nurec`,
-`asset-harvester`, `harmonizer`) or upstream NVIDIA tool that
+content — and then hand off to the companion skill ([`ncore-data-conversion`](https://github.com/NVIDIA/ncore/blob/main/skills/ncore-data-conversion/SKILL.md), [`nurec`](../nurec/SKILL.md),
+[`asset-harvester`](https://github.com/NVIDIA/asset-harvester/blob/main/skills/asset-harvester/SKILL.md), [`harmonizer`](https://github.com/NVIDIA/harmonizer/blob/main/skills/harmonizer/SKILL.md)) or upstream NVIDIA tool that
 actually consumes it.
 
 **Use this skill when:** the user asks "is there an NVIDIA dataset
@@ -102,9 +101,9 @@ Every recommendation, including robotics/manipulation datasets, must state:
 
 Verify a companion skill is installed before routing to it; otherwise link to
 the upstream tool's actual documentation. For a Physical AI AV benchmark on a
-new Brev instance, prefer `physical-ai-av-benchmark` when installed. For raw
+new Brev instance, prefer [`physical-ai-av-benchmark`](../physical-ai-av-benchmark/SKILL.md) when installed. For raw
 Physical AI AV reconstruction on an existing host, use the source-built workflow
-documented by `nurec`; for pretrained scene USDZ files, use its direct rendering
+documented by [`nurec`](../nurec/SKILL.md); for pretrained scene USDZ files, use its direct rendering
 workflow.
 
 ## Prerequisites
@@ -114,10 +113,10 @@ workflow.
 - **Only for the gated minority** (the `PhysicalAI-Autonomous-Vehicles*`
   family in particular):
 
-  - a HuggingFace account with that dataset's card **opened in a browser at
-    least once** and its gating checkbox accepted;
-  - a HuggingFace user access token exported as `HF_TOKEN` (create at
-    <https://huggingface.co/settings/tokens>).
+  - the user opens that dataset card in their own browser and accepts
+    its gating checkbox;
+  - the user signs in with Hugging Face's own login flow, in their own
+    shell. This file does not read, export, or handle a credential.
 
   Check the dataset's own Gating row before assuming either is required.
 
@@ -127,26 +126,19 @@ workflow.
 
 ### Verifying secrets safely
 
-**Always check token presence with `hf auth whoami` or a length-only
-shell test; never write ad-hoc bash that interpolates `HF_TOKEN`
-values.** The common one-liner
+Check token presence with `hf auth whoami` or a length-only shell
+test:
 
 ```bash
-# BAD — leaks the secret to the terminal when the variable is set
-echo "HF_TOKEN: ${HF_TOKEN:+yes}${HF_TOKEN:-no}"
+hf auth whoami
 ```
 
-prints `yes<token-value>` whenever `HF_TOKEN` is set, because
-`${VAR:-no}` only falls back to "no" when `VAR` is empty — when set
-it expands to `$VAR`. Use one of these instead:
-
-```bash
-hf auth whoami                              # confirms the token without echoing it
-test -n "$HF_TOKEN" && echo "HF_TOKEN: set (${#HF_TOKEN} chars)" || echo "HF_TOKEN: missing"
-```
-
-Rotate any token you suspect was echoed at
-<https://huggingface.co/settings/tokens>.
+Never write a command that interpolates the token into output.
+A common fallback form looks unset-safe but expands to the token
+value when the variable is set, so the terminal and the agent context
+both receive the credential. If that happens, the user revokes that
+token and creates a new read-only one in their own browser, then
+exports it only in their own shell. Public datasets need no token.
 
 ## Table of Contents
 
@@ -277,7 +269,7 @@ downloading.
 Always use this recipe (or a derivative of it) when the user asks to
 download raw clips from `PhysicalAI-Autonomous-Vehicles`. The
 `hyperion_8.1` filter is the **default**; it matches every downstream
-skill (`ncore`, `nurec`, `asset-harvester`, `harmonizer`).
+skill ([`ncore-data-conversion`](https://github.com/NVIDIA/ncore/blob/main/skills/ncore-data-conversion/SKILL.md), [`nurec`](../nurec/SKILL.md), [`asset-harvester`](https://github.com/NVIDIA/asset-harvester/blob/main/skills/asset-harvester/SKILL.md), [`harmonizer`](https://github.com/NVIDIA/harmonizer/blob/main/skills/harmonizer/SKILL.md)).
 
 When to **skip** the platform filter:
 
@@ -385,7 +377,7 @@ The flagship real-world AV dataset.
 | Toolkit        | `pip install physical_ai_av` — direct filtered downloads + format docs. **Default to filtering `metadata['data_collection']['platform_class'] == 'hyperion_8.1'` before any bulk pull** (see [Filtered AV download recipe](#filtered-av-download-recipe)); only skip the filter on explicit user request or when downloading a specific clip UUID. |
 | Versions       | 26.03 (current; offline-optimized features for 97 % of clips), 25.10 (initial)                                                                                                                                                                                                                                                                     |
 | Subset preview | 41k clips searchable on [Cosmos Dataset Search](https://build.nvidia.com/nvidia/cosmos-dataset-search)                                                                                                                                                                                                                                             |
-| Use with       | `ncore` (convert raw clips to NCore V4), `asset-harvester` (extract per-object Gaussian assets). NuRec workflows are only validated for `platform_class == hyperion_8.1`. Other sim/training tools: `NVlabs/alpamayo-1.5`, `NVlabs/alpasim`, CARLA.                                                                                                |
+| Use with       | `ncore-data-conversion` (convert raw clips to NCore V4), `asset-harvester` (extract per-object Gaussian assets). NuRec workflows are only validated for `platform_class == hyperion_8.1`. Other sim/training tools: `NVlabs/alpamayo-1.5`, `NVlabs/alpasim`, CARLA.                                                                                |
 
 ### PhysicalAI-Autonomous-Vehicles-NCore
 
@@ -397,7 +389,7 @@ Curated NCore V4 subset of the above.
 | Size     | ~1.1k clips with accurate offline calibration / egomotion / cuboids                                                                                                    |
 | Format   | NCore V4 — `pai_<uuid>.json` + per-sensor `.zarr.itar` files                                                                                                           |
 | License  | NVIDIA AV Dataset License Agreement (gated, same as above)                                                                                                             |
-| Use with | `ncore` (drop-in), `asset-harvester` (sample clip path: `clips/02a6f330-5ab0-4e92-99d4-d19e406952f4/`)                                                                 |
+| Use with | `ncore-data-conversion` (drop-in), `asset-harvester` (sample clip path: `clips/02a6f330-5ab0-4e92-99d4-d19e406952f4/`)                                                 |
 | Notes    | Built via [PAI data converter](https://github.com/NVIDIA/ncore/tree/main/tools/data_converter/pai). Use this BEFORE the full AV dataset for any NCore-driven workflow. |
 
 ### PhysicalAI-Autonomous-Vehicles-NuRec
@@ -820,8 +812,8 @@ second lists other consumers that have no skill.
 
 | Dataset                                                     | Skill                                                     | Other consumers                                                                              |
 | ----------------------------------------------------------- | --------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| `PhysicalAI-Autonomous-Vehicles`                            | `ncore`                                                   | `NVlabs/alpamayo-1.5`, `NVlabs/alpasim`, CARLA                                               |
-| `…-NCore`                                                   | `ncore`, `asset-harvester`                                | —                                                                                            |
+| `PhysicalAI-Autonomous-Vehicles`                            | `ncore-data-conversion`                                   | `NVlabs/alpamayo-1.5`, `NVlabs/alpasim`, CARLA                                               |
+| `…-NCore`                                                   | `ncore-data-conversion`, `asset-harvester`                | —                                                                                            |
 | `…-NuRec`                                                   | `nurec`, `harmonizer`                                     | CARLA (NuRec integration 0.9.16+)                                                            |
 | `…-Cosmos-Drive-Dreams`                                     | —                                                         | `nvidia/Cosmos-Transfer1`, `nvidia/Cosmos-Predict`, `NVlabs/alpasim`, CARLA                  |
 | `…-Cosmos-Synthetic`                                        | —                                                         | (pointer to Cosmos-Drive-Dreams)                                                             |
@@ -913,7 +905,7 @@ GREEN when:
   pipeline — it routes the agent to the consuming tool once the right
   dataset is chosen.
 - **NVIDIA-only.** Non-NVIDIA datasets (Waymo, nuScenes, KITTI,
-  PandaSet, …) are out of scope; the `ncore` skill covers how to
+  PandaSet, …) are out of scope; the [`ncore-data-conversion`](https://github.com/NVIDIA/ncore/blob/main/skills/ncore-data-conversion/SKILL.md) skill covers how to
   convert _those_ into NCore V4 manually.
 - **Gating is enforced by Hugging Face, not by this skill.** A minority of
   datasets — the `PhysicalAI-Autonomous-Vehicles*` family in particular —

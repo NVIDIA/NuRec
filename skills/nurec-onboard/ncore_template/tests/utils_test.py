@@ -5,8 +5,6 @@
 
 The following helpers are covered:
 
-* ``sanitize_sequence_id`` -- replace dots in source names and reject
-  characters that are unsafe in sequence store filenames and paths.
 * ``cuboid_track_sample_timestamps`` -- keep in-coverage source samples, add
   a sample at each coverage boundary the track crosses, and reject repeats.
 * ``check_cuboid_track_timestamps`` -- reject stored track timestamps that
@@ -50,28 +48,9 @@ from ncore_example.utils import (
     build_pinhole_model_from_opencv_K_D,
     check_cuboid_track_timestamps,
     cuboid_track_sample_timestamps,
-    sanitize_sequence_id,
     solve_static_extrinsic_mean,
     verify_camera_model_projection,
 )
-
-
-class SanitizeSequenceIdTest(unittest.TestCase):
-    """Tests for ``sanitize_sequence_id``."""
-
-    def test_replaces_dots_and_preserves_other_safe_characters(self) -> None:
-        """Dots become hyphens while safe characters remain unchanged."""
-        self.assertEqual(
-            sanitize_sequence_id("20250103_18544.0-18574.0"),
-            "20250103_18544-0-18574-0",
-        )
-
-    def test_rejects_path_separator_and_whitespace(self) -> None:
-        """Path separators and whitespace raise ``ValueError``."""
-        for name in ("route/segment", "route segment", "route\tsegment"):
-            with self.subTest(name=name):
-                with self.assertRaisesRegex(ValueError, "unsafe character"):
-                    sanitize_sequence_id(name)
 
 
 class CuboidTrackSampleTimestampsTest(unittest.TestCase):

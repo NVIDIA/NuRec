@@ -26,11 +26,14 @@ import torch
 import torch.nn as nn
 
 from ncore.data import (
+    BivariateWindshieldModelParameters,
     FThetaCameraModelParameters,
     OpenCVFisheyeCameraModelParameters,
     OpenCVPinholeCameraModelParameters,
+    ReferencePolynomial,
     ShutterType,
 )
+from ncore.sensors import camera_model_from_parameters
 from nurec.config.model import GSplatRendererConfig
 from nurec.libs.sensors.kernels.cameras import image_points_to_world_rays_shutter_pose
 from nurec.libs.sensors.kernels.cameras.parameters import (
@@ -44,11 +47,36 @@ from nurec.models.gaussians.renderers import (
     FThetaSensorParametersAdapter,
     GSplatRenderer,
     PinholeSensorParametersAdapter,
+    RequestedOutputs,
     _concatenate_extra_signals,
+    _projected_pixel_radius_max_from_radii,
+    _rasterize_with_parallel_batch_capacity_fallback,
 )
 from nurec.models.gaussians.segment_plan import SegmentPlan
 from nurec.utils.batch import RenderingData
 from nurec.utils.cached_device_tensor import CachedDeviceTensorPool
+from nurec.utils.sensors.ncore_sensors_converters import CameraModelConverter
+
+
+@pytest.mark.parametrize("batch_dims", [(), (1,), (2,)])
+def test_projected_radii_union_across_camera_batches(batch_dims):
+    # Different cameras see different rows and provide each row's largest extent.
+    radii = torch.tensor([[[1, 2], [0, 0], [3, 1]], [[4, 1], [2, 3], [0, 0]]])
+    if batch_dims:
+        radii = radii.expand(*batch_dims, *radii.shape)
+    radius_max = _projected_pixel_radius_max_from_radii(radii, 3)
+    torch.testing.assert_close(radius_max, torch.tensor([4.0, 3.0, 3.0]))
+    assert radius_max.is_contiguous()
+    assert (radius_max > 0).tolist() == [True, True, True]
+
+
+@pytest.mark.parametrize("batch_dims", [(), (1,), (2,)])
+def test_projected_radii_camera_batches_allow_empty_scene(batch_dims):
+    radii = torch.empty((*batch_dims, 2, 0, 2), dtype=torch.int32)
+    radius_max = _projected_pixel_radius_max_from_radii(radii, 0)
+    assert radius_max.shape == (0,)
+    assert radius_max.dtype == torch.float32
+    assert radius_max.is_contiguous()
 
 
 @pytest.fixture(autouse=True)
@@ -104,8 +132,84 @@ def test_concatenate_multiple_extra_signals_preserves_order():
         assert part._version == version
 
 
+def test_parallel_batch_u16_capacity_error_retries_once_with_mixed_batch(monkeypatch):
+    import nurec.models.gaussians.renderers as gaussian_renderers
+
+    calls = []
+    expected = (object(), object(), {"fallback": True})
+    unstructured_lidar = gaussian_renderers.gsplat.UnstructuredLidarConfig(rs_iters=7)
+
+    def fake_rasterization(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise RuntimeError(
+                "max batches per tile must be <= 65534 for u16-packed ParallelBatch priming/replay state (got 68544)"
+            )
+        return expected
+
+    monkeypatch.setattr(gaussian_renderers.gsplat, "rasterization", fake_rasterization)
+    monkeypatch.setattr(gaussian_renderers.torch.cuda, "is_available", lambda: False)
+
+    result = _rasterize_with_parallel_batch_capacity_fallback(
+        renderer_config=gaussian_renderers.gsplat.RendererConfig_ParallelBatch(
+            unstructured_lidar=unstructured_lidar,
+        ),
+        immutable_input="same",
+    )
+
+    assert result is expected
+    assert len(calls) == 2
+    assert isinstance(calls[0]["renderer_config"], gaussian_renderers.gsplat.RendererConfig_ParallelBatch)
+    assert isinstance(calls[1]["renderer_config"], gaussian_renderers.gsplat.RendererConfig_MixedBatch)
+    assert calls[1]["renderer_config"].unstructured_lidar is unstructured_lidar
+    assert calls[0]["immutable_input"] == calls[1]["immutable_input"] == "same"
+
+
 @pytest.mark.parametrize(
-    ("adapter_cls", "sensor_params", "expected_shapes"),
+    ("renderer_config", "error_message"),
+    [
+        (
+            "parallel",
+            "ParallelBatch fwd_batch_state exceeds signed 32-bit device offset range (2341289600 elements)",
+        ),
+        (
+            "mixed",
+            "max batches per tile must be <= 65534 for u16-packed ParallelBatch priming/replay state (got 68544)",
+        ),
+        (
+            "parallel",
+            "max batches per tile must be <= 65534 for an unrelated future encoding",
+        ),
+    ],
+)
+def test_parallel_batch_capacity_fallback_keeps_other_errors_fatal(monkeypatch, renderer_config, error_message):
+    import nurec.models.gaussians.renderers as gaussian_renderers
+
+    calls = 0
+
+    def fake_rasterization(**kwargs):
+        nonlocal calls
+        calls += 1
+        raise RuntimeError(error_message)
+
+    monkeypatch.setattr(gaussian_renderers.gsplat, "rasterization", fake_rasterization)
+    config = (
+        gaussian_renderers.gsplat.RendererConfig_ParallelBatch()
+        if renderer_config == "parallel"
+        else gaussian_renderers.gsplat.RendererConfig_MixedBatch()
+    )
+
+    with pytest.raises(RuntimeError, match=".*") as caught:
+        _rasterize_with_parallel_batch_capacity_fallback(
+            renderer_config=config,
+            immutable_input="same",
+        )
+    assert str(caught.value) == error_message
+    assert calls == 1
+
+
+@pytest.mark.parametrize(
+    ("adapter_cls", "sensor_params", "expected_shapes", "cached_names"),
     [
         (
             FThetaSensorParametersAdapter,
@@ -120,6 +224,7 @@ def test_concatenate_multiple_extra_signals_preserves_order():
                 linear_cde=np.array([1.0, 0.0, 0.0], dtype=np.float32),
             ),
             {"Ks": (1, 1, 3, 3)},
+            set(),
         ),
         (
             PinholeSensorParametersAdapter,
@@ -137,6 +242,7 @@ def test_concatenate_multiple_extra_signals_preserves_order():
                 "radial_coeffs": (1, 1, 6),
                 "tangential_coeffs": (1, 1, 2),
             },
+            {"radial_coeffs", "tangential_coeffs"},
         ),
         (
             FisheyeSensorParametersAdapter,
@@ -149,12 +255,14 @@ def test_concatenate_multiple_extra_signals_preserves_order():
                 max_angle=1.2,
             ),
             {"Ks": (1, 1, 3, 3), "radial_coeffs": (1, 1, 4)},
+            {"radial_coeffs"},
         ),
     ],
 )
-def test_sensor_params_reuse_cached_device_storage(adapter_cls, sensor_params, expected_shapes):
+def test_stable_sensor_params_reuse_cached_device_storage(adapter_cls, sensor_params, expected_shapes, cached_names):
     device = torch.device("cpu")
-    tensor_pool = CachedDeviceTensorPool(maxsize=len(expected_shapes), name="test_sensor_tensors")
+    cached_names = cached_names | {"Ks"}
+    tensor_pool = CachedDeviceTensorPool(maxsize=len(cached_names), name="test_sensor_tensors")
     first = adapter_cls(sensor_params, device, tensor_pool).get_gsplat_sensor_params()
     second = adapter_cls(sensor_params, device, tensor_pool).get_gsplat_sensor_params()
 
@@ -168,16 +276,54 @@ def test_sensor_params_reuse_cached_device_storage(adapter_cls, sensor_params, e
     )
     for name, shape in expected_shapes.items():
         assert first[name].shape == shape
-        assert first[name].untyped_storage().data_ptr() == second[name].untyped_storage().data_ptr()
+        if name in cached_names:
+            assert first[name].untyped_storage().data_ptr() == second[name].untyped_storage().data_ptr()
+        else:
+            assert first[name].untyped_storage().data_ptr() != second[name].untyped_storage().data_ptr()
+
+
+@pytest.mark.parametrize(("cache_intrinsics", "offsets", "capacity"), [(True, (0, 1, 0), 5), (False, range(64), 3)])
+@torch.no_grad()
+def test_pinhole_intrinsics_follow_requested_values(simple_config, mock_model, cache_intrinsics, offsets, capacity):
+    device = torch.device("cpu")
+    renderer = GSplatRenderer(
+        simple_config.model_copy(update={"max_camera_tensor_cache_entries": capacity}), mock_model
+    )
+    camera = OpenCVPinholeCameraModelParameters(
+        resolution=np.array([1920, 1080], dtype=np.uint64),
+        focal_length=np.array([200.0, 210.0], dtype=np.float32),
+        principal_point=np.array([960.0, 540.0], dtype=np.float32),
+        radial_coeffs=np.zeros(6, dtype=np.float32),
+        tangential_coeffs=np.zeros(2, dtype=np.float32),
+        thin_prism_coeffs=np.zeros(4, dtype=np.float32),
+        shutter_type=ShutterType.GLOBAL,
+    )
+
+    first = None
+    for offset in offsets:
+        fx, fy = 200.0 + offset, 210.0 + offset
+        cx, cy = 960.0 - offset, 540.0 - offset
+        camera.focal_length[:] = (fx, fy)
+        camera.principal_point[:] = (cx, cy)
+        camera.radial_coeffs[0] = offset % 2
+        _, params, _ = renderer._camera_adapter_params(camera, device, cache_intrinsics=cache_intrinsics)
+        assert params["Ks"][0, 0].tolist() == [[fx, 0, cx], [0, fy, cy], [0, 0, 1]]
+        assert params["radial_coeffs"][0, 0, 0].item() == offset % 2
+        if first is None:
+            first = params
+    if cache_intrinsics:
+        assert first is not None
+        assert params["Ks"].data_ptr() == first["Ks"].data_ptr()
+        assert params["radial_coeffs"].data_ptr() == first["radial_coeffs"].data_ptr()
 
 
 def test_cached_pinhole_camera_tensors_are_read_only_through_real_cuda_gsplat(mock_model, simple_gaussian_parameters):
-    """gsplat must not write the cached Ks / distortion buffers.
+    """gsplat must not write camera Ks or cached distortion buffers.
 
-    Cached tensors are shared for the rest of the session, so an in-place write
-    during rasterization would corrupt every later render for that sensor.
-    After one real CUDA rasterization, values and ``_version`` on the cached
-    bases must be unchanged.
+    Cached distortion tensors are shared for the rest of the session, so an
+    in-place write during rasterization would corrupt every later render for
+    that sensor. After one real CUDA rasterization, every input's values and
+    ``_version`` must be unchanged.
 
     3dgut-gsplat is tested so radial/tangential actually reach
     ``gsplat.rasterization``.
@@ -288,6 +434,50 @@ def mock_model():
             }
 
     return MockModel()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("layers", [None, [], ["dynamic_rigids"]])
+def test_renderer_preserves_scales_and_gradients_without_render_clamp(mock_model, enabled, layers):
+    config = GSplatRendererConfig.model_validate(
+        {"name": "3dgut-gsplat", "thin_3dgut": {"enabled": enabled, "layer_names": layers}}
+    )
+    renderer = GSplatRenderer(config, mock_model)
+    # Include a thin, a thick and a below-floor Gaussian: only parameter
+    # projection may change their values, never the renderer or its gradients.
+    scales = torch.tensor([[0.1, 0.2, 0.001], [0.2, 0.1, 0.4], [1e-5, 2e-5, 1e-8]], requires_grad=True)
+    params = {
+        "positions": torch.zeros(3, 3),
+        "rotations": torch.tensor([[1.0, 0.0, 0.0, 0.0]] * 3),
+        "scales": scales,
+        "densities": torch.ones(3),
+        "features": torch.zeros(3, 3),
+    }
+    before = scales.detach().clone()
+    version = scales._version
+    out = renderer._extract_gaussian_parameters(params, torch.device("cpu"))
+    assert out.scales is scales
+    out.scales[:, 2].sum().backward()
+    torch.testing.assert_close(scales.grad, torch.tensor([[0.0, 0.0, 1.0]] * 3), rtol=0, atol=0)
+    torch.testing.assert_close(scales.detach(), before, rtol=0, atol=0)
+    assert scales._version == version
+
+
+def test_extract_gaussian_parameters_without_colours_reads_no_features(mock_model):
+    """A depth-only render extracts no colours: the features are neither required nor read (a geometry-only
+    collect's are stand-ins), and gsplat is given colors=None."""
+    renderer = GSplatRenderer(GSplatRendererConfig.model_validate({"name": "3dgs-gsplat"}), mock_model)
+    params = {
+        "positions": torch.zeros(2, 3),
+        "rotations": torch.tensor([[1.0, 0.0, 0.0, 0.0]] * 2),
+        "scales": torch.ones(2, 3),
+        "densities": torch.ones(2, 1),
+    }
+    out = renderer._extract_gaussian_parameters(params, torch.device("cpu"), with_colors=False)
+    assert out.colors is None
+    assert out.opacities.shape == (2,)
+    with pytest.raises(AssertionError, match="Missing required parameter: features"):
+        renderer._extract_gaussian_parameters(params, torch.device("cpu"))
 
 
 def test_renderer_owns_configured_tensor_pools(mock_model):
@@ -874,6 +1064,35 @@ class TestSceneDataOutputs:
 
     _H, _W, _N = 4, 5, 3
 
+    @pytest.mark.parametrize("enable_features", [False, True])
+    def test_distance_modes_opacity_normalization(self, mock_model, scene_test_data, enable_features):
+        rendering_data, params, device = scene_test_data
+        params["positions"] = torch.tensor([[0.0, 0.0, 4.0], [0.0, 0.0, 6.0], [0.0, 0.0, 8.0]], device=device)
+        params["scales"] = torch.full((self._N, 3), 0.5, device=device)
+        params["densities"] = torch.full((self._N,), 0.2, device=device)
+        config = GSplatRendererConfig.model_validate(
+            {
+                "name": "3dgut-gsplat",
+                "use_rays": False,
+                "outputs": {"camera": {"enable_features": enable_features, "enable_distance": True}},
+            }
+        )
+        results = {}
+        for mode in ("default", "expected", "accumulated"):
+            if mode != "default":
+                config.distance_mode_camera = mode
+            with torch.no_grad():
+                results[mode] = GSplatRenderer(config, mock_model).render(
+                    rendering_data, params, n_active_features=0, extra_ray_signal_infos=([], [], [])
+                )
+        expected, accumulated = results["expected"], results["accumulated"]
+        torch.testing.assert_close(results["default"].distance, accumulated.distance, rtol=0, atol=0)
+        assert ((expected.opacity > 0.01) & (expected.opacity < 0.9)).any()
+        torch.testing.assert_close(accumulated.opacity, expected.opacity, rtol=0, atol=0)
+        torch.testing.assert_close(accumulated.distance, expected.distance * expected.opacity)
+        if enable_features:
+            torch.testing.assert_close(accumulated.rgb, expected.rgb, rtol=0, atol=0)
+
     @pytest.fixture
     def scene_test_data(self):
         """Shared small-resolution rendering data for scene-output tests."""
@@ -912,17 +1131,36 @@ class TestSceneDataOutputs:
         }
         return rendering_data, gaussian_parameters, device
 
-    def test_scene_data_is_flattened(self, simple_config, mock_model, scene_test_data, monkeypatch):
+    @pytest.mark.parametrize("camera_tiling_mode", ["plain", "macro-auto", "macro-8"])
+    @pytest.mark.parametrize("keep_radii", [False, True])
+    def test_scene_data_is_flattened(
+        self, simple_config, mock_model, scene_test_data, monkeypatch, camera_tiling_mode, keep_radii
+    ):
         """Singleton batch/view axes from gsplat meta should collapse to per-Gaussian vectors."""
         import nurec.models.gaussians.renderers as gaussian_renderers
 
         rendering_data, gaussian_parameters, device = scene_test_data
         h, w, n = self._H, self._W, self._N
-        config = simple_config.model_copy(update={"name": "3dgut-gsplat", "use_rays": True})
+        config = GSplatRendererConfig.model_validate(
+            {
+                **simple_config.model_dump(),
+                "name": "3dgut-gsplat",
+                "use_rays": True,
+                "sparse_grad": True,
+                "camera_tiling_mode": camera_tiling_mode,
+                "tiling": {"strategy": "custom", "camera": {"tile_width": 16, "tile_height": 16}},
+                "active_tile_mask": {"enabled": True},
+            }
+        )
         renderer = GSplatRenderer(config, mock_model)
+        renderer.keep_rendering_meta = keep_radii
+        renderer.keep_radii_per_row = keep_radii
 
         def fake_rasterization(*args, **kwargs):
             assert kwargs["rays"].shape == (h, w, 6)
+            assert not kwargs["packed"] and not kwargs["sparse_grad"]
+            assert kwargs.get("macro_tile", False) == (camera_tiling_mode != "plain")
+            assert kwargs["tile_size"] == (8 if camera_tiling_mode == "macro-8" else 16)
             render_colors = torch.zeros(1, 1, h, w, 4, dtype=torch.float32, device=device)
             render_alphas = torch.zeros(1, 1, h, w, 1, dtype=torch.float32, device=device)
             meta = {
@@ -946,6 +1184,53 @@ class TestSceneDataOutputs:
         assert output.visibility is not None
         assert output.visibility.shape == (n,)
         assert torch.equal(output.visibility, torch.tensor([0.0, 1.0, 1.0], device=device))
+        assert output.projected_pixel_radius_max is not None
+        assert torch.equal(
+            output.projected_pixel_radius_max,
+            torch.tensor([0.0, 1.0, 2.0], device=device),
+        )
+        if keep_radii:
+            assert renderer.last_rendering_meta is not None
+            assert torch.equal(
+                renderer.last_rendering_meta["radii_per_row"], torch.tensor([0.0, 1.0, 2.0], device=device)
+            )
+        else:
+            assert renderer.last_rendering_meta is None
+
+    @pytest.mark.parametrize("mode", ["macro-auto", "macro-8"])
+    @pytest.mark.parametrize("feature", ["active tile masks", "sparse segment plans"])
+    def test_camera_macro_tiling_rejects_frame_conflicts(self, mock_model, scene_test_data, mode, feature):
+        rendering_data, gaussian_parameters, device = scene_test_data
+        config = GSplatRendererConfig.model_validate(
+            {
+                "name": "3dgut-gsplat",
+                "camera_tiling_mode": mode,
+                "sparse_segments": True,
+                "cache_static_gaussians": False,
+            }
+        )
+        renderer = GSplatRenderer(config, mock_model)
+        plan = None
+        if feature == "active tile masks":
+            rendering_data = dataclasses.replace(
+                rendering_data, active_tile_mask=torch.ones(1, 1, 1, dtype=torch.bool, device=device)
+            )
+        else:
+            plan = SegmentPlan(
+                segments=torch.tensor([[0], [self._N]], dtype=torch.int32, device=device),
+                segment_offsets=torch.tensor([0, self._N], dtype=torch.int32, device=device),
+                active_count=self._N,
+                total_rows=self._N,
+            )
+
+        with pytest.raises(ValueError, match=f"(?i){feature} require camera_tiling_mode='plain'"):
+            renderer.render(
+                rendering_data,
+                gaussian_parameters,
+                n_active_features=0,
+                extra_ray_signal_infos=([], [], []),
+                segment_plan=plan,
+            )
 
     def test_shared_scene_camera_batch_uses_gsplat_camera_axis(
         self, simple_config, mock_model, scene_test_data, monkeypatch
@@ -957,6 +1242,8 @@ class TestSceneDataOutputs:
         h, w, n = self._H, self._W, self._N
         config = simple_config.model_copy(update={"name": "3dgut-gsplat", "use_rays": True})
         renderer = GSplatRenderer(config, mock_model)
+        renderer.keep_rendering_meta = True
+        renderer.keep_radii_per_row = True
 
         def fake_rasterization(*args, **kwargs):
             assert kwargs["viewmats"].shape == (1, 2, 4, 4)
@@ -984,6 +1271,11 @@ class TestSceneDataOutputs:
         assert torch.count_nonzero(output.rgb[: h * w]).item() == 0
         assert torch.all(output.rgb[h * w :] == 1)
         assert torch.equal(output.visibility, torch.ones(n, device=device))
+        assert torch.equal(output.projected_pixel_radius_max, torch.tensor([1.0, 1.0, 2.0], device=device))
+        assert renderer.last_rendering_meta is not None
+        assert torch.equal(
+            renderer.last_rendering_meta["radii_per_row"], torch.tensor([0.0, 1.0, 0.0, 1.0, 0.0, 2.0], device=device)
+        )
 
     def test_shared_scene_camera_batch_requires_identical_intrinsics(self, simple_config, mock_model, scene_test_data):
         rendering_data, gaussian_parameters, device = scene_test_data
@@ -1002,21 +1294,66 @@ class TestSceneDataOutputs:
             )
 
     @pytest.mark.parametrize(
-        "shutter_type", [ShutterType.GLOBAL, ShutterType.ROLLING_TOP_TO_BOTTOM, ShutterType.ROLLING_LEFT_TO_RIGHT]
+        "mode,shutter_type,camera_kind",
+        [
+            ("plain", ShutterType.GLOBAL, "pinhole"),
+            ("macro-auto", ShutterType.GLOBAL, "pinhole"),
+            ("macro-8", ShutterType.GLOBAL, "pinhole"),
+            ("plain", ShutterType.ROLLING_TOP_TO_BOTTOM, "pinhole"),
+            ("macro-auto", ShutterType.ROLLING_TOP_TO_BOTTOM, "pinhole"),
+            ("macro-8", ShutterType.ROLLING_TOP_TO_BOTTOM, "pinhole"),
+            ("plain", ShutterType.ROLLING_LEFT_TO_RIGHT, "pinhole"),
+            ("macro-auto", ShutterType.ROLLING_LEFT_TO_RIGHT, "pinhole"),
+            ("macro-8", ShutterType.ROLLING_LEFT_TO_RIGHT, "pinhole"),
+            ("macro-8", ShutterType.GLOBAL, "distorted-pinhole"),
+            ("macro-8", ShutterType.GLOBAL, "fisheye"),
+            ("macro-8", ShutterType.GLOBAL, "ftheta"),
+            ("plain", ShutterType.GLOBAL, "windshield"),
+            ("macro-8", ShutterType.GLOBAL, "windshield"),
+        ],
     )
-    def test_shared_scene_camera_batch_rasterizes(self, simple_config, mock_model, simple_rendering_data, shutter_type):
+    def test_shared_scene_camera_batch_rasterizes(
+        self, simple_config, mock_model, simple_rendering_data, mode, shutter_type, camera_kind
+    ):
         rendering_data = simple_rendering_data
         device = rendering_data.rays.device
         h, w = rendering_data.rays.shape[1:3]
         camera = rendering_data.sensor_model_parameters[0]
         camera.shutter_type = shutter_type
-        projection = OpenCVPinholeProjection.from_components(
-            focal_length=torch.as_tensor(camera.focal_length, device=device),
-            principal_point=torch.as_tensor(camera.principal_point, device=device),
-            radial_coeffs=torch.as_tensor(camera.radial_coeffs, device=device),
-            tangential_coeffs=torch.as_tensor(camera.tangential_coeffs, device=device),
-            thin_prism_coeffs=torch.as_tensor(camera.thin_prism_coeffs, device=device),
-            resolution=torch.as_tensor(camera.resolution, device=device),
+        if camera_kind == "distorted-pinhole":
+            camera.radial_coeffs = np.array([0.12, -0.03, 0.008, -0.001, 0.0004, -0.0002], dtype=np.float32)
+            camera.tangential_coeffs = np.array([0.0015, -0.0007], dtype=np.float32)
+        elif camera_kind == "fisheye":
+            camera = OpenCVFisheyeCameraModelParameters(
+                resolution=camera.resolution,
+                shutter_type=shutter_type,
+                principal_point=camera.principal_point,
+                focal_length=camera.focal_length,
+                radial_coeffs=np.array([0.1, 0.02, 0.003, 0.0004], dtype=np.float32),
+                max_angle=1.2,
+            )
+        elif camera_kind in ("ftheta", "windshield"):
+            camera = FThetaCameraModelParameters(
+                resolution=camera.resolution,
+                shutter_type=shutter_type,
+                principal_point=camera.principal_point,
+                reference_poly=FThetaCameraModelParameters.PolynomialType.ANGLE_TO_PIXELDIST,
+                pixeldist_to_angle_poly=np.array([0.0, 0.02, 0.0, 0.0, 0.0, 0.0], dtype=np.float32),
+                angle_to_pixeldist_poly=np.array([0.0, 50.0, 0.0, 0.4, 0.0, 0.0], dtype=np.float32),
+                max_angle=1.2,
+                linear_cde=np.array([1.02, 0.01, 0.99], dtype=np.float32),
+            )
+            if camera_kind == "windshield":
+                camera.external_distortion_parameters = BivariateWindshieldModelParameters(
+                    reference_poly=ReferencePolynomial.FORWARD,
+                    horizontal_poly=np.array([0.002, 1.01, 0.0], dtype=np.float32),
+                    vertical_poly=np.array([-0.003, 0.0, 0.99], dtype=np.float32),
+                    horizontal_poly_inverse=np.array([-0.002 / 1.01, 1 / 1.01, 0.0], dtype=np.float32),
+                    vertical_poly_inverse=np.array([0.003 / 0.99, 0.0, 1 / 0.99], dtype=np.float32),
+                )
+        rendering_data = dataclasses.replace(rendering_data, sensor_model_parameters=[camera])
+        sensor = CameraModelConverter.convert(
+            camera_model_from_parameters(camera, device=device, dtype=torch.float32), device=device
         )
         gaussian_parameters = {
             "positions": torch.tensor([[-0.6, -0.3, 3.0], [0.4, 0.2, 4.0], [0.1, -0.5, 5.0]], device=device),
@@ -1027,19 +1364,24 @@ class TestSceneDataOutputs:
             "extra_signal": torch.empty(3, 0, device=device),
             "camera_extra_signal": torch.empty(3, 0, device=device),
         }
-        config = simple_config.model_copy(update={"name": "3dgut-gsplat", "use_rays": True})
+        config = GSplatRendererConfig.model_validate(
+            {**simple_config.model_dump(), "name": "3dgut-gsplat", "use_rays": True, "camera_tiling_mode": mode}
+        )
         renderer = GSplatRenderer(config, mock_model)
 
         views = []
-        for offset in (0.0, 0.35):
+        for offset, angle in ((0.0, 0.0), (0.35, 0.1)):
             translation = torch.tensor([offset, 0.0, 0.0], device=device)
-            pose = Pose(translation=translation, rotation=rendering_data.poses_tquat_startend[0, 0, 3:])
+            rotation = torch.tensor(
+                [0.0, np.sin(angle / 2), 0.0, np.cos(angle / 2)], dtype=torch.float32, device=device
+            )
+            pose = Pose(translation=translation, rotation=rotation)
             end_translation = translation + torch.tensor([0.1, 0.05, 0.0], device=device)
-            end_pose = Pose(translation=end_translation, rotation=pose.rotation)
+            end_pose = Pose(translation=end_translation, rotation=rotation)
             rays, *_ = image_points_to_world_rays_shutter_pose(
                 image_points=None,
-                projection=projection,
-                external_distortion=NoExternalDistortion(),
+                projection=sensor.projection,
+                external_distortion=sensor.external_distortion,
                 resolution=(w, h),
                 shutter_type=SensorlibShutterType(shutter_type.value),
                 dynamic_pose=DynamicPose(start_pose=pose, end_pose=end_pose),
@@ -1048,6 +1390,7 @@ class TestSceneDataOutputs:
             poses = rendering_data.poses_tquat_startend.clone()
             poses[:, 0, :3] = translation
             poses[:, 1, :3] = end_translation
+            poses[..., 3:] = rotation
             views.append(dataclasses.replace(rendering_data, rays=rays.reshape(1, h, w, 6), poses_tquat_startend=poses))
         singles = [
             renderer.render(
@@ -1081,6 +1424,26 @@ class TestSceneDataOutputs:
             torch.testing.assert_close(batched.opacity[start : start + pixels], single.opacity)
         assert not torch.allclose(singles[0].rgb, singles[1].rgb)
 
+        if shutter_type != ShutterType.GLOBAL:
+            return
+        local_data = dataclasses.replace(
+            batched_data,
+            rays=views[0].rays.expand(2, -1, -1, -1),
+            rays_in_camera_space=True,
+            rays_timestamp_layout="global",
+        )
+        with torch.no_grad():
+            local = renderer.render(
+                local_data,
+                gaussian_parameters,
+                n_active_features=0,
+                extra_ray_signal_infos=([], [], []),
+                shared_camera_scene=True,
+            )
+        torch.testing.assert_close(local.rgb, batched.rgb, rtol=1e-4, atol=1e-5)
+        torch.testing.assert_close(local.opacity, batched.opacity, rtol=1e-4, atol=1e-5)
+        torch.testing.assert_close(local.distance, batched.distance, rtol=1e-4, atol=1e-5)
+
     def test_flat_radii_passed_through(self, simple_config, mock_model, scene_test_data, monkeypatch):
         """Flat (N,) radii from gsplat should produce (N,) visibility without amax."""
         import nurec.models.gaussians.renderers as gaussian_renderers
@@ -1109,6 +1472,46 @@ class TestSceneDataOutputs:
         assert output.visibility is not None
         assert output.visibility.shape == (n,)
         assert torch.equal(output.visibility, torch.tensor([0.0, 1.0, 1.0], device=device))
+
+    def test_packed_radii_are_scattered_to_gaussian_rows(self, simple_config, mock_model, scene_test_data, monkeypatch):
+        """Packed gsplat metadata should retain full model-row alignment."""
+        import nurec.models.gaussians.renderers as gaussian_renderers
+
+        rendering_data, gaussian_parameters, device = scene_test_data
+        h, w = self._H, self._W
+        renderer = GSplatRenderer(simple_config, mock_model)
+        renderer.keep_rendering_meta = True
+        renderer.keep_radii_per_row = True
+
+        def fake_rasterization(*args, **kwargs):
+            render_colors = torch.zeros(1, 1, h, w, 4, dtype=torch.float32, device=device)
+            render_alphas = torch.zeros(1, 1, h, w, 1, dtype=torch.float32, device=device)
+            meta = {
+                # nnz intentionally equals the model row count. gaussian_ids
+                # must still win over dense-shape inference.
+                "radii": torch.tensor([[2.0, 3.0], [4.0, 1.0], [5.0, 2.0]], dtype=torch.float32, device=device),
+                "gaussian_ids": torch.tensor([2, 0, 2], dtype=torch.int64, device=device),
+            }
+            return render_colors, render_alphas, meta
+
+        monkeypatch.setattr(gaussian_renderers.gsplat, "rasterization", fake_rasterization)
+
+        output = renderer.render(
+            rendering_data,
+            gaussian_parameters,
+            n_active_features=0,
+            extra_ray_signal_infos=([], [], []),
+        )
+
+        assert output.visibility is not None
+        assert torch.equal(output.visibility, torch.tensor([1.0, 0.0, 1.0], device=device))
+        assert output.projected_pixel_radius_max is not None
+        torch.testing.assert_close(
+            output.projected_pixel_radius_max,
+            torch.tensor([4.0, 0.0, 5.0], device=device),
+        )
+        assert renderer.last_rendering_meta is not None
+        assert "radii_per_row" not in renderer.last_rendering_meta
 
 
 class TestUnstructuredLidarIntensity:
@@ -1250,7 +1653,10 @@ class TestUnstructuredLidarIntensity:
         assert means.grad is not None
         assert means.grad.abs().sum() > 0
 
-    def test_unstructured_render_uses_public_rasterization_extra_signals(self, monkeypatch):
+    @pytest.mark.parametrize(
+        "distance_mode, render_mode", [(None, "Ed"), ("auto", "Ed"), ("expected", "Ed"), ("accumulated", "d")]
+    )
+    def test_unstructured_render_uses_public_rasterization_extra_signals(self, monkeypatch, distance_mode, render_mode):
         import nurec.models.gaussians.renderers as gaussian_renderers
 
         class FakeFrame:
@@ -1267,6 +1673,7 @@ class TestUnstructuredLidarIntensity:
         captured: dict[str, Any] = {}
 
         def fake_rasterization(**kwargs):
+            assert kwargs["render_mode"] == render_mode
             captured.update(kwargs)
             return (
                 torch.tensor([[[[[3.0], [0.0], [7.0]]]]]),
@@ -1279,9 +1686,11 @@ class TestUnstructuredLidarIntensity:
 
         renderer = self._renderer()
         renderer._unstructured_logged = True
-        renderer.config = SimpleNamespace(
+        renderer.config = GSplatRendererConfig(
+            name="3dgut-gsplat",
             renderer_config="parallel_batch",
-            culling=SimpleNamespace(
+            **({} if distance_mode is None else {"distance_mode_lidar": distance_mode}),
+            culling=dict(
                 cull_dead_pairs_lidar_unstructured=False,
                 box_method_lidar_unstructured="ut",
                 pbf_near_range_lidar_unstructured=8.0,
@@ -1354,7 +1763,8 @@ class TestUnstructuredLidarIntensity:
             torch.tensor([[0.4], [1.0], [0.2]]),
         )
 
-    def test_cuda_fused_unstructured_render_backpropagates_intensity(self, monkeypatch):
+    @pytest.mark.parametrize("distance_mode", [None, "auto", "expected", "accumulated"])
+    def test_cuda_fused_unstructured_render_backpropagates_intensity(self, monkeypatch, distance_mode):
         if not torch.cuda.is_available():
             pytest.skip("CUDA not available")
 
@@ -1370,9 +1780,11 @@ class TestUnstructuredLidarIntensity:
         device = torch.device("cuda")
         renderer = self._renderer()
         renderer._unstructured_logged = True
-        renderer.config = SimpleNamespace(
+        renderer.config = GSplatRendererConfig(
+            name="3dgut-gsplat",
             renderer_config="parallel_batch",
-            culling=SimpleNamespace(
+            **({} if distance_mode is None else {"distance_mode_lidar": distance_mode}),
+            culling=dict(
                 cull_dead_pairs_lidar_unstructured=False,
                 box_method_lidar_unstructured="ut",
                 pbf_near_range_lidar_unstructured=8.0,
@@ -1527,6 +1939,7 @@ class TestBand0FoldEligibility:
     render() forwards the fourier_* arguments if and only if it answers True."""
 
     _H, _W, _N = 16, 16, 64
+    _ALL_GATES_ON = {"enable_distance": True, "enable_extended_features": True, "enable_sensor_features": True}
 
     @staticmethod
     def _config(name="3dgut-gsplat", camera_outputs=None, lidar_outputs=None, **overrides):
@@ -1590,6 +2003,31 @@ class TestBand0FoldEligibility:
             mock_model,
         )
         assert self._query(renderer, extra_signal_dim=20, sensor_extra_signal_dim=20) is True
+
+    def test_a_call_that_reads_no_extra_signals_is_foldable(self, mock_model):
+        # The gates say what the renderer can output. A call that reads no extra signals renders
+        # none, so its collect may fold although the gates carry them.
+        renderer = GSplatRenderer(self._config(camera_outputs=self._ALL_GATES_ON), mock_model)
+        dims = {"extra_signal_dim": 20, "sensor_extra_signal_dim": 20}
+        assert self._query(renderer, **dims) is False
+        without_extra_signals = RequestedOutputs(distance=True, extra_signals=False)
+        assert self._query(renderer, **dims, requested_outputs=without_extra_signals) is True
+        with_extra_signals = RequestedOutputs(distance=False, extra_signals=True)
+        assert self._query(renderer, **dims, requested_outputs=with_extra_signals) is False
+
+    def test_requested_outputs_narrow_the_gates_and_never_widen_them(self, mock_model):
+        def gates(renderer, **requested):
+            out = renderer._output_gates(True, RequestedOutputs(**requested))
+            return out["enable_distance"], out["enable_extended_features"], out["enable_sensor_extended_features"]
+
+        loaded = GSplatRenderer(self._config(camera_outputs=self._ALL_GATES_ON), mock_model)
+        assert gates(loaded, distance=False, extra_signals=False) == (False, False, False)
+        assert gates(loaded, distance=True, extra_signals=False) == (True, False, False)
+        # A call that reads the extra signals renders the gates as configured.
+        assert gates(loaded, distance=False, extra_signals=True) == (True, True, True)
+        all_gates_off = {name: False for name in self._ALL_GATES_ON}
+        unloaded = GSplatRenderer(self._config(camera_outputs=all_gates_off), mock_model)
+        assert gates(unloaded, distance=True, extra_signals=True) == (False, False, False)
 
     def test_non_3dgut_camera_is_not_foldable(self, mock_model):
         renderer = GSplatRenderer(self._config(name="3dgs-gsplat"), mock_model)
@@ -1673,6 +2111,8 @@ class TestBand0FoldEligibility:
 
         # Each key is a rasterization parameter name. Each value is its passed value.
         captured = {}
+        renderer.keep_rendering_meta = True
+        renderer.keep_radii_per_row = True
 
         def fake_rasterization(*args, **kwargs):
             captured.update(kwargs)
@@ -1680,18 +2120,24 @@ class TestBand0FoldEligibility:
             return (
                 torch.zeros(1, 1, self._H, self._W, 4, device=device),
                 torch.zeros(1, 1, self._H, self._W, 1, device=device),
-                {"radii": torch.zeros(1, 1, self._N, 2, device=device)},
+                {"radii": torch.zeros(1, 1, kwargs.get("active_count", self._N), 2, device=device)},
             )
 
         monkeypatch.setattr(gaussian_renderers.gsplat, "rasterization", fake_rasterization)
         with torch.no_grad():
-            renderer.render(
+            output = renderer.render(
                 rendering_data,
                 gaussian_parameters,
                 n_active_features=n_active_features,
                 extra_ray_signal_infos=([], [], []),
                 segment_plan=segment_plan,
             )
+        if segment_plan is not None:
+            assert output.visibility is None
+            assert output.frustum_visibility is None
+            assert output.projected_pixel_radius_max is None
+            assert renderer.last_rendering_meta is not None
+            assert "radii_per_row" not in renderer.last_rendering_meta
         return captured
 
     def test_sparse_render_without_a_plan_draws_dense(self, mock_model, monkeypatch):

@@ -163,6 +163,8 @@ def test_loader_resolution_reuses_backend_for_external_store_and_cache(tmp_path:
     dataset.intrinsics_component_group = "default"
     dataset.masks_component_group = "default"
     dataset.cuboids_component_group = "default"
+    dataset.motion_compensation_method = "exact"
+    dataset.motion_compensation_interpolation_tolerance_m = 3e-4
     dataset.aux_data_params = _make_config(ncore_json_paths=["sequence.json"]).aux_data
     dataset.camera_id_mapping = {"main-camera": "archive-main", "external-camera": "archive-external"}
     dataset.lidar_ids = []
@@ -199,6 +201,10 @@ def test_loader_resolution_reuses_backend_for_external_store_and_cache(tmp_path:
         cached_result = dataset._get_loaders_and_sensors(ncore_json_path, [main_camera_id, external_camera_id])
 
     resolve.assert_called_once()
+    # the dataset's motion compensation reaches the request (and from there the sequence loaders)
+    resolved_request = resolve.call_args.args[0]
+    assert resolved_request.motion_compensation_method == "exact"
+    assert resolved_request.motion_compensation_interpolation_tolerance_m == 3e-4
     assert result.backend is backend
     assert result.request is request
     assert cached_result is result

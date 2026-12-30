@@ -13,7 +13,7 @@ from omegaconf import DictConfig, open_dict
 from pydantic import field_validator, model_validator
 
 from nurec.config.base_schema import BaseConfigSchema, Field
-from nurec.config.model import RendererBackend
+from nurec.config.model import CameraTilingMode, RendererBackend
 from nurec.utils.cli import config_to_cli_options
 
 
@@ -23,7 +23,7 @@ DEFAULT_BACKEND_CACHE_WAIT_TIMEOUT_S = 120.0
 # Default coordinates for the Harmonizer checkpoint fields below (all CLI-overridable).
 HARMONIZER_CACHE_DIR = "~/.cache/nurec/harmonizer"
 
-HARMONIZER_NONTEMPORAL_MODEL_URL = "https://huggingface.co/nvidia/Harmonizer/blob/main/harmonizer_nontemporal.pt"
+HARMONIZER_NONTEMPORAL_MODEL_URL = "https://huggingface.co/nvidia/Harmonizer/resolve/20ca33d4612b1e98e0526b3a7ee604af5b289f58/harmonizer_nontemporal.pt"
 HARMONIZER_NONTEMPORAL_MODEL_FILENAME = "harmonizer_nontemporal.pt"
 HARMONIZER_NONTEMPORAL_RESOLUTION = (576, 1024)
 
@@ -109,6 +109,21 @@ class GrpcServerConfig(BaseConfigSchema):
         ),
         default=RendererBackend.DEFAULT,
     )
+    gsplat_camera_tiling: CameraTilingMode = Field(
+        description=(
+            "Camera tiling for single-process gsplat serving. macro-auto keeps the configured tile size; "
+            "macro-8 uses 8x8 render tiles. Lidar tiling is unchanged."
+        ),
+        default="plain",
+    )
+    gsplat_tile_local_rays: bool = Field(
+        description=(
+            "Generate rays inside gsplat raster tiles for compatible global-shutter CUDA IPC camera batches. "
+            "Requires prefer_camera_batching=true and single-process serving with --renderer=gsplat. "
+            "Other requests retain stored world rays."
+        ),
+        default=False,
+    )
     allowed_image_formats: Optional[str] = Field(
         description=ALLOWED_IMAGE_FORMATS_DESCRIPTION,
         default=None,
@@ -178,7 +193,7 @@ class GrpcServerConfig(BaseConfigSchema):
     egocar_hood_cache_size: int = Field(
         description=(
             "Maximum number of egocar hood images cached on the render GPU per server process (least recently "
-            "used eviction). The bank directory itself is only listed at startup; a cached 1920x1080 hood is 33 MB."
+            "used eviction); a cached 1920x1080 hood is 33 MB."
         ),
         default=32,
     )
@@ -252,6 +267,14 @@ class GrpcServerConfig(BaseConfigSchema):
     @classmethod
     def _normalize_allowed_image_formats(cls, value: Optional[str]) -> Optional[str]:
         return normalize_allowed_image_formats(value)
+
+    @model_validator(mode="after")
+    def _validate_gsplat_options(self) -> "GrpcServerConfig":
+        if self.gsplat_camera_tiling != "plain" and self.renderer != RendererBackend.GSPLAT:
+            raise ValueError("Macro camera tiling requires --renderer=gsplat")
+        if self.gsplat_tile_local_rays and self.renderer != RendererBackend.GSPLAT:
+            raise ValueError("Tile-local rays require --renderer=gsplat")
+        return self
 
     @model_validator(mode="after")
     def _validate_positive_cache_sizes(self) -> "GrpcServerConfig":

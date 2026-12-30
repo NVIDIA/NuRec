@@ -1,0 +1,20 @@
+# @package _global_
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Run the convergence tracker on the background and both actor layers (the road layer is neither culled nor a donor).
+# It supplies the warm-up cull's ranking and, from trainer step 2500 (config step 5000 at training_step_scaling_factor
+# 2, after the cull), its donor gate keeps MCMC relocation and addition from copying rows whose contribution is in the
+# lowest 90 percent of their layer; if that would leave fewer than 8 percent of a layer's rows as donors, the gate
+# stands down for that pass. Follows the classic MCMC strategy's rows only. Selected by car2sim_15k.
+
+system:
+  convergence_tracker:
+    enabled: true
+    contribution_low_quantile: 0.9
+    donor_min_pool_share: 0.08
+    donor_from_step: 2500 # trainer step (not scaled by training_step_scaling_factor)
+    donor_exclude_rules:
+      - low_contribution: true
+    donor_layers: [background, dynamic_rigids, dynamic_deformables]
+    layers: [background, dynamic_rigids, dynamic_deformables]

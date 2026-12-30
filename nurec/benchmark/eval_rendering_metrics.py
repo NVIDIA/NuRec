@@ -22,6 +22,7 @@ import yaml
 from PIL import Image, ImageDraw, ImageFont
 from torchvision import transforms
 
+from nurec.benchmark.lpas_scoring import load_scorer, resolve_quality_checkpoint, score_renders
 from nurec.benchmark.utils import (
     ObjectDataLoader,
     load_camera_offset_json,
@@ -801,6 +802,7 @@ class MetricsStore:
         file_path: str,
         statistics_only: bool = True,
         exclude_metric_groups: Optional[Iterable[str]] = ("diagnostic",),
+        lpas_summary: Optional[dict] = None,
     ) -> None:
         """Save the metrics to a YAML file.
 
@@ -819,6 +821,8 @@ class MetricsStore:
         data_to_save: Dict[str, Any] = {}
         data_to_save["per_sequence_metrics"] = per_sequence_metrics
         data_to_save["cross_sequence_metrics"] = cross_sequence_metrics
+        if lpas_summary is not None:
+            data_to_save["render_quality"] = lpas_summary
         if not statistics_only:
             data_to_save["per_frame_metrics"] = per_frame_metrics
 
@@ -1157,9 +1161,9 @@ def compute_object_level_metrics(
     "Image sequences are expected as <gt-dir>/camera_images/<image-seq>/<frame-timestamp>.<ext>, "
     "per-image-sequence masks as <gt-dir>/camera_ego_masks/<image-seq>.png. "
     "The input masks are expected to be zero where pixels are valid. "
-    "Required for image-level metrics, ignored when using --object-level-metrics, but this argument must be always provided. "
-    "If you are using object-level metrics, you can provide a dummy directory here.",
-    required=True,
+    "Not needed for --metrics=lpas alone. With --object-level-metrics, the image-level pass runs only if this "
+    "directory exists; pass a path that does not exist for object-level metrics only.",
+    default="",
 )
 @click.option(
     "--output-dir",
@@ -1208,12 +1212,18 @@ def compute_object_level_metrics(
 )
 @click.option(
     "--metrics",
-    type=click.Choice(["psnr", "ssim", "lpips", "ref", "rlcf", "lm", "rmtf"], case_sensitive=False),
+    type=click.Choice([*IMAGE_COMPARISON_METRICS, "lpas"], case_sensitive=False),
     multiple=True,
     help="Metrics to compute for image-level evaluation. Can be specified multiple times. "
-    "Supported: psnr, ssim, lpips, ref, rlcf, lm, rmtf. Default: psnr",
+    "Supported: psnr, ssim, lpips, ref, rlcf, lm, rmtf, lpas. Default: psnr",
     default=("psnr",),
 )
+@click.option(
+    "--lpas-checkpoint", default="", help="Classifier checkpoint path or filename in the Hub model repository."
+)
+@click.option("--lpas-model", default="", help="Optional Hugging Face model repository for LPAS.")
+@click.option("--lpas-revision", default="", help="Full Hugging Face commit SHA for a hosted LPAS checkpoint.")
+@click.option("--clip-id", default=None, help="Clip identifier to record with the LPAS summary.")
 @click.option(
     "--lpips-net-type",
     type=click.Choice(["alex", "vgg", "squeeze"]),
@@ -1319,11 +1329,16 @@ def compute_object_level_metrics(
     default=False,
 )
 @click.option(
-    "--require-object-metrics",
-    is_flag=True,
-    help="Fail when the object-level pass scores no crops. Without it, missing videos and "
-    "per-sequence failures are logged and skipped, and the command still exits 0.",
-    default=False,
+    "--require-object-metrics/--allow-no-object-metrics",
+    help="Fail when the object-level pass scores no crops. Missing videos and per-sequence failures are "
+    "logged and skipped, so with --allow-no-object-metrics the command exits 0 having scored nothing.",
+    default=True,
+)
+@click.option(
+    "--object-output-dir",
+    type=str,
+    help="Directory for the object-level metrics (one subdirectory per sequence). Defaults to --output-dir.",
+    default=None,
 )
 @click.option(
     "--save-parquet/--no-save-parquet",
@@ -1368,10 +1383,15 @@ def eval_rendering_metrics(
     viz_samples_per_track: int,
     no_detailed_metrics: bool,
     require_object_metrics: bool,
+    object_output_dir: Optional[str],
     save_parquet: bool,
     save_csv: bool,
     save_yaml: bool,
     explicit_path_pattern: Optional[str] = None,
+    lpas_checkpoint: str = "",
+    lpas_model: str = "",
+    lpas_revision: str = "",
+    clip_id: Optional[str] = None,
 ) -> None:
     """Evaluates rendering metrics on a directory of rendered images/w.r.t. to a directory of ground-truth images
     for multiple image sequences (typically one image sequence per camera).
@@ -1384,9 +1404,9 @@ def eval_rendering_metrics(
     GT images can therefore be exported at their original resolution once, and sequences rendered at
     different resolutions can be evaluated without having to re-export the GT at each resolution.
 
-    When --object-level-metrics is enabled, evaluates per-object semantic
+    When --object-level-metrics is enabled, also evaluates per-object semantic
     and perceptual quality using 3D bounding boxes from shard data and
-    rendered video frames, bypassing GT image directory requirements.
+    rendered video frames. The image-level pass then runs only if --gt-dir exists.
     """
 
     if not os.path.isdir(render_dir):
@@ -1395,25 +1415,67 @@ def eval_rendering_metrics(
     if visualization_multiplier is not None and visualization_multiplier <= 0.0:
         raise ValueError("--visualization-multiplier must be positive or None")
 
-    # Validate gt_dir only if doing image-level metrics
-    if not object_level_metrics and not os.path.isdir(gt_dir):
+    run_lpas = "lpas" in metrics
+    metrics = tuple(name for name in metrics if name != "lpas")  # Only paired metrics use the comparison manager.
+    if (metrics or object_level_metrics) and not gt_dir:
+        raise click.UsageError("--gt-dir is required unless evaluating only --metrics=lpas")
+    if metrics and not object_level_metrics and not os.path.isdir(gt_dir):
         raise ValueError(f"Missing directory {gt_dir}")
 
-    rendered_seq_ids = [d for d in os.listdir(render_dir) if os.path.isdir(os.path.join(render_dir, d))]
+    lpas_output = Path(output_dir) / "render_quality"
+    rendered_seq_ids = [
+        camera.name
+        for camera in Path(render_dir).iterdir()
+        if camera.is_dir() and (not run_lpas or camera.resolve() != lpas_output.resolve())
+    ]
     log.info("Found %d rendered sequences: %s", len(rendered_seq_ids), rendered_seq_ids)
 
     metrics_store = MetricsStore()
 
-    # TODO(DESIGN): Metric computation strategy
-    # Current: Metrics with similar inputs can be computed together (e.g. PSNR; SSIM); metrics with different
-    #          input types require command-line flags to select which type to compute (e.g. object-level metrics).
-    # Future: Auto-detect and compute all metrics supported by the provided inputs
-    #         (e.g., if both gt_dir or rendered_dir (containing video/images) and shard_pattern (containing shard files)
-    #         can be provided, compute both image-level and object-level metrics automatically).
+    lpas_summary = None
+    if run_lpas:
+        # LPAS scores the indexed raw RGB frames without the paired pass's masks or GT.
+        score = None
+        try:
+            checkpoint = resolve_quality_checkpoint(lpas_checkpoint, lpas_model, lpas_revision)
+            score, digest = load_scorer(checkpoint, str(DEFAULT_TORCH_DEVICE))
+            scored, lpas_summary = score_renders(
+                Path(render_dir),
+                tuple(sorted(rendered_seq_ids)),
+                lpas_output,
+                score,
+                batch_size=32,
+                window_size=5,
+                clip_id=clip_id,
+                checkpoint_sha256=digest,
+                model=lpas_model if not Path(lpas_checkpoint).is_absolute() else None,
+                revision=lpas_revision.lower(),
+                max_frames=max_frames,
+            )
+        except Exception as exc:
+            # The classifier is optional in a mixed evaluation. Never suppress a failure from the paired pass.
+            reason = f"{type(exc).__name__}: {exc}"
+            lpas_summary = {"schema_version": 1, "clip_id": clip_id, "window_frames": 5, "absent_reason": reason}
+            log.warning("Render quality score unavailable: %s", reason)
+            try:
+                lpas_output.mkdir(parents=True, exist_ok=True)
+                (lpas_output / "frames.csv").unlink(missing_ok=True)
+                (lpas_output / "summary.json").write_text(json.dumps(lpas_summary, indent=2) + "\n")
+            except OSError as write_error:
+                log.warning("Cannot update classifier detail files in %s: %s", lpas_output, write_error)
+            if not metrics and not object_level_metrics:
+                raise click.ClickException(reason) from exc
+        else:
+            for frame, severity in scored:
+                metrics_store.add_metric(
+                    frame.camera, Path(frame.file_name).stem, "lpas", severity, "full_frame", frame.timestamp_us
+                )
+        finally:
+            del score  # Release the classifier before loading LPIPS and the object-level models.
 
-    # Two separate paths: image-level OR object-level metrics
-    if not object_level_metrics:
-        # Image-level metrics only (default, backward compatible).
+    image_level_metrics = bool(metrics) and (not object_level_metrics or os.path.isdir(gt_dir))
+    if image_level_metrics:
+        records_before_comparison = len(metrics_store)
         # Create MetricManager for image-level metrics (psnr/ssim/lpips...).
         device = "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -1606,6 +1668,9 @@ def eval_rendering_metrics(
                         os.path.join(seq_output_dir, image_name + ".jpg"), quality=visualization_jpeg_quality
                     )
 
+        if len(metrics_store) == records_before_comparison:
+            raise click.ClickException("image-level metrics scored no frames")
+
     # Object-level metrics computation
     if object_level_metrics:
         if (explicit_path_pattern is None) == (dataset_path is None):
@@ -1658,7 +1723,7 @@ def eval_rendering_metrics(
                     rendered_video_path=rendered_video_path,
                     shard_pattern=shard_source,
                     camera_id=rendered_seq_id,  # Assume seq_id matches camera_id
-                    output_dir=os.path.join(output_dir, rendered_seq_id),
+                    output_dir=os.path.join(object_output_dir or output_dir, rendered_seq_id),
                     x_offset=x_offset,
                     y_offset=y_offset,
                     z_offset=z_offset,
@@ -1696,7 +1761,7 @@ def eval_rendering_metrics(
         os.makedirs(output_dir, exist_ok=True)
         metrics_yaml_path = os.path.join(output_dir, "rendering_metrics.yaml")
         log.info("Saving metrics to %s", metrics_yaml_path)
-        metrics_store.save_yaml(metrics_yaml_path)
+        metrics_store.save_yaml(metrics_yaml_path, lpas_summary=lpas_summary)
 
     if save_csv:
         # Save image-level rendering metrics to CSV (useful for Kratos upload)

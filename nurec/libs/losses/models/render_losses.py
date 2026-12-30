@@ -8,7 +8,12 @@ from typing import Any, List, Optional, cast
 
 import torch
 
-from gsplat.losses import FusedGroundGaussiansLosses
+from gsplat.losses import (
+    FusedGroundGaussiansLosses,
+    depth_normal_consistency,
+    nearest_bound_anchor_distances,
+    reduce_mean,
+)
 
 from nurec.config.trainer import TrainerConfig
 from nurec.datasets.base import BaseDataset
@@ -384,6 +389,97 @@ class NormalLoss(BaseRenderLoss, BaseLossWithSemanticWeights):
             gt_normal.reshape(-1, 3),
             frame_labels=camera.labels,
             reduce_mask=normal_loss_mask.float().unsqueeze(-1),
+        )
+
+
+@register_loss("depth_normal_consistency")
+class DepthNormalConsistencyLoss(BaseRenderLoss):
+    """Wire calibrated image rays and expected hit distance to gsplat's loss."""
+
+    def __init__(self, config: LossItemConfig, trainer_config: TrainerConfig, **kwargs) -> None:
+        super().__init__("depth_normal_consistency", config, trainer_config, **kwargs)
+        if config.fn != "normal_cosine" or config.reduce.name != "mean":
+            raise ValueError("depth_normal_consistency requires fn=normal_cosine and reduce.name=mean")
+        self.min_opacity = config.depth_normal_min_opacity
+        self.max_relative_depth_jump = config.depth_normal_max_relative_depth_jump
+        self.detach_depth = config.depth_normal_detach_depth
+        self.semantic_classes = config.semantic_classes
+        self._semantic_class_ids: tuple[int, ...] | None = None
+
+    def initialize(self, train_dataset: BaseDataset) -> None:
+        super().initialize(train_dataset)
+        if self.lambda_ <= 0 or not self.semantic_classes:
+            return
+        get_mapping = getattr(train_dataset.get_datasource(), "get_semantic_classes_map", None)
+        if get_mapping is None:
+            raise ValueError("DN semantic_classes requires a datasource with camera semantic class mapping")
+        mapping = get_mapping(camera_semantics=True, lidar_semantics=False)
+        if mapping is None:
+            raise ValueError("DN semantic_classes requires camera semantic labels and class mapping")
+        unknown = set(self.semantic_classes) - mapping.keys()
+        if unknown:
+            raise ValueError(f"DN semantic_classes contains unknown classes: {sorted(unknown)}")
+        ids = tuple(sorted({mapping[name] for name in self.semantic_classes}))
+        if any(class_id < 0 or class_id > 255 for class_id in ids):
+            raise ValueError("DN semantic_classes requires valid uint8 camera class IDs")
+        self._semantic_class_ids = ids
+
+    def forward(
+        self,
+        results: GaussiansCompositeReturn,
+        target: DataAndRenderingBatch,
+        model: BaseModel,
+    ) -> Optional[LossReturn]:
+        if target.data.camera is None:
+            return None
+        if target.rendering is None or target.rendering.camera is None:
+            raise ValueError("depth_normal_consistency requires calibrated camera rays")
+        rendered = results.rendered_cam
+        if rendered is None or rendered.distance is None or rendered.normal is None:
+            raise ValueError("depth_normal_consistency requires camera distance and normal outputs")
+        renderer = model.config.renderer
+        if renderer.name != "3dgut-gsplat" or not renderer.use_rays:
+            raise ValueError("depth_normal_consistency requires 3dgut-gsplat with use_rays=True")
+        rays = target.rendering.camera.rays
+        shape = rays.shape[:-1]
+        labels = target.data.camera.labels
+        valid = labels.get_mask_flags_none(RayFlags.INVALID | RayFlags.HARMONIZED | RayFlags.SKY_SEMANTIC)
+        if valid.shape != (*shape, 1):
+            raise ValueError("depth_normal_consistency requires a spatial camera grid matching label flags")
+        if self.semantic_classes is not None:
+            semantic_mask = torch.zeros_like(valid)
+            if self.semantic_classes:
+                if self._semantic_class_ids is None:
+                    raise ValueError("DN semantic_classes must be initialized with the training dataset")
+                if labels.semantic is None:
+                    raise ValueError("DN semantic_classes requires camera semantic labels")
+                if labels.semantic.shape != valid.shape:
+                    raise ValueError("DN semantic labels must match the camera grid")
+                for class_id in self._semantic_class_ids:
+                    semantic_mask |= labels.semantic == class_id
+            # Pass selection into the five-point stencil, not just the final loss:
+            # unselected neighboring depths must not receive DN gradients.
+            valid = valid & semantic_mask
+        # Match the camera renderer's mode; never label accumulated distance as expected.
+        distance_mode = "Ed" if renderer.distance_mode_camera == "expected" else "d"
+        render_mode = f"RGB-{distance_mode}" if renderer.outputs.camera.enable_features else distance_mode
+        result = depth_normal_consistency(
+            rendered.distance.reshape(shape),
+            rendered.normal.reshape(*shape, 3),
+            rendered.opacity.reshape(shape),
+            rays,
+            valid.squeeze(-1),
+            render_mode=render_mode,
+            min_opacity=self.min_opacity,
+            max_relative_depth_jump=self.max_relative_depth_jump,
+            detach_depth=self.detach_depth,
+        )
+        return LossReturn(
+            name=self.name,
+            lambda_=self.lambda_,
+            value=result.loss,
+            reduce_fn=self.reduce_fn,
+            reduce_mask=result.valid.to(result.loss.dtype),
         )
 
 
@@ -1216,7 +1312,6 @@ class RoadGaussiansLoss(BaseRenderLoss):
             return None
         if (camera := rendering.camera) is None:
             return None
-        assert camera.b == 1, f"Expected camera batch size to be 1, got {camera.b}"
 
         assert isinstance(model, self.supported_model_types), (
             f"{self.__class__.__name__} is only defined for {[cls.__name__ for cls in self.supported_model_types]}"
@@ -1233,15 +1328,25 @@ class RoadGaussiansLoss(BaseRenderLoss):
         # Raw stored parameters: the loss normalizes and reorders them itself,
         # which saves the separate F.normalize + cat launches every step.
         rotations_world = node.get_rotations(quaternion_format="wxyz", preactivation=True)
-        # camera.poses_tquat_startend has shape (batch_size == 1, 2, 7)
-        tquat_cam_world = camera.poses_tquat_startend.squeeze(0)[0]
-
-        # Use the direct forward method
-        distort_3d_loss = self.forward_direct(
-            positions_world,
-            rotations_world,
-            tquat_cam_world,
-        )
+        # camera.poses_tquat_startend has shape (views, 2, 7). All views use the same depth bins.
+        tquats_cam_world = camera.poses_tquat_startend[:, 0]
+        random_values = self._make_random_values(positions_world.device, positions_world.dtype)
+        per_view = [
+            self.forward_direct(positions_world, rotations_world, tquat, random_values) for tquat in tquats_cam_world
+        ]
+        # A nonlinear loss function must run before the mean over views.
+        if len(per_view) > 1 and not self._scalar_epilogue_is_identity:
+            returns = [self.apply_loss_fn(value) for value in per_view]
+            mean_value = torch.stack([result.reduced_value for result in returns]).mean()
+            return LossReturn(
+                name=self.name,
+                lambda_=self.lambda_,
+                value=torch.stack([unpack_optional(result.value) for result in returns]).mean(dim=0),
+                reduce_fn=self.reduce_fn,
+                _reduced_value=mean_value,
+            )
+        # One view and the fused identity path keep their existing epilogue.
+        distort_3d_loss = per_view[0] if len(per_view) == 1 else torch.stack(per_view).mean(dim=0)
 
         if self._scalar_epilogue_is_identity and distort_3d_loss.is_cuda and distort_3d_loss.numel() == 1:
             # Weight the native scalar directly (no launch when lambda_ is 1.0).
@@ -1269,6 +1374,10 @@ class GaussianScaleLoss(BaseRenderLoss):
         loss_name = "gaussian_scale"
         super().__init__(loss_name, config, trainer_config, **kwargs)
         self.layer_lambdas = config.layer_lambdas or {}
+        # Only camera counts sum the per-view contributions. Occlusion-aware weights stay a union.
+        self.grows_with_camera_views = self.requires_camera_view_counts = (
+            self.visibility_filter and not self.occlusion_aware
+        )
 
     def forward(
         self,
@@ -1292,6 +1401,7 @@ class GaussianScaleLoss(BaseRenderLoss):
             dtype=all_scales.dtype,
             visibility_filter=self.visibility_filter,
             occlusion_aware=self.occlusion_aware,
+            view_counts=True,
         ).view(-1, *[1] * (all_scales.ndim - 1))
         if self.visibility_filter:
             _maybe_update_mcmc_visibility_counters(
@@ -1300,7 +1410,126 @@ class GaussianScaleLoss(BaseRenderLoss):
                 visibility=visibility,
             )
 
+        if (
+            self.visibility_filter
+            and not self.occlusion_aware
+            and results.rendered_cam is not None
+            and results.rendered_cam.visibility_count is not None
+        ):
+            # Apply nonlinear functions before the count, so square receives count rather than count squared.
+            return LossReturn(
+                name=self.name,
+                lambda_=self.lambda_,
+                value=self.loss_fn(all_scales * (visibility > 0)) * visibility,
+                reduce_fn=self.reduce_fn,
+            )
         return self.apply_loss_fn(all_scales * visibility)
+
+
+@register_loss("gaussian_screen_footprint_tail")
+class GaussianScreenFootprintTailLoss(BaseRenderLoss):
+    """Penalize oversized visible background splats in normalized screen space.
+
+    GSplat's integer projected radii provide the exact forward footprint but
+    have no gradient. A straight-through estimator uses the differentiable
+    angular bounding-sphere radius for the backward pass, locally calibrated
+    to the measured pixel radius. This keeps the criterion resolution-normalized
+    and camera-dependent while avoiding a non-differentiable no-op loss.
+    """
+
+    supported_model_types = (GaussiansComposite,)
+
+    def __init__(self, config: LossItemConfig, trainer_config: TrainerConfig, **kwargs) -> None:
+        super().__init__("gaussian_screen_footprint_tail", config, trainer_config, **kwargs)
+        if config.fn != "identity":
+            raise ValueError("gaussian_screen_footprint_tail requires fn=identity")
+        if config.reduce.name != "sum":
+            raise ValueError("gaussian_screen_footprint_tail requires reduce.name=sum")
+        if not config.visibility_filter:
+            raise ValueError("gaussian_screen_footprint_tail requires visibility_filter=true")
+        if config.occlusion_aware:
+            raise ValueError("gaussian_screen_footprint_tail does not support occlusion_aware=true")
+        if config.layer_name is None:
+            raise ValueError("gaussian_screen_footprint_tail requires layer_name")
+        if config.screen_footprint_radius_fraction_cap is None:
+            raise ValueError("gaussian_screen_footprint_tail requires screen_footprint_radius_fraction_cap")
+        if config.screen_footprint_reference_count is None:
+            raise ValueError("gaussian_screen_footprint_tail requires screen_footprint_reference_count")
+
+        self.layer_name = config.layer_name
+        self.radius_fraction_cap = float(config.screen_footprint_radius_fraction_cap)
+        self.reference_count = float(config.screen_footprint_reference_count)
+        self.world_backstop_m = config.screen_footprint_world_backstop_m
+        self.world_backstop_weight = float(config.screen_footprint_world_backstop_weight)
+        if self.world_backstop_weight > 0.0 and self.world_backstop_m is None:
+            raise ValueError("screen_footprint_world_backstop_m is required when its weight is positive")
+
+    def forward(
+        self,
+        results: GaussiansCompositeReturn,
+        target: DataAndRenderingBatch,
+        model: BaseModel,
+    ) -> Optional[LossReturn]:
+        assert isinstance(model, self.supported_model_types), (
+            f"{self.__class__.__name__} is only defined for {[cls.__name__ for cls in self.supported_model_types]}"
+        )
+        if self.layer_name not in model.gaussians_nodes:
+            return None
+        if target.rendering is None or target.rendering.camera is None:
+            return None
+        rendered = results.rendered_cam
+        if rendered is None:
+            return None
+        measured_radius_px = rendered.projected_pixel_radius_max
+        if measured_radius_px is None:
+            raise ValueError("gaussian_screen_footprint_tail requires projected_pixel_radius_max")
+
+        camera = target.rendering.camera
+        if camera.b != 1:
+            raise ValueError(f"gaussian_screen_footprint_tail requires camera batch 1, got {camera.b}")
+        if camera.h <= 0 or camera.w <= 0:
+            raise ValueError(f"invalid camera resolution {camera.w}x{camera.h}")
+
+        node_ids = model.get_gaussians_node_ids()
+        counts = [model.gaussians_nodes[node_id].get_num_gaussians() for node_id in node_ids]
+        total_count = sum(counts)
+        if measured_radius_px.numel() != total_count:
+            raise ValueError(f"projected radius row mismatch: {measured_radius_px.numel()} != {total_count}")
+        layer_index = node_ids.index(self.layer_name)
+        layer_start = sum(counts[:layer_index])
+        layer_count = counts[layer_index]
+        if rendered.visibility is None or rendered.visibility.shape != (total_count,):
+            raise ValueError("gaussian_screen_footprint_tail requires camera visibility for each Gaussian")
+        layer_rows = slice(layer_start, layer_start + layer_count)
+        radius_px = measured_radius_px[layer_rows].float()
+        visible = rendered.visibility[layer_rows]
+
+        layer = model.gaussians_nodes[self.layer_name]
+        scales = layer.get_scales()
+        positions = layer.get_positions()
+        camera_position = camera.poses_tquat_startend[0, 0, :3]
+        center_distance = torch.linalg.vector_norm(positions - camera_position, dim=-1).clamp_min(1.0e-6)
+        max_axis = scales.amax(dim=-1)
+        angular_radius = torch.atan2(max_axis, center_distance)
+        analytic_fraction = angular_radius / torch.pi
+
+        image_diagonal_px = float((camera.h**2 + camera.w**2) ** 0.5)
+        measured_fraction = radius_px / image_diagonal_px
+        local_calibration = (measured_fraction.detach() / analytic_fraction.detach().clamp_min(1.0e-8)).clamp(0.25, 4.0)
+        surrogate_fraction = analytic_fraction * local_calibration
+        footprint_fraction = surrogate_fraction + (measured_fraction - surrogate_fraction).detach()
+
+        log_ratio = torch.log(
+            footprint_fraction.clamp_min(torch.finfo(footprint_fraction.dtype).tiny) / self.radius_fraction_cap
+        )
+        penalty = torch.relu(log_ratio).square()
+        if self.world_backstop_weight > 0.0:
+            assert self.world_backstop_m is not None
+            world_ratio = torch.log(max_axis.clamp_min(torch.finfo(scales.dtype).tiny) / self.world_backstop_m)
+            penalty = penalty + self.world_backstop_weight * torch.relu(world_ratio).square()
+
+        normalized_penalty = penalty * visible / self.reference_count
+        return self.apply_loss_fn(normalized_penalty)
 
 
 @register_loss("gaussian_density")
@@ -1314,6 +1543,10 @@ class GaussianDensityLoss(BaseRenderLoss):
         loss_name = "gaussian_density"
         super().__init__(loss_name, config, trainer_config, **kwargs)
         self.layer_lambdas = config.layer_lambdas or {}
+        # Only camera counts sum the per-view contributions. Occlusion-aware weights stay a union.
+        self.grows_with_camera_views = self.requires_camera_view_counts = (
+            self.visibility_filter and not self.occlusion_aware
+        )
 
     def forward(
         self,
@@ -1337,6 +1570,7 @@ class GaussianDensityLoss(BaseRenderLoss):
             dtype=all_densities.dtype,
             visibility_filter=self.visibility_filter,
             occlusion_aware=self.occlusion_aware,
+            view_counts=True,
         ).view(-1, *[1] * (all_densities.ndim - 1))
         if self.visibility_filter:
             _maybe_update_mcmc_visibility_counters(
@@ -1345,6 +1579,19 @@ class GaussianDensityLoss(BaseRenderLoss):
                 visibility=visibility,
             )
 
+        if (
+            self.visibility_filter
+            and not self.occlusion_aware
+            and results.rendered_cam is not None
+            and results.rendered_cam.visibility_count is not None
+        ):
+            # Apply nonlinear functions before the count, so square receives count rather than count squared.
+            return LossReturn(
+                name=self.name,
+                lambda_=self.lambda_,
+                value=self.loss_fn(all_densities * (visibility > 0)) * visibility,
+                reduce_fn=self.reduce_fn,
+            )
         return self.apply_loss_fn(all_densities * visibility)
 
 
@@ -1568,6 +1815,8 @@ class LPIPSLoss(BaseRenderLoss, BaseLossWithSemanticWeights):
         assert config.fn == "lpips", "LPIPSLoss is only compatible with lpips loss function"
         self.per_image_loss = True
         self.limit_max_resolution: int = config.limit_max_resolution or -1
+        # One value per camera view: ``reduce: sum`` sums the views of a step.
+        self.grows_with_camera_views = config.reduce.name == "sum"
 
     def _get_network(self, device: torch.device) -> LPIPSNetwork:
         if self.network is None:
@@ -1620,3 +1869,70 @@ class LPIPSLoss(BaseRenderLoss, BaseLossWithSemanticWeights):
         return self.apply_loss_fn(
             pred_rgb, gt_rgb, self._get_network(pred_rgb.device), frame_labels=labels, frame_labels_mask=None
         )
+
+
+@register_loss("anchor_loss")
+class AnchorLoss(BaseRenderLoss):
+    """Simuli anchor architecture: pull each anchored layer's Gaussians toward their nearest anchor
+    Gaussians (indexed via `gaussian_anchor_ids` into the anchor/depth layer's `gaussian_unique_ids`).
+    No-op unless a layer sets `anchor_layer`.
+    """
+
+    supported_model_types = (GaussiansComposite,)
+
+    def __init__(self, config: LossItemConfig, trainer_config: TrainerConfig, **kwargs) -> None:
+        super().__init__("anchor", config, trainer_config, **kwargs)
+        self.anchor_layer_detach = config.anchor_layer_detach
+
+    def forward(
+        self,
+        results: GaussiansCompositeReturn,
+        target: DataAndRenderingBatch,
+        model: BaseModel,
+    ) -> Optional[LossReturn]:
+        assert isinstance(model, self.supported_model_types), (
+            f"{self.__class__.__name__} is only defined for {[cls.__name__ for cls in self.supported_model_types]}"
+        )
+
+        anchor_distances_list = []
+        for node_id in model.get_gaussians_node_ids():
+            node = model.gaussians_nodes[node_id]
+            if node.config.anchor_layer is None:
+                continue
+            assert isinstance(node.gaussian_anchor_ids, torch.Tensor), "gaussian_anchor_ids must be initialized"
+            anchor_node = model.gaussians_nodes[node.config.anchor_layer]
+            assert isinstance(anchor_node.gaussian_unique_ids, torch.Tensor), (
+                "anchor_node's gaussian_unique_ids must be initialized"
+            )
+            if node.gaussian_anchor_ids.shape[0] == 0 or anchor_node.gaussian_unique_ids.shape[0] == 0:
+                continue
+            if node.gaussian_anchor_ids.max() == -1:
+                continue
+
+            # Unique ids are sparse (MCMC mints fresh ids far above the initial row indices), so resolve each
+            # anchor id by sorted search instead of a table indexed by id. Missing (-1) and stale ids (anchors
+            # removed since the last rebind) have no match: their distance is +inf, so a Gaussian whose K
+            # anchors are all unresolved is dropped by the isfinite() mask below.
+            sorted_unique_ids, order = torch.sort(anchor_node.gaussian_unique_ids)
+            anchor_node_positions: torch.Tensor = anchor_node.positions
+            if self.anchor_layer_detach:
+                anchor_node_positions = anchor_node_positions.detach()
+            rows = torch.searchsorted(sorted_unique_ids, node.gaussian_anchor_ids).clamp_max(
+                sorted_unique_ids.shape[0] - 1
+            )
+            resolved = sorted_unique_ids[rows] == node.gaussian_anchor_ids
+            node_anchoring = anchor_node_positions[order[rows]]
+            node_anchor_distances = nearest_bound_anchor_distances(node.positions, node_anchoring, resolved)
+            # Positive ids can all be stale (their anchors removed by MCMC since the last rebind); an empty
+            # tensor here would make the reduced loss NaN.
+            if node_anchor_distances.numel() > 0:
+                anchor_distances_list.append(node_anchor_distances)
+
+        if len(anchor_distances_list) == 0:
+            return None
+        anchor_distances = torch.cat(anchor_distances_list)
+        if isinstance(self.reduce_fn, MeanReduceFn):
+            # gsplat owns both nearest-anchor math and the global mean (not a mean of layer means).
+            reduced = reduce_mean(self.loss_fn(anchor_distances))
+            return LossReturn(name=self.name, lambda_=self.lambda_, value=reduced, reduce_fn=self.reduce_fn)
+        return self.apply_loss_fn(anchor_distances)

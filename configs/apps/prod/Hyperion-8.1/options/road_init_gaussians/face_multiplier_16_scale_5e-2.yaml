@@ -1,0 +1,13 @@
+# @package _global_
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Start the road with 16 Gaussians per ground-mesh face on average (default 4), in-plane scale 0.05 m (default 0.1 m).
+# For camera_ground_mesh_road; the other road initializers ignore surface_init_face_multiplier.
+
+model:
+  layers:
+    road:
+      initialization:
+        surface_init_face_multiplier: 16.0
+        default_scale: [0.05, 0.05, 0.001]

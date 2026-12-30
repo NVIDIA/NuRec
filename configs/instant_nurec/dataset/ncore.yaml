@@ -26,6 +26,8 @@ cuboids_component_group: default
 subrange_json_path: null
 
 open_consolidated: true
+motion_compensation_method: interpolated # How lidar / radar point clouds are motion-compensated [interpolated (within 1e-5 m of exact, ~5x faster), exact]
+motion_compensation_interpolation_tolerance_m: null # Maximum deviation of 'interpolated' from exact motion compensation in meters (null: NCore's default, 1e-5 m)
 camera_max_fov_deg: 190.0
 
 n_camera_mask_dilation_iterations: 10

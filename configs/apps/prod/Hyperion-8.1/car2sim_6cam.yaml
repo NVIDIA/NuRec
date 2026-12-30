@@ -31,6 +31,8 @@ defaults:
   - /apps/prod/Hyperion-8.1/options/road_init_points: "400000"
   - /apps/prod/Hyperion-8.1/options/dynamic_rigids_init_points: "300000"
   - /apps/prod/Hyperion-8.1/options/dynamic_deformables_init_points: "300000"
+  - /apps/prod/Hyperion-8.1/options/dynamic_deformables_init: gemx_body_lidar
+  - /apps/prod/Hyperion-8.1/options/dynamic_deformables_model: motion_basis
   - /apps/prod/Hyperion-8.1/options/vehicle_light_layer: dynamic_15000
   - /apps/prod/options/temporal_appearance@model.layers.dynamic_rigids: fourier_features_dim_20
   - /apps/prod/options/temporal_appearance@model.layers.background: fourier_features_dim_5
@@ -67,9 +69,10 @@ defaults:
   - /apps/prod/Hyperion-8.1/options/ground_mesh_artifact: uncolored
   - /apps/prod/Hyperion-8.1/options/runtime_gc: usage_7e-1_every_10_steps
 
-  # Config-group overrides inherited from the base recipe.
+  - _self_
+  - /nighttime: null
+
+  # Hydra requires config-group overrides after ordinary defaults entries.
   - override /model/post_processing@model.post_processing.b: ppisp
   - override /model/post_processing@model.post_processing.c: null
   - override /logger: dummy
-
-  - _self_

@@ -69,6 +69,9 @@ def computeGaussianStatistics(system: GaussiansSystem, tile_size_m: float = 10.0
 
     totalGaussians = 0
     allPositions = []
+    # Simuli LiDAR-only layers are not part of the camera scene: report them per layer, keep them out of the
+    # overall, density and semantic statistics.
+    lidarOnlyLayers = frozenset(getattr(model.config, "lidar_layers", None) or ())
 
     # Try to get semantic classes map
     semanticClassesMap = system.get_ncore_semantic_classes_map()
@@ -86,11 +89,13 @@ def computeGaussianStatistics(system: GaussiansSystem, tile_size_m: float = 10.0
     # Collect statistics per layer
     for layerId, gaussianNode in model.gaussians_nodes.items():
         numGaussians = gaussianNode.get_num_gaussians()
-        totalGaussians += numGaussians
+        lidarOnly = layerId in lidarOnlyLayers
 
         # Get positions for this layer
         positions = gaussianNode.positions.detach().cpu()
-        allPositions.append(positions)
+        if not lidarOnly:
+            totalGaussians += numGaussians
+            allPositions.append(positions)
 
         # Get class labels if available (convert OmegaConf to plain list)
         classLabels = classLabelsAsList(model.config.layers[layerId].class_labels)
@@ -115,10 +120,11 @@ def computeGaussianStatistics(system: GaussiansSystem, tile_size_m: float = 10.0
             "area_xy_m2": areaXY,
             "density_per_m2": numGaussians / areaXY if areaXY > 0 else 0.0,
             "density_per_m3": numGaussians / volume if volume > 0 else 0.0,
+            "lidar_only": lidarOnly,
         }
 
         # Try to get semantic class predictions for this layer
-        if semanticClassesMap and numGaussians > 0:
+        if semanticClassesMap and numGaussians > 0 and not lidarOnly:
             try:
                 semanticLogits = gaussianNode.get_extra_signal_by_key("semantic_logits")
                 semanticPreds = semanticLogits.argmax(dim=1).cpu()
@@ -141,7 +147,7 @@ def computeGaussianStatistics(system: GaussiansSystem, tile_size_m: float = 10.0
         statistics["per_layer"][layerId] = layerStats
 
         # Print per-layer statistics
-        print(f"\n--- Layer: {layerId} ---")
+        print(f"\n--- Layer: {layerId}{' (LiDAR only, not in the overall statistics)' if lidarOnly else ''} ---")
         print(f"  Number of Gaussians: {numGaussians:,}")
         if classLabels:
             print(f"  Class Labels: {', '.join(str(label) for label in classLabels)}")
@@ -173,7 +179,8 @@ def computeGaussianStatistics(system: GaussiansSystem, tile_size_m: float = 10.0
 
     statistics["overall"] = {
         "total_gaussians": totalGaussians,
-        "num_layers": len(model.gaussians_nodes),
+        "num_layers": len(model.gaussians_nodes) - len(lidarOnlyLayers & set(model.gaussians_nodes)),
+        "lidar_only_layers": sorted(lidarOnlyLayers & set(model.gaussians_nodes)),
         "spatial_extent_m": {"x": overallExtent[0].item(), "y": overallExtent[1].item(), "z": overallExtent[2].item()},
         "volume_m3": overallVolume,
         "area_xy_m2": overallAreaXY,
@@ -186,7 +193,7 @@ def computeGaussianStatistics(system: GaussiansSystem, tile_size_m: float = 10.0
     print("OVERALL STATISTICS")
     print("=" * 80)
     print(f"Total Gaussians: {totalGaussians:,}")
-    print(f"Number of Layers: {len(model.gaussians_nodes)}")
+    print(f"Number of Layers: {statistics['overall']['num_layers']}")
     print(f"Overall Spatial Extent (m): X={overallExtent[0]}, Y={overallExtent[1]}, Z={overallExtent[2]}")
     print(f"Overall Area (XY plane): {overallAreaXY} m²")
     print(f"Overall Volume: {overallVolume} m³")
@@ -221,7 +228,9 @@ def computeGaussianStatistics(system: GaussiansSystem, tile_size_m: float = 10.0
 
         # Collect scales from all layers
         allScales = []
-        for _, gaussianNode in model.gaussians_nodes.items():
+        for layerId, gaussianNode in model.gaussians_nodes.items():
+            if layerId in lidarOnlyLayers:
+                continue
             scales = gaussianNode.get_scales(preactivation=False).detach().cpu()
             # Use average of the 3 scale components
             avgScales = scales.mean(dim=1)

@@ -11,7 +11,7 @@ import numpy as np
 
 from scipy.spatial.transform import Rotation
 
-from ncore.impl.common.transformations import is_within_3d_bboxes
+from ncore.geometry import is_within_3d_bboxes
 from ncore_validation.utils import (
     WORLD_ANCHORED_CUBOID_FRAMES,
     LidarCoverageIndex,

@@ -94,7 +94,7 @@ def test_cli_replaces_a_leftover_rle_file_only_with_overwrite(tmp_path: Path) ->
     result = _convert(mask_root, manifest_path)
 
     assert result.exit_code == 1
-    assert f"RLE mask already exists: {leftover}, rerun with --overwrite" in result.output
+    assert f"Mask already exists: {leftover}, rerun with --overwrite" in result.output
     assert isinstance(result.exception, SystemExit)
     assert _mask_format(manifest_path) is None
 

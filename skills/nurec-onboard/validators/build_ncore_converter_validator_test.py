@@ -673,7 +673,7 @@ def _make_package(parent: Path, name: str) -> None:
 class TestCheckPackageRename(ValidatorTestCase):
     """``_check_package_rename``: fail-closed guard rail for the single-token
     placeholder rename. ``ncore_converter_dir`` is a required build-summary
-    field (nurec-onboard/steps/build-ncore-converter/SKILL.md), so an absent/blank value
+    field (skills/build-ncore-converter/SKILL.md), so an absent/blank value
     or a path that is not an existing directory is a hard error rather than a
     silent skip."""
 

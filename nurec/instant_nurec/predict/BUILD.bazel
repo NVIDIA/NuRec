@@ -94,3 +94,12 @@ pytest_test(
         "//nurec/instant_nurec/utils:pylib",
     ],
 )
+
+pytest_test(
+    name = "export_usdz_test",
+    srcs = ["export_usdz_test.py"],
+    deps = [
+        ":pylib",
+        pip_requirement("numpy"),
+    ],
+)

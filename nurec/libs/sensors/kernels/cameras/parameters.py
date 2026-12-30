@@ -3,8 +3,7 @@
 
 """Camera parameter dataclasses for Layer 0 kernel operations.
 
-These dataclasses mirror the Slang structs and contain working parameters for GPU execution.
-They are used by Layer 0 kernels and created by Layer 2 models.
+These dataclasses mirror the Slang structs and carry the inputs for NRE’s GPU kernels.
 """
 
 from dataclasses import InitVar, dataclass, field
@@ -814,12 +813,12 @@ class FThetaProjection(CameraProjection):
         """Apply image domain transformation to camera parameters.
 
         Used when scaling/cropping images to maintain correct projections.
-        Follows ncore's FTheta transform conventions including the 0.5px offset.
+        The principal point and image points use a top-left corner origin.
 
         Args:
             image_domain_scale: Isotropic (float) or anisotropic (tuple) scaling factor
             image_domain_offset: Offset in the scaled image domain (for cropping)
-            new_resolution: Optional explicit new resolution (if None, computed from scale)
+            new_resolution: Accepted for compatibility. The caller owns the raster resolution.
 
         Returns:
             New FThetaProjection with transformed parameters
@@ -836,9 +835,7 @@ class FThetaProjection(CameraProjection):
         scale = torch.tensor([scale_u, scale_v], device=device, dtype=dtype)
         offset = torch.tensor(image_domain_offset, device=device, dtype=dtype)
 
-        # FTheta uses 0.5px offset convention for principal point
-        # Transform: (pp + 0.5) * scale - 0.5 - offset
-        new_principal_point = (self.principal_point + 0.5) * scale - 0.5 - offset
+        new_principal_point = self.principal_point * scale - offset
 
         # Get original polynomial coefficients (only use active degrees)
         fw_poly_orig = self.fw_poly[: self.fw_poly_degree + 1]
@@ -866,18 +863,14 @@ class FThetaProjection(CameraProjection):
         else:
             new_dbw_poly = dbw_poly_orig
 
-        # Incorporate anisotropic ratio into linear term A
-        # A = [c, d; e, 1] -> scale c and d by (scale_u / scale_v)
+        # Scale the first row of the affine matrix by the horizontal-to-vertical scale ratio.
         scale_ratio = scale_u / scale_v
         A_flat = self.intrinsics[_FTHETA_A_OFFSET:_FTHETA_AINV_OFFSET].clone()
-        A_flat[0] *= scale_ratio  # c
-        A_flat[1] *= scale_ratio  # d
+        A_flat[:2] *= scale_ratio
         new_A = A_flat.reshape(2, 2)
 
-        # Ainv = 1/(c-ed) * [1, -d; -e, c] -> recompute
-        c, d, e = A_flat[0], A_flat[1], A_flat[2]
-        det = c - e * d
-        new_Ainv = torch.tensor([[1, -d], [-e, c]], device=device, dtype=dtype) / det
+        a, b, c, d = A_flat.unbind()
+        new_Ainv = torch.stack((d, -b, -c, a)).reshape(2, 2) / (a * d - b * c)
 
         return FThetaProjection.from_components(
             principal_point=new_principal_point,

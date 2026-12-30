@@ -42,30 +42,9 @@ _CRITICAL_GAP_KEY_RE = re.compile(
 )
 _UNRESOLVED_RE = re.compile(r"UNRESOLVED:")
 _UNRESOLVED_EXPLICIT_KEY_RE = re.compile(r"UNRESOLVED:\s*(data\.[A-Za-z0-9_.\-\[\]]+)")
-_UNKNOWN_NUREC_ONBOARD_VERSION = "0.0.0+unknown"
-# The `version:` key of the workflow SKILL.md's YAML frontmatter, optionally quoted.
-_FRONTMATTER_VERSION_RE = re.compile(
-    r"""\A---\n(?:.*\n)*?version:\s*["']?([^"'\s#]+)["']?\s*(?:#.*)?\n(?:.*\n)*?---\n"""
-)
-
-
-def _read_nurec_onboard_version() -> str:
-    """Read NuRec Onboard's release version from the workflow SKILL.md frontmatter."""
-    skill_md = Path(__file__).parents[1] / "nurec-onboard" / "SKILL.md"
-    try:
-        text = skill_md.read_text()
-    except OSError:
-        return _UNKNOWN_NUREC_ONBOARD_VERSION
-    match = _FRONTMATTER_VERSION_RE.match(text)
-    if match is None:
-        return _UNKNOWN_NUREC_ONBOARD_VERSION
-    return match.group(1)
-
-
-NUREC_ONBOARD_VERSION = _read_nurec_onboard_version()
 
 # Keep these profile schema fragments in sync with
-# nurec-onboard/steps/audit-dataset/input-skeleton.yaml and nurec-onboard/steps/audit-dataset/SKILL.md.
+# skills/audit-dataset/assets/input-skeleton.yaml and skills/audit-dataset/SKILL.md.
 _REQUIRED_PROFILE_SECTION_FIELDS: dict[str, tuple[str, ...]] = {
     "file_layout": (
         "summary",
@@ -127,7 +106,7 @@ _REQUIRED_EXECUTION_FIELDS: tuple[str, ...] = (
     "max_config_iterations",
 )
 # Keep these profile schema fragments in sync with
-# nurec-onboard/steps/audit-dataset/input-skeleton.yaml and nurec-onboard/steps/audit-dataset/SKILL.md.
+# skills/audit-dataset/assets/input-skeleton.yaml and skills/audit-dataset/SKILL.md.
 _REQUIRED_PROFILE_LIST_ENTRY_FIELDS: dict[str, tuple[str, ...]] = {
     "pose_sources": (
         "id",
@@ -169,7 +148,7 @@ _REQUIRED_PROFILE_LIST_ENTRY_FIELDS: dict[str, tuple[str, ...]] = {
     ),
 }
 # Keep these profile schema fragments in sync with
-# nurec-onboard/steps/audit-dataset/input-skeleton.yaml and nurec-onboard/steps/audit-dataset/SKILL.md.
+# skills/audit-dataset/assets/input-skeleton.yaml and skills/audit-dataset/SKILL.md.
 _REQUIRED_PROFILE_NESTED_FIELDS: dict[str, tuple[str, ...]] = {
     "cameras": (
         "shutter.type",
@@ -726,9 +705,6 @@ def _validate_profile(
     if profile is None:
         return diagnostics
 
-    if profile.get("nurec_onboard_version") != NUREC_ONBOARD_VERSION:
-        diagnostics.append(f"audit_profile.nurec_onboard_version must be {NUREC_ONBOARD_VERSION!r}")
-
     data = generated_doc.get("data")
     if not isinstance(data, dict):
         data = {}
@@ -814,9 +790,6 @@ def _validate_from_args(args: list[str]) -> None:
     Raises:
         ValidationError: If the invocation or artifacts are invalid.
     """
-    if args == ["--print-nurec-onboard-version"]:
-        print(NUREC_ONBOARD_VERSION)
-        return
     if len(args) != 3:
         raise ValidationError(
             [
@@ -831,8 +804,6 @@ _USAGE = (
     'Usage: cd "$NUREC_ONBOARD_DIR" && bazel run '
     "//skills/nurec-onboard/validators:audit_dataset_validator -- "
     "<generated_input.yaml> <data_quality_report.md> <audit_profile.json>\n"
-    '       cd "$NUREC_ONBOARD_DIR" && bazel run '
-    "//skills/nurec-onboard/validators:audit_dataset_validator -- --print-nurec-onboard-version\n"
     "Validates the generated workflow input, audit report, and machine-readable "
     "audit profile emitted by audit-dataset.\n"
 )

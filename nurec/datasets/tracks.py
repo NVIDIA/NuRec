@@ -20,11 +20,19 @@ from nurec.utils.fields import field_enum
 from nurec.utils.geometry import se3_matrix_to_tquat, tquat_to_se3_matrix
 from nurec.utils.misc import get_pack_info_from_n
 from nurec.utils.packed_ops import linstep_interleave
-from nurec.utils.types import CuboidTracksData, CuboidTracksDataPack, FrameConversion, TrackFlags, TracksData
+from nurec.utils.types import AABB3D, CuboidTracksData, CuboidTracksDataPack, FrameConversion, TrackFlags, TracksData
 from nurec.visualdebugger import get_visualdebugger
 
 
 log = logging.getLogger(__name__)
+
+
+def _float32_matmul_input_dtype(device: torch.device) -> torch.dtype:
+    """The coarsest type a float32 matmul on ``device`` may round its inputs to under the current matmul precision."""
+    if torch.get_float32_matmul_precision() == "highest":
+        return torch.float32
+    # "high" and "medium" allow TF32 on CUDA, which keeps float16's 10-bit mantissa, and "medium" allows bfloat16 on CPU.
+    return torch.float16 if device.type == "cuda" else torch.bfloat16
 
 
 @dataclass(kw_only=True, slots=True)
@@ -1318,6 +1326,133 @@ class CuboidTracks(Tracks):
             return_dense_mask,
         )
         return mask.reshape(data_shape + (mask.shape[1],))
+
+    @staticmethod
+    def points_to_cuboid_frame(points: torch.Tensor, cuboid_pose: torch.Tensor) -> torch.Tensor:
+        """
+        Moves world points into the local frame of one cuboid pose
+
+        Inputs:
+        - points: 3d world positions, N_points x 3 [float]
+        - cuboid_pose: cuboid to world transformation, 4 x 4 [float]
+
+        Returns:
+        - the points in the cuboid's local frame, N_points x 3 [float]
+        """
+
+        return (cuboid_pose[:3, :3].T @ (points.T - cuboid_pose[:3, 3:4])).T
+
+    @staticmethod
+    def local_points_inside_cuboid(local_points: torch.Tensor, cuboid_dims: torch.Tensor) -> torch.Tensor:
+        """
+        For each point in a cuboid's local frame, whether it lies strictly inside the cuboid
+
+        Inputs:
+        - local_points: positions in the cuboid's local frame, N_points x 3 [float]
+        - cuboid_dims: dimensions of the cuboid, 3 [float]
+
+        Returns:
+        - inside mask, N_points [bool]
+        """
+
+        return torch.all(torch.abs(local_points) < cuboid_dims / 2, dim=1)
+
+    @staticmethod
+    def rounding_padding_m(half_extents: torch.Tensor, matmul_input_dtype: torch.dtype = torch.float32) -> torch.Tensor:
+        """
+        Padding for ``pose_aabbs`` that covers the rounding of the exact inside test
+
+        The exact test (``points_to_cuboid_frame`` then ``local_points_inside_cuboid``) computes ``l = R^T @ d`` with ``d = p - c``, and keeps ``p`` when ``abs(l) < half_extent``.
+        - The matmul may round its inputs to ``matmul_input_dtype`` (float16 stands in for TF32, which keeps its 10-bit mantissa), so each ``l_i`` is off by up to ``2 * eps * norm(d)``.
+        - Mapped back to a world axis through ``abs(R)`` that's up to ``2 * sqrt(3) * eps * norm(d)``, and a kept point has ``norm(d) <= norm(half_extent)`` (plus that same error), so ``4 * eps * norm(half_extent)`` covers it.
+        - The float32 subtraction, the float32 rotation and ``abs(R) @ half_extent`` each add a few ``float32 eps * norm(half_extent)``, 16 float32 eps cover them.
+        - Nothing grows with the distance to the origin, since rounding the box bounds can't move them past a float32 point (rounding is monotonic).
+        - ``compute_point_cloud_inside_tracks_mask`` tests ``R p + t`` instead and pads with ``AABB3D.from_box_frames``, where the padding does grow with distance.
+
+        Inputs:
+        - half_extents: half dimensions of the cuboids, N x 3 [float]
+        - matmul_input_dtype: type the exact test's matmul may round its inputs to [torch.dtype]
+
+        Returns:
+        - padding per cuboid, N x 1 [float]
+        """
+
+        eps = 4 * torch.finfo(matmul_input_dtype).eps + 16 * torch.finfo(torch.float32).eps
+        return eps * half_extents.norm(dim=-1, keepdim=True)
+
+    def pose_aabbs(
+        self, pose_idxs: torch.Tensor, dims_scale: float = 1.0, padding_m: float | torch.Tensor = 0.0
+    ) -> AABB3D:
+        """
+        World-space axis-aligned boxes that contain the cuboids at the given poses
+
+        Inputs:
+        - pose_idxs: indices into the packed track poses, N_poses [int]
+        - dims_scale: scale applied to the cuboid dimensions [float]
+        - padding_m: added to every side of each box, a scalar or N_poses x 1 [float]
+
+        Returns:
+        - one box per pose, on the tracks' device
+        """
+
+        pose_idxs = pose_idxs.reshape(-1).to(self.device)
+        poses = tquat_to_se3_matrix(self.tracks_poses.data[pose_idxs], unbatch=False)
+        # A rotated cuboid fits inside the axis-aligned box of half size |R| @ half_extent around its center.
+        # It's elementwise rather than a matmul, so TF32 never rounds it.
+        half_sizes = (poses[:, :3, :3].abs() * self._pose_half_extents(pose_idxs, dims_scale)[:, None, :]).sum(-1)
+        half_sizes = half_sizes + padding_m
+        return AABB3D(blb=poses[:, :3, 3] - half_sizes, trf=poses[:, :3, 3] + half_sizes)
+
+    def poses_with_points(
+        self,
+        points: torch.Tensor,
+        pose_idxs: torch.Tensor,
+        *,
+        dims_scale: float = 1.0,
+        padding_m: float | torch.Tensor | None = None,
+        chunk_size: int = 1 << 24,
+    ) -> torch.Tensor:
+        """
+        For each pose, whether at least one point lies inside its padded box from ``pose_aabbs``
+
+        With the default padding, a pose that isn't flagged keeps no point in the exact inside test (``points_to_cuboid_frame`` then ``local_points_inside_cuboid``).
+
+        Inputs:
+        - points: 3d world positions, N_points x 3 [float]
+        - pose_idxs: indices into the packed track poses, N_poses [int]
+        - dims_scale: scale applied to the cuboid dimensions, the same as in the exact test [float]
+        - padding_m: added to every side of each box, None derives it with ``rounding_padding_m`` [float]
+        - chunk_size: upper limit of (point, pose) pairs compared at once, caps the memory use [int]
+
+        Returns:
+        - per pose flag, N_poses [bool] on the points' device
+        """
+
+        pose_idxs = pose_idxs.reshape(-1).to(self.device)
+        if padding_m is None:
+            padding_m = CuboidTracks.rounding_padding_m(
+                self._pose_half_extents(pose_idxs, dims_scale), _float32_matmul_input_dtype(points.device)
+            )
+        aabbs = self.pose_aabbs(pose_idxs, dims_scale, padding_m)
+        lo, hi = aabbs.blb.to(points.device), aabbs.trf.to(points.device)
+        flags = torch.zeros(len(lo), dtype=torch.bool, device=points.device)
+        if len(points) == 0:
+            return flags
+        # Only boxes that overlap the bounds of all points need the per-point test. It's phrased as "not separated" so
+        # that the NaN bounds a NaN point produces never reject a box (any comparison with NaN is False).
+        candidates = (~((hi < points.amin(0)) | (lo > points.amax(0))).any(-1)).nonzero().squeeze(-1)
+        if len(candidates):
+            lo, hi = lo[candidates, None], hi[candidates, None]
+            hit = torch.zeros(len(candidates), dtype=torch.bool, device=points.device)
+            for block in points.split(max(1, chunk_size // len(candidates))):
+                hit |= ((block >= lo) & (block <= hi)).all(-1).any(-1)
+            flags[candidates] = hit
+        return flags
+
+    def _pose_half_extents(self, pose_idxs: torch.Tensor, dims_scale: float) -> torch.Tensor:
+        # Scaled before halving, as the exact test does, so both see the same float32 extents.
+        track_idxs = torch.searchsorted(self.tracks_packinfo[:, 0], pose_idxs, right=True) - 1
+        return self.cuboids_dims[track_idxs] * dims_scale / 2
 
     @dataclass
     class PointIntersectionResult:

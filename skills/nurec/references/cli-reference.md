@@ -32,7 +32,7 @@ nurec_dev bazelisk run //apps:nurec_tools -- --help
 | `export-gaussian-plys`         | Per-layer Gaussian `.ply` files in 3DGS or 3DGRT format.                                                                                                      |
 | `export-gaussian-usd-asset`    | Standalone Gaussian USD asset for downstream USD pipelines.                                                                                                   |
 | `export-mesh`                  | Triangle mesh (Poisson) from fused LiDAR/camera point clouds, optional smoothing + road segmentation.                                                         |
-| `export-ground-mesh`           | Plane-segmentation-based Delaunay ground mesh.                                                                                                                |
+| `export-ground-mesh`           | Plane-segmentation-based ground mesh. Defaults to Delaunay; `--mesh-topology grid` is opt-in.                                                                 |
 | `eval-ground-mesh`             | Compute deviation metrics of a ground mesh against the rig trajectory.                                                                                        |
 | `export-point-cloud`           | Fused or per-frame LiDAR PLY, colorized by RGB / semantic / road.                                                                                             |
 | `export-depth`                 | Per-frame depth NPZ rendered from the trained Gaussians (euclidean or z-depth).                                                                               |
@@ -280,28 +280,28 @@ Required flags:
 
 Optional flags:
 
-| Flag                                                     | Default                                                                        | Purpose                                                                                                           |
-| -------------------------------------------------------- | ------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------- |
-| `--host`                                                 | `localhost`                                                                    | gRPC bind host. Use `0.0.0.0` to expose to the LAN (with `-p 8080:8080` instead of `--net=host`).                 |
-| `--port`                                                 | `8080`                                                                         | gRPC bind port.                                                                                                   |
-| `--health-port`                                          | unset                                                                          | If set, run a dedicated `grpc.health.v1.Health` server on that port; otherwise health is multiplexed on `--port`. |
-| `--test-scenes-are-valid` / `--no-test-scenes-are-valid` | `False`                                                                        | Load + validate every scene at startup before serving.                                                            |
-| `--renderer [default\|gsplat]`                           | `default`                                                                      | `default` = the renderer the artifact was trained with; `gsplat` = force the GSplat rasterizer.                   |
-| `--enable-harmonizer`                                    | `False`                                                                        | Apply the Harmonizer in-server. Mutually exclusive with `--enable-harmonizer-temporal`.                           |
-| `--harmonizer-url`                                       | `https://huggingface.co/nvidia/Harmonizer/blob/main/harmonizer_nontemporal.pt` | Checkpoint URL.                                                                                                   |
-| `--harmonizer-cache`                                     | `~/.cache/nurec/harmonizer`                                                    | Local checkpoint cache directory.                                                                                 |
-| `--harmonizer-model-filename`                            | `harmonizer_nontemporal.pt`                                                    | Checkpoint filename.                                                                                              |
-| `--harmonizer-resolution`                                | `(576, 1024)`                                                                  | (H, W) the Harmonizer runs at. Takes TWO ints, e.g. `--harmonizer-resolution 576 1024`.                           |
-| `--enable-timing`                                        | `False`                                                                        | Print per-stage rendering timings.                                                                                |
-| `--ray-chunk-size`                                       | `2^62`                                                                         | Max rays per forward pass; lower it to fit smaller GPUs.                                                          |
-| `--egocar-hood-dir`                                      | unset                                                                          | Override directory of egocar hood images.                                                                         |
-| `--egocar-hood-cache-size`                               | `32`                                                                           | Max hood images cached on the render GPU per process (LRU); the bank is only listed at startup.                   |
-| `--enable-editing-actors`                                | `False`                                                                        | Required for `render-grpc --edit-assets`.                                                                         |
-| `--download-cache-dir`                                   | `~/.cache/nurec/downloaded_scenes`                                             | Cache for scenes downloaded on demand by the server.                                                              |
-| `--download-cache-size`                                  | `5`                                                                            | Max number of cached downloaded scenes (LRU).                                                                     |
-| `--cache-size`                                           | `10`                                                                           | Max number of loaded backends (count-based LRU). On OOM, spare backends are auto-evicted and load is retried.     |
-| `--max-workers`                                          | `1`                                                                            | Thread-pool worker count for the gRPC server.                                                                     |
-| `--metrics-output-dir`                                   | unset                                                                          | Directory to write per-request rendering-time metrics.                                                            |
+| Flag                                                     | Default                                                                                                               | Purpose                                                                                                           |
+| -------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `--host`                                                 | `localhost`                                                                                                           | gRPC bind host. Use `0.0.0.0` to expose to the LAN (with `-p 8080:8080` instead of `--net=host`).                 |
+| `--port`                                                 | `8080`                                                                                                                | gRPC bind port.                                                                                                   |
+| `--health-port`                                          | unset                                                                                                                 | If set, run a dedicated `grpc.health.v1.Health` server on that port; otherwise health is multiplexed on `--port`. |
+| `--test-scenes-are-valid` / `--no-test-scenes-are-valid` | `False`                                                                                                               | Load + validate every scene at startup before serving.                                                            |
+| `--renderer [default\|gsplat]`                           | `default`                                                                                                             | `default` = the renderer the artifact was trained with; `gsplat` = force the GSplat rasterizer.                   |
+| `--enable-harmonizer`                                    | `False`                                                                                                               | Apply the Harmonizer in-server. Mutually exclusive with `--enable-harmonizer-temporal`.                           |
+| `--harmonizer-url`                                       | `https://huggingface.co/nvidia/Harmonizer/resolve/20ca33d4612b1e98e0526b3a7ee604af5b289f58/harmonizer_nontemporal.pt` | Checkpoint URL.                                                                                                   |
+| `--harmonizer-cache`                                     | `~/.cache/nurec/harmonizer`                                                                                           | Local checkpoint cache directory.                                                                                 |
+| `--harmonizer-model-filename`                            | `harmonizer_nontemporal.pt`                                                                                           | Checkpoint filename.                                                                                              |
+| `--harmonizer-resolution`                                | `(576, 1024)`                                                                                                         | (H, W) the Harmonizer runs at. Takes TWO ints, e.g. `--harmonizer-resolution 576 1024`.                           |
+| `--enable-timing`                                        | `False`                                                                                                               | Print per-stage rendering timings.                                                                                |
+| `--ray-chunk-size`                                       | `2^62`                                                                                                                | Max rays per forward pass; lower it to fit smaller GPUs.                                                          |
+| `--egocar-hood-dir`                                      | unset                                                                                                                 | Override directory of egocar hood images.                                                                         |
+| `--egocar-hood-cache-size`                               | `32`                                                                                                                  | Max hood images cached on the render GPU per process (LRU).                                                       |
+| `--enable-editing-actors`                                | `False`                                                                                                               | Required for `render-grpc --edit-assets`.                                                                         |
+| `--download-cache-dir`                                   | `~/.cache/nurec/downloaded_scenes`                                                                                    | Cache for scenes downloaded on demand by the server.                                                              |
+| `--download-cache-size`                                  | `5`                                                                                                                   | Max number of cached downloaded scenes (LRU).                                                                     |
+| `--cache-size`                                           | `10`                                                                                                                  | Max number of loaded backends (count-based LRU). On OOM, spare backends are auto-evicted and load is retried.     |
+| `--max-workers`                                          | `1`                                                                                                                   | Thread-pool worker count for the gRPC server.                                                                     |
+| `--metrics-output-dir`                                   | unset                                                                                                                 | Directory to write per-request rendering-time metrics.                                                            |
 
 Deprecated (still accepted with a warning, hidden from `--help`). Each of
 these defaults to `None` and only takes effect if you pass it explicitly; the
@@ -465,17 +465,19 @@ nurec_dev bazelisk run //:run -- \
 
 #### `export-ground-mesh`
 
-Plane-segmentation-based Delaunay ground mesh; useful for downstream
-"ground hugging" simulators.
+Plane-segmentation-based ground mesh; useful for downstream
+"ground hugging" simulators. Defaults to Delaunay;
+`--mesh-topology grid` is opt-in.
 
-| Notable flag                   | Default | Purpose                         |
-| ------------------------------ | ------- | ------------------------------- |
-| `--num-plane-hypotheses`       | `100`   | RANSAC-style plane sampling.    |
-| `--plane-max-distance`         | `0.3`   | Inlier threshold (m).           |
-| `--plane-max-angle-deg`        | `30.0`  | Max normal angle.               |
-| `--smoothing-passes`           | `10`    | Mesh smoothing iterations.      |
-| `--voxel-size`                 | `0.1`   | Voxel-grid downsample size (m). |
-| `--export-meshing-diagnostics` | off     | Dump intermediate PLYs for QA.  |
+| Notable flag                   | Default    | Purpose                         |
+| ------------------------------ | ---------- | ------------------------------- |
+| `--mesh-topology`              | `delaunay` | `delaunay` or `grid`.           |
+| `--num-plane-hypotheses`       | `100`      | RANSAC-style plane sampling.    |
+| `--plane-max-distance`         | `0.3`      | Inlier threshold (m).           |
+| `--plane-max-angle-deg`        | `30.0`     | Max normal angle.               |
+| `--smoothing-passes`           | `10`       | Mesh smoothing iterations.      |
+| `--voxel-size`                 | `0.1`      | Voxel-grid downsample size (m). |
+| `--export-meshing-diagnostics` | off        | Dump intermediate PLYs for QA.  |
 
 #### `eval-ground-mesh`
 
@@ -814,7 +816,10 @@ nurec_dev bazelisk run //:run -- \
 
 Object-level metrics are **opt-in**: pass `--object-level-metrics` _and_ a
 source for the object data. Without both, only image-level metrics are
-produced.
+produced. With both and an existing `--gt-dir`, one run produces both, and
+writes the object-level results to `--object-output-dir` when set. A pass that
+scores nothing exits non-zero; `--allow-no-object-metrics` accepts an
+object-level pass with no crops.
 
 Compute image-level (PSNR / SSIM / LPIPS) and object-level (semantic and
 perceptual similarity of matched object crops) metrics over a directory of
@@ -838,7 +843,7 @@ Generate it with `export-ncore-benchmark-gt`.
 | Flag                                                                                                         | Default    | Purpose                                                                |
 | ------------------------------------------------------------------------------------------------------------ | ---------- | ---------------------------------------------------------------------- |
 | `--render-dir`                                                                                               | (required) | Rendered frame root (or a directory of MP4s for object-level metrics). |
-| `--gt-dir`                                                                                                   | (required) | GT root. (Pass any directory when only running object-level metrics.)  |
+| `--gt-dir`                                                                                                   | (required) | GT root. A path that does not exist runs object-level metrics only.    |
 | `--output-dir`                                                                                               | (required) | Where to write metrics + visualizations.                               |
 | `--rendered-image-extension`                                                                                 | `png`      | Rendered frame extension.                                              |
 | `--metrics psnr/ssim/lpips` (repeatable)                                                                     | `psnr`     | Image-level metrics.                                                   |

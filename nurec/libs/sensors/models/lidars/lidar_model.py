@@ -14,9 +14,9 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+from gsplat.geometry.functional.pose import se3pose_to_matrix
 from torch import Tensor
 
-from nurec.libs.geometry.kernels.pose import se3pose_to_matrix
 from nurec.libs.sensors.kernels.common.pose import DynamicPose
 from nurec.libs.sensors.kernels.lidars import (
     # Projection types

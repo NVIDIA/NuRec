@@ -20,7 +20,7 @@ import torch
 
 from python.runfiles import runfiles
 
-from nurec.config.model import ModelConfig
+from nurec.config.model import LidarCollectMode, ModelConfig
 from nurec.config.parse import parse_typed_config
 from nurec.libs.slang_gaussians.collector import CollectorConfiguration
 from nurec.models.gaussians.collect import collector_slang
@@ -107,12 +107,19 @@ _LAYER_KINDS: dict[str, type[LayerConfigSH]] = {
     "rigid-gaussians": LayerConfigRigid,
     "vehicle-light-rigid-gaussians": LayerConfigRigid,
     "deformable-gaussians": LayerConfigDeformable,
+    "motion-basis-deformable-gaussians": LayerConfigDeformable,
 }
 
 _TIME_EMBEDDINGS: dict[str, type[EmbeddingConfig]] = {
     "holistic-remap-time-input-embedding": HolisticRemapTimeInputEmbeddingConfig,
     "individual-remap-time-input-embedding": IndividualRemapTimeInputEmbeddingConfig,
 }
+
+# Presets that select model.lidar_collect: geometry_only. A geometry-only configuration holds the geometry collectors
+# only (positions, rotations, scales and densities, with the track poses and deformations), so it depends on a layer's
+# kind and activations alone; these presets share both with the car2sim mirror (checked below), so the mirror's
+# geometry-only configurations are theirs.
+_GEOMETRY_ONLY_PRESETS = ("apps/prod/Hyperion-8.1/car2sim_15k",)
 
 
 def _prebuilt_configurations() -> set[CollectorConfiguration]:
@@ -136,9 +143,25 @@ def _requested_configurations(layers_config: LayersConfig) -> list[CollectorConf
     return requested
 
 
-def _composed_model_config(preset: str) -> ModelConfig:
+def _requested_geometry_only_configurations(layers_config: LayersConfig) -> list[CollectorConfiguration]:
+    """Configurations a geometry-only collect requests for ``layers_config``, without loading any kernel."""
+    requested: list[CollectorConfiguration] = []
+
+    def record(configurations: list[CollectorConfiguration]) -> list[Any]:
+        requested.extend(configurations)
+        return [None] * len(configurations)
+
+    with mock.patch.object(collector_slang, "get_slang_kernels", side_effect=record):
+        collector = collector_slang.SlangGaussianParameterCollector(layers_config, run_validation=False)
+        del requested[:]  # the full kernels, requested at construction
+        collector._load_geometry_kernels()
+    return requested
+
+
+def _composed_model_config(preset: str, *extra_args: str) -> ModelConfig:
     """Compose a shipped preset the way ``nurec.run`` does; no dataset or GPU is touched."""
-    return parse_typed_config(f"{preset}.yaml", ["dataset.path=/does/not/matter", "out_dir=/does/not/matter"]).model
+    args = ["dataset.path=/does/not/matter", "out_dir=/does/not/matter", *extra_args]
+    return parse_typed_config(f"{preset}.yaml", args).model
 
 
 class TestCollectorPrebuiltConfigs(unittest.TestCase):
@@ -156,6 +179,39 @@ class TestCollectorPrebuiltConfigs(unittest.TestCase):
                     f"{preset} would compile {missing} at runtime; add them to "
                     "nurec/libs/slang_gaussians/collector/collector_prebuilt_configs/",
                 )
+
+    def test_geometry_only_configurations_are_precompiled(self) -> None:
+        """The geometry-only kernels of every mirrored layer mix are prebuilt, so a preset selecting
+        model.lidar_collect: geometry_only never compiles them at runtime."""
+        prebuilt = _prebuilt_configurations()
+        for preset, layers_config in _PRESETS.items():
+            with self.subTest(preset=preset):
+                requested = _requested_geometry_only_configurations(layers_config)
+                # Parallel to the full kernels: one per layer, plus the deformable layer's rigid fallback.
+                self.assertEqual(len(requested), len(layers_config.layers) + 1)
+                missing = [configuration for configuration in requested if configuration not in prebuilt]
+                self.assertEqual(
+                    missing,
+                    [],
+                    f"{preset}'s geometry-only collect would compile {missing} at runtime; add them to "
+                    "nurec/libs/slang_gaussians/collector/collector_prebuilt_configs/"
+                    "apps__prod__Hyperion-8.1__car2sim_geometry_only.json",
+                )
+
+    def test_geometry_only_presets_share_the_mirrored_layer_kinds(self) -> None:
+        """The presets selecting the geometry-only lidar collect have the car2sim mirror's layer kinds and
+        activations, the only facts their geometry-only configurations depend on."""
+        for preset in _GEOMETRY_ONLY_PRESETS:
+            with self.subTest(preset=preset):
+                model = _composed_model_config(preset, "++logger.run_id=collector_prebuilt_configs_test")
+                self.assertIs(model.lidar_collect, LidarCollectMode.GEOMETRY_ONLY)
+                self.assertEqual(list(model.layers), list(_CAR2SIM_LAYERS))
+                for (name, mirror), composed in zip(_CAR2SIM_LAYERS.items(), model.layers.values()):
+                    with self.subTest(layer=name):
+                        self.assertIs(type(mirror), _LAYER_KINDS[composed.name])
+                        self.assertEqual(mirror.rotation_activation.name.lower(), composed.rotation_activation)
+                        self.assertEqual(mirror.scale_activation.name.lower(), composed.scale_activation)
+                        self.assertEqual(mirror.density_activation.name.lower(), composed.density_activation)
 
     def test_mirrors_match_composed_presets(self) -> None:
         """Every fact the mirrors encode is read back from the composed preset."""

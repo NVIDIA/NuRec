@@ -536,6 +536,8 @@ def elements_to_world_rays_shutter_pose(
 
     return LidarModel.WorldRaysReturn(
         world_rays=world_rays,
+        # (all rays of structured lidar models are valid)
+        valid_flag=torch.ones(world_rays.shape[0], dtype=torch.bool, device=world_rays.device),
         timestamps_us=timestamps_us_out,
         T_sensor_worlds=T_sensor_worlds_out,
     )

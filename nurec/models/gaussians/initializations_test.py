@@ -7,7 +7,8 @@ import unittest
 
 from concurrent.futures import Future
 from pathlib import Path
-from typing import NoReturn, Optional, cast
+from typing import Any, NoReturn, Optional, cast
+from unittest import mock
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -30,6 +31,7 @@ from nurec.datasets.base import BaseDataSource
 from nurec.datasets.ncore import NCOREDataSource
 from nurec.datasets.summary import DataSourceSummary
 from nurec.datasets.tracks import CuboidTracks, TrackFlags
+from nurec.datasets.utils import compute_camera_frustum_corners
 from nurec.models.gaussians.initialization_pipeline import (
     acquire_initializer,
     configure_initialization,
@@ -49,6 +51,7 @@ from nurec.models.gaussians.initializations import (
     LidarGroundMeshRoadInitialization,
     LidarRigTrajInitialization,
     LidarRigTrajRoadInitialization,
+    MemoizedInitialization,
     NoPointsFoundException,
     compute_vertex_normals,
     pcu,
@@ -1156,6 +1159,49 @@ class TestDynamicTracksInitialization(unittest.TestCase):
         self.assertEqual(counts[0].item(), model.config.num_point_cloud_points_per_track)
         self.assertEqual(counts[1].item(), model.config.num_point_cloud_points_per_track)
 
+    def test_cached_track_point_clouds_are_borrowed_during_initialization(self):
+        cuboid_tracks = self._make_cuboid_tracks(["0"])
+        datasource = _StubNcore(
+            camera_ids=["cam0"],
+            point_clouds=[],
+            track_point_clouds={"0": self._make_track_point_cloud("0")},
+        )
+        summary = _make_summary(
+            pc_list=[],
+            rig_T_list=[self.identity_rig],
+            camera_ids=["cam0"],
+            datasource_override=cast(BaseDataSource, datasource),
+        )
+        summary.cache_track_point_clouds(
+            cuboid_tracks,
+            lidar_ids=list(datasource.train_lidar_ids),
+            return_color=DynamicTracksInitialization.RETURN_COLOR,
+            device=self.device,
+        )
+        cached_cloud = next(iter(summary._track_point_cloud_cache.values())).point_clouds[0].point_cloud
+        model = self._make_dynamic_model()
+        borrowed: list[PointCloud] = []
+        real_get = summary.get_track_point_clouds
+
+        def watch_get(*args, **kwargs):
+            assert kwargs["borrow_cached"] is True
+            generated = real_get(*args, **kwargs)
+            assert generated is not None
+
+            def generated_clouds():
+                for track_point_cloud in generated:
+                    borrowed.append(track_point_cloud.point_cloud)
+                    yield track_point_cloud
+
+            return generated_clouds()
+
+        with mock.patch.object(datasource, "get_track_point_clouds") as load_tracks:
+            with mock.patch.object(summary, "get_track_point_clouds", side_effect=watch_get):
+                model.initialize_from_datasource(summary, cuboid_tracks=cuboid_tracks)
+
+        load_tracks.assert_not_called()
+        assert borrowed[0] is cached_cloud
+
     def test_empty_cuboid_tracks_raise_no_points_found(self):
         cuboid_tracks = self._make_cuboid_tracks([])
         datasource = _StubNcore(camera_ids=["cam0"], point_clouds=[], track_point_clouds={})
@@ -1318,9 +1364,14 @@ class TestLidarGroundMeshRoadInitialization(unittest.TestCase):
             model._build_ground_mesh_init_state(ncore_ds)
 
     def test_camera_validity_uses_explicit_lidar_color_mode(self):
+        for color_type in ("camera-rgb-frame-valid-pixels",):
+            with self.subTest(color_type=color_type):
+                self._assert_camera_validity_uses_explicit_lidar_color_mode(color_type)
+
+    def _assert_camera_validity_uses_explicit_lidar_color_mode(self, color_type: str):
         verts, faces, colors = _make_simple_mesh(with_colors=True)
         ncore_ds = _StubNcore(camera_ids=["cam0"], point_clouds=[])
-        model = _make_lidar_gmr_model(self.device, color_type="camera-rgb-frame-valid-pixels")
+        model = _make_lidar_gmr_model(self.device, color_type=color_type)
         captured: dict[str, object] = {}
 
         def _fake_get_point_clouds(**kwargs):
@@ -1348,7 +1399,7 @@ class TestLidarGroundMeshRoadInitialization(unittest.TestCase):
             model._build_ground_mesh_init_state(ncore_ds)
 
         point_cloud_kwargs = cast(dict[str, object], captured["point_cloud_kwargs"])
-        self.assertEqual(point_cloud_kwargs["color_type"], "camera-rgb-frame-valid-pixels")
+        self.assertEqual(point_cloud_kwargs["color_type"], color_type)
         self.assertTrue(captured["respect_rgb_label_validity"])
 
     def test_cuboid_extension_wiring(self):
@@ -2331,22 +2382,23 @@ def test_batched_frusta_and_membership_match_scalar(device):
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA unavailable")
     device = torch.device(device)
+    # Corners in the order get_camera_frusta builds them, so every normal points into the frustum.
     corners = torch.tensor(
         [
-            [-1.0, -1.0, 0.1],
             [-1.0, 1.0, 0.1],
-            [1.0, 1.0, 0.1],
+            [-1.0, -1.0, 0.1],
             [1.0, -1.0, 0.1],
-            [-3.0, -3.0, 5.0],
+            [1.0, 1.0, 0.1],
             [-3.0, 3.0, 5.0],
-            [3.0, 3.0, 5.0],
+            [-3.0, -3.0, 5.0],
             [3.0, -3.0, 5.0],
+            [3.0, 3.0, 5.0],
         ]
     )
-    # Include exact boundaries and enough points to cross the scratch-memory batch.
+    # Include exact boundaries, and more points than _points_in_any_frustum's 2^17 pairs per block so both loops run.
     generator = torch.Generator().manual_seed(72)
-    points = torch.cat([corners, torch.randn(9000, 3, generator=generator) * 5]).to(device)
-    batches = torch.stack([corners, corners + torch.tensor([4.0, 0.0, 0.0])])
+    points = torch.cat([corners, torch.randn((1 << 17) + 1000, 3, generator=generator) * 5]).to(device)
+    batches = corners + torch.tensor([[[4.0 * x, 0.0, 0.0]] for x in range(-5, 5)])
     scalar = [CameraFrustum(c.clone()).to(device) for c in batches]
     batched = CameraFrustum.from_batched_corners(batches, device)
     for expected, actual in zip(scalar, batched):
@@ -2354,11 +2406,13 @@ def test_batched_frusta_and_membership_match_scalar(device):
         assert torch.equal(expected.normals, actual.normals)
         assert actual.edges.device == actual.planes.device == actual.corners.device
     expected = torch.stack([frustum.points_in_frustum(points) for frustum in scalar]).any(0)
-    assert torch.equal(initializations_module._points_in_any_frustum(points, batched), expected)
-    assert not initializations_module._points_in_any_frustum(points, []).any()
+    assert expected.any() and not expected.all()
+    face_points, normals = CameraFrustum.batched_faces(batches, device)
+    assert torch.equal(initializations_module._points_in_any_frustum(points, face_points, normals), expected)
+    assert not initializations_module._points_in_any_frustum(points, face_points[:0], normals[:0]).any()
 
 
-def test_batched_frusta_match_get_camera_frusta():
+def _pinhole_frusta_summary():
     params = OpenCVPinholeCameraModelParameters(
         resolution=np.array([16, 12], dtype=np.uint64),
         shutter_type=ShutterType.ROLLING_TOP_TO_BOTTOM,
@@ -2380,7 +2434,11 @@ def test_batched_frusta_match_get_camera_frusta():
 
     ds = object.__new__(NCOREDataSource)
     ds.camera_ids = ds.all_camera_ids = ["camera"]
-    ds.camera_sensors = {"camera": types.SimpleNamespace(get_frames_T_sensor_target=poses, get_frame_timestamp_us=int)}
+    ds.camera_sensors = {
+        "camera": types.SimpleNamespace(
+            get_frames_T_sensor_target=poses, get_frames_timestamps_us=lambda: np.arange(2, dtype=np.uint64)
+        )
+    }
     ds.camera_models = {"camera": camera_model_from_parameters(params, device="cpu")}
     ds.camera_frame_ranges = {"camera": range(2)}
     ds.world_to_nurec = FrameConversion.from_origin_scale_axis(
@@ -2389,13 +2447,144 @@ def test_batched_frusta_match_get_camera_frusta():
     ds._maybe_init_worker = lambda: None
     ds._sensor_ids_to_unique_ids = lambda ids, kind: ids
 
+    return types.SimpleNamespace(datasource=ds, get_camera_frusta=ds.get_camera_frusta)
+
+
+def test_batched_frusta_match_get_camera_frusta():
+    ds = _pinhole_frusta_summary().datasource
     summary = types.SimpleNamespace(datasource=ds, get_camera_frusta=ds.get_camera_frusta)
-    batched = initializations_module._initialization_camera_frusta(summary, 40.0, torch.device("cpu"))
+    face_points, normals = initializations_module._initialization_camera_frusta(summary, 40.0, torch.device("cpu"))
     scalar = [frustum for frustum, _ in ds.get_camera_frusta(camera_id="camera", far_plane_depth=40.0)]
-    assert len(batched) == len(scalar) == 2
-    for got, want in zip(batched, scalar, strict=True):
-        torch.testing.assert_close(got.corners, want.corners.to(got.corners.dtype))
-        torch.testing.assert_close(got.normals, want.normals.to(got.normals.dtype))
+    assert face_points.shape == normals.shape == (len(scalar), 6, 3) == (2, 6, 3)
+    # Initialization keeps the FP64 corners through face construction.
+    corners64, _ = compute_camera_frustum_corners(
+        ds.camera_sensors["camera"],
+        ds.camera_models["camera"],
+        np.arange(2),
+        ds.world_to_nurec,
+        far_plane_depth=40.0,
+        dtype=torch.float64,
+    )
+    expected_face_points, expected_normals = CameraFrustum.batched_faces(corners64, torch.device("cpu"))
+    assert torch.equal(face_points, expected_face_points) and torch.equal(normals, expected_normals)
+    torch.testing.assert_close(face_points.float(), torch.stack([want.corners[want.planes[:, 0]] for want in scalar]))
+    torch.testing.assert_close(normals.float(), torch.stack([want.normals for want in scalar]))
+
+    # A datasource that isn't NCORE's falls back to its own frusta, stacked as they come.
+    custom = types.SimpleNamespace(
+        datasource=types.SimpleNamespace(camera_ids=["camera"]), get_camera_frusta=ds.get_camera_frusta
+    )
+    face_points, normals = initializations_module._initialization_camera_frusta(custom, 40.0, torch.device("cpu"))
+    assert torch.equal(face_points, torch.stack([want.corners[want.planes[:, 0]] for want in scalar]))
+    assert torch.equal(normals, torch.stack([want.normals for want in scalar]))
+    no_cameras = types.SimpleNamespace(
+        datasource=types.SimpleNamespace(camera_ids=[]), get_camera_frusta=ds.get_camera_frusta
+    )
+    face_points, normals = initializations_module._initialization_camera_frusta(no_cameras, 40.0, torch.device("cpu"))
+    assert face_points.shape == normals.shape == (0, 6, 3)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_initialization_frusta_preserve_near_plane_at_large_world_coordinates(device):
+    """Exercise the actual initializer with near edges below the FP32 world ULP.
+
+    The double-precision reference transforms camera-space corners independently;
+    promoting corners only after world translation cannot pass this case.
+    """
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    device = torch.device(device)
+    params = OpenCVPinholeCameraModelParameters(
+        resolution=np.array([16, 12], dtype=np.uint64),
+        shutter_type=ShutterType.ROLLING_TOP_TO_BOTTOM,
+        principal_point=np.array([8.0, 6.0], dtype=np.float32),
+        focal_length=np.array([10.0, 10.0], dtype=np.float32),
+        radial_coeffs=np.zeros(6, dtype=np.float32),
+        tangential_coeffs=np.zeros(2, dtype=np.float32),
+        thin_prism_coeffs=np.zeros(4, dtype=np.float32),
+    )
+    model = camera_model_from_parameters(params, device="cpu")
+    source_poses = np.repeat(np.eye(4, dtype=np.float64)[None], 2, axis=0)
+    source_poses[:, :3, 3] = np.array([2**22, -(2**22), 2**22]) + np.array([[0.0, 0.0, 0.0], [4.0, -8.0, 12.0]])
+    source_poses = source_poses[None]
+    source_before = source_poses.copy()
+
+    def poses(target_node, frame_indices, frame_timepoint):
+        assert target_node == "world" and frame_timepoint is None
+        return source_poses[frame_indices]
+
+    ds = object.__new__(NCOREDataSource)
+    ds.camera_ids = ["camera"]
+    ds.camera_sensors = {
+        "camera": types.SimpleNamespace(
+            get_frames_T_sensor_target=poses, get_frames_timestamps_us=lambda: np.array([0], dtype=np.uint64)
+        )
+    }
+    ds.camera_models = {"camera": model}
+    ds.camera_frame_ranges = {"camera": range(1)}
+    ds.world_to_nurec = FrameConversion.from_origin_scale_axis(
+        target_origin=np.array([128.0, -256.0, 64.0], dtype=np.float64),
+        target_scale=2.0,
+        target_axis=[1, 2, 0],
+        dtype=np.float64,
+    )
+    summary = types.SimpleNamespace(datasource=ds)
+    far = 40.0
+
+    face_points, normals = initializations_module._initialization_camera_frusta(summary, far, device)
+
+    # The endpoints have identical orientation, so arithmetic midpoint gives
+    # the exact rigid pose. All pose components are exactly representable in
+    # FP32, isolating corner construction from unrelated pose-rounding errors.
+    midpoint = source_poses.mean(axis=1)
+    target_pose = torch.from_numpy(ds.world_to_nurec.transform_poses(midpoint))
+    torch.testing.assert_close(target_pose.float().double(), target_pose, rtol=0, atol=0)
+    pixels = torch.tensor([[0, 12], [0, 0], [16, 0], [16, 12]], dtype=torch.int32)
+    rays = model.pixels_to_camera_rays(pixels).camera_rays.double()
+    local_corners = torch.cat([rays * (0.1 / rays[:, 2:3]), rays * (far / rays[:, 2:3])])
+    expected_corners = local_corners @ target_pose[:3, :3].T * ds.world_to_nurec.target_scale + target_pose[:3, 3]
+    (expected,) = CameraFrustum.from_batched_corners(expected_corners[None], device)
+    assert face_points.dtype == normals.dtype == torch.float64
+    assert torch.isfinite(normals).all()
+    torch.testing.assert_close(face_points[0], expected.corners[expected.planes[:, 0]], rtol=0, atol=1e-8)
+    torch.testing.assert_close(normals[0], expected.normals, rtol=0, atol=1e-7)
+
+    local_queries = torch.tensor(
+        [[0.0, 0.0, 1.0], [0.0, 0.0, 0.01], [0.0, 0.0, far + 1.0], [100.0, 100.0, 1.0]],
+        dtype=torch.float64,
+    )
+    queries = (local_queries @ target_pose[:3, :3].T * ds.world_to_nurec.target_scale + target_pose[:3, 3]).to(device)
+    inside = initializations_module._points_in_any_frustum(queries, face_points, normals)
+    assert inside.tolist() == [True, False, False, False]
+    np.testing.assert_array_equal(source_poses, source_before)
+
+    # A late cast cannot recover the near-plane edges lost at these coordinates.
+    # This is the failure mode the pre-48b FP32 addition admitted.
+    rounded_corners = expected_corners.float().double()
+    assert torch.equal(rounded_corners[:4], rounded_corners[:1].expand(4, 3))
+    with pytest.raises(AssertionError, match="Frustum corners must be coplanar"):
+        CameraFrustum.from_batched_corners(rounded_corners[None], device)
+
+
+def test_batched_frusta_survive_reduced_precision_float32_matmul(monkeypatch):
+    # Under torch.set_float32_matmul_precision("medium"), oneDNN may run a float32 CPU matmul in bfloat16 on
+    # bf16-capable CPUs; emulate that and use a kilometre-scale far plane like background_far's.
+    summary = _pinhole_frusta_summary()
+    far = 7000.0
+    expected = initializations_module._initialization_camera_frusta(summary, far, torch.device("cpu"))
+
+    matmul = torch.matmul
+
+    def bfloat16_matmul(a, b, *args, **kwargs):
+        if a.dtype == torch.float32 and b.dtype == torch.float32:
+            return matmul(a.bfloat16(), b.bfloat16(), *args, **kwargs).float()
+        return matmul(a, b, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "matmul", bfloat16_matmul)
+    batched = initializations_module._initialization_camera_frusta(summary, far, torch.device("cpu"))
+    assert len(batched) == len(expected) == 2
+    for got, want in zip(batched, expected, strict=True):
+        torch.testing.assert_close(got, want)
 
 
 @pytest.mark.parametrize(
@@ -2559,3 +2748,58 @@ def test_unplanned_layer_is_built_by_the_caller(monkeypatch):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestMemoizedInitialization(unittest.TestCase):
+    """The Simuli wrapper that hands a camera layer and its LiDAR-depth twin the same initial Gaussians."""
+
+    class _CountingInitialization(initializations_module.BaseInitialization):
+        def __init__(self, with_mesh: bool) -> None:
+            super().__init__(
+                config=OmegaConf.create({"local_debug_dir": None}),
+                gaussian_config=_make_gaussian_cfg(),
+                trainer_config=_make_trainer_cfg(),
+                labels_to_ignore=[],
+                labels_to_use=[],
+            )
+            self.calls = 0
+            self.with_mesh = with_mesh
+
+        def initialize_from_datasource(self, datasource, **kwargs) -> None:
+            self.calls += 1
+            self.positions = torch.nn.Parameter(torch.rand(5, 3))
+            self.rotations = torch.nn.Parameter(torch.rand(5, 4))
+            self.scales = torch.nn.Parameter(torch.rand(5, 3))
+            self.densities = torch.nn.Parameter(torch.rand(5, 1))
+            self.features_albedo = torch.nn.Parameter(torch.rand(5, 3))
+            self.features_specular = torch.nn.Parameter(torch.rand(5, 45))
+            if self.with_mesh:
+                vertices, faces, colors = _make_simple_mesh()
+                self.ground_mesh_artifact = initializations_module.Mesh(vertices=vertices, faces=faces, colors=colors)
+                self.ground_mesh_artifact_settings = cast(Any, object())
+
+    def _wrap(self, base) -> MemoizedInitialization:
+        return MemoizedInitialization(
+            config=OmegaConf.create({"local_debug_dir": None}),
+            gaussian_config=_make_gaussian_cfg(),
+            trainer_config=_make_trainer_cfg(),
+            labels_to_ignore=[],
+            labels_to_use=[],
+            initializer=base,
+        )
+
+    def test_forwards_the_ground_mesh_without_rebuilding_it(self) -> None:
+        base = self._CountingInitialization(with_mesh=True)
+        wrapper = self._wrap(base)
+        for _ in range(2):  # the depth twin, then its camera parent
+            wrapper.initialize_from_datasource(cast(Any, None))
+            self.assertIs(wrapper.ground_mesh_artifact, base.ground_mesh_artifact)
+            self.assertIs(wrapper.ground_mesh_artifact_settings, base.ground_mesh_artifact_settings)
+        self.assertEqual(base.calls, 1)
+        torch.testing.assert_close(wrapper.positions, base.positions)
+
+    def test_no_ground_mesh_stays_none(self) -> None:
+        wrapper = self._wrap(self._CountingInitialization(with_mesh=False))
+        wrapper.initialize_from_datasource(cast(Any, None))
+        self.assertIsNone(wrapper.ground_mesh_artifact)
+        self.assertIsNone(wrapper.ground_mesh_artifact_settings)

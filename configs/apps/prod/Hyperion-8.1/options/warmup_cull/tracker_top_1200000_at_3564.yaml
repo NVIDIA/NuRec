@@ -1,0 +1,16 @@
+# @package _global_
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Cull the background once, at config step 3564 (trainer step 1782 at training_step_scaling_factor 2, half a coverage
+# pass of a 20-second six-camera clip), to the 1,200,000 rows with the highest convergence-tracker contribution; rows
+# no camera render has seen by then are culled too. Pairs with background_init_points 5000000 and needs the
+# convergence tracker on (convergence_tracker option), which supplies the ranking. Selected by car2sim_15k.
+
+model:
+  strategy:
+    warmup_cull:
+      enabled: true
+      layers: [background]
+      cull_step: 3564 # config step
+      keep_n: 1_200_000

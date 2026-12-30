@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import types
+
 import click
 import pytest
 
@@ -56,3 +58,61 @@ def test_cuboid_extension_cli_uses_matching_range_types() -> None:
     assert params["cuboid_point_merge_cell_size"].default == 0.5
     assert params["min_ray_length"].default == 0.1
     assert params["voxel_size"].default == 0.1
+    mesh_topology = params["mesh_topology"]
+    assert isinstance(mesh_topology, click.Option)
+    assert mesh_topology.default == "delaunay"
+    topology_type = mesh_topology.type
+    assert isinstance(topology_type, click.Choice)
+    assert list(topology_type.choices) == ["delaunay", "grid"]
+
+
+def test_export_ground_mesh_forwards_mesh_topology(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """Explicit grid and an omitted flag both reach reconstruction."""
+    import nurec.utils.io.export.ground_mesh as ground_mesh_cli
+
+    captured: list[str] = []
+
+    def fake_reconstruct(**kwargs):
+        captured.append(kwargs["mesh_topology"])
+        vertices = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+        triangles = [[0, 1, 2]]
+        return vertices, triangles, vertices, vertices, None, None, None, None, None
+
+    datasource = object.__new__(ground_mesh_cli.NCOREDataSource)
+    datasource.world_to_nurec = types.SimpleNamespace(inverse=lambda: None)
+    monkeypatch.setattr(datasource, "get_point_clouds", lambda **_kwargs: iter(()))
+    config = types.SimpleNamespace(dataset=types.SimpleNamespace(name="ncore"))
+
+    monkeypatch.setattr(ground_mesh_cli, "parse_untyped_config", lambda **_kwargs: config)
+    monkeypatch.setattr(
+        ground_mesh_cli,
+        "make_dataset",
+        lambda *_args, **_kwargs: types.SimpleNamespace(get_datasource=lambda: datasource),
+    )
+    monkeypatch.setattr(ground_mesh_cli, "get_nominal_ground_point_under_lidar", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(ground_mesh_cli, "reconstruct_ground_mesh_from_points", fake_reconstruct)
+    monkeypatch.setattr(ground_mesh_cli, "save_ply", lambda *_args, **_kwargs: None)
+
+    omitted = CliRunner().invoke(
+        export_ground_mesh,
+        ["--config-name", "tests/ncore_ds", "--output-dir", str(tmp_path / "default"), "--z-offset", "0"],
+        catch_exceptions=False,
+    )
+    explicit = CliRunner().invoke(
+        export_ground_mesh,
+        [
+            "--config-name",
+            "tests/ncore_ds",
+            "--output-dir",
+            str(tmp_path / "grid"),
+            "--z-offset",
+            "0",
+            "--mesh-topology",
+            "grid",
+        ],
+        catch_exceptions=False,
+    )
+
+    assert omitted.exit_code == 0, omitted.output
+    assert explicit.exit_code == 0, explicit.output
+    assert captured == ["delaunay", "grid"]

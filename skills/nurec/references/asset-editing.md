@@ -62,7 +62,7 @@ rig_trajectories.enabled}=true` so the embedded
 - Asset-Harvester output at `<AH_OUTPUT_DIR>/`, containing per-asset
   `<track_id>/<track_id>.ply` (or `<track_id>/gs.ply`) files plus a
   top-level `metadata.yaml`. Asset capture is a separate workflow; do not
-  assume an `asset-harvester` skill is installed.
+  assume an [`asset-harvester`](https://github.com/NVIDIA/asset-harvester/blob/main/skills/asset-harvester/SKILL.md) skill is installed.
 - The source/dev-deps environment from [install.md](install.md).
 
 The `metadata.yaml` produced by Asset Harvester has the shape:

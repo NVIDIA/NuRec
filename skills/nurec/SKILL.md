@@ -1,15 +1,18 @@
 ---
 name: nurec
 description: >-
-  Use to drive NVIDIA Omniverse NuRec / Neural Reconstruction
-  Engine from released source in a development image built on the matching
-  GitHub-hosted nurec_dev_deps image — train
-  3DGUT Gaussian reconstructions from NCore clips, generate aux
-  data, adapt an existing USDZ to an augmented target-vehicle rig
-  (carline adaptation), render frames or LiDAR sweeps (local or warm
-  `serve-grpc`), export PLY/depth/mesh/USDZ, edit actors, and evaluate
-  metrics. Do NOT use for per-object asset capture (use
-  a separate capture workflow) or unsupported sensor-to-NCore conversion.
+  Use to set up, train, render, serve, export, and tear down
+  NVIDIA Omniverse NuRec / Neural Reconstruction Engine from released
+  source in a development image built on the matching GitHub-hosted
+  nurec_dev_deps image — set up the released checkout and build the
+  development image, train 3DGUT Gaussian reconstructions from NCore
+  clips, generate aux data, adapt an existing USDZ to an augmented
+  target-vehicle rig (carline adaptation), render frames or LiDAR
+  sweeps locally or through a warm `serve-grpc`, export
+  PLY/depth/mesh/USDZ, edit actors, evaluate metrics, and stop the
+  started service with bounded teardown. Do NOT use for per-object
+  asset capture (use a separate capture workflow) or unsupported
+  sensor-to-NCore conversion.
 version: "0.3.0"
 tools:
   - Shell
@@ -27,7 +30,7 @@ dependencies:
   - docker
   - python3
 metadata:
-  author: NVIDIA NRS <nurec-skills@nvidia.com>
+  author: NVIDIA
   tags:
     - nurec
     - autonomous-vehicles
@@ -53,11 +56,14 @@ SPDX-License-Identifier: Apache-2.0
 ## Purpose
 
 Drive the public NVIDIA Omniverse NuRec / Neural Reconstruction
-Engine source targets (`//:run`, `//apps:nurec_tools`) to train a 3DGUT Gaussian
-reconstruction from an NCore V4 camera+LiDAR clip, render novel
-views (locally or via gRPC), generate aux data, export
+Engine source targets (`//:run`, `//apps:nurec_tools`) through the
+whole workflow: set up the released source and build the
+development image, train a 3DGUT Gaussian reconstruction from an
+NCore V4 camera+LiDAR clip, generate aux data, render novel views
+locally or through a warm `serve-grpc`, export
 PLY/depth/mesh/ego-mask/tracks, package Asset Harvester output
-into a USDZ, and evaluate rendering metrics.
+into a USDZ, evaluate rendering metrics, and stop the started
+service with bounded teardown.
 
 This skill carries the host-side toolkit around the NuRec CLI: source
 setup, local render recipes,
@@ -98,7 +104,7 @@ evaluate metrics. Concrete triggers:
 
 **Do NOT use this skill when:**
 
-- The user needs unsupported raw-sensor conversion. Use `nurec-onboard` when
+- The user needs unsupported raw-sensor conversion. Use [`nurec-onboard`](../nurec-onboard/skills/nurec-onboard/SKILL.md) when
   available to write and validate a converter for a new dataset. For raw Physical AI AV,
   use the shipped benchmark workflow or `nurec_dev bazelisk run //apps:nurec_tools -- pai-convert`;
   for other formats verify a public NCore converter is available.
@@ -320,7 +326,7 @@ Read these on demand; keep `SKILL.md` as the routing layer.
 - `references/local-render.md` — host-side `nurec_dev bazelisk run //:run -- render`
   recipes for rig offsets and `export-custom-rig-trajectory`.
 - `references/carline-adaptation.md` — augmented target-rig trajectory export,
-  local render, and optional `harmonizer` handoff.
+  local render, and optional [`harmonizer`](https://github.com/NVIDIA/harmonizer/blob/main/skills/harmonizer/SKILL.md) handoff.
 - `references/NUREC_RenderClient/README.md` — warm-server thin
   Python gRPC client.
 - `references/grpc-api.md` — sensorsim gRPC server flags + Python

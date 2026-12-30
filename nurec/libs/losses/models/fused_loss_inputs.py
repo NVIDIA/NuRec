@@ -161,7 +161,6 @@ def loss_inputs_available(
     elif loss_name == "road_gaussians_abs_mean":
         if target.rendering is None or target.rendering.camera is None:
             return False
-        assert target.rendering.camera.b == 1, "road loss requires a single camera"
         assert isinstance(model, GaussiansComposite), "road loss requires GaussiansComposite"
         return loss.layer_name in model.gaussians_nodes
     elif loss_name == "deform_smoothness_abs_mean":

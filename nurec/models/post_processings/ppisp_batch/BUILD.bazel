@@ -1,0 +1,80 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+load("@nurec_pip_deps//:requirements.bzl", pip_requirement = "requirement")
+load("@rules_cc//cc:defs.bzl", "cc_binary")
+load("@rules_cuda//cuda:defs.bzl", "cuda_library")
+load("@rules_python//python:defs.bzl", "py_library")
+load("//bazel/pytest:defs.bzl", "pytest_test")
+
+package(default_visibility = ["//:core_package_group"])
+
+# Make the preserved upstream files visible to the vendored-source attribution check.
+exports_files([
+    "LICENSE",
+    "VENDORED_SOURCE.json",
+    "ppisp_math.cuh",
+])
+
+cuda_library(
+    name = "ppisp_batch_cuda",
+    srcs = ["ppisp_batch.cu"],
+    hdrs = ["ppisp_math.cuh"],
+    copts = [
+        "--use_fast_math",
+        "-D__CUDA_NO_HALF_OPERATORS__",
+        "-D__CUDA_NO_HALF_CONVERSIONS__",
+        "-D__CUDA_NO_BFLOAT16_CONVERSIONS__",
+        "-D__CUDA_NO_HALF2_OPERATORS__",
+    ],
+    deps = [
+        "//deps/torch:torch_headers",
+        "//nurec/libs/kernel_utils:ku_cuda",
+        "@rules_python//python/cc:current_py_cc_headers",
+    ],
+)
+
+cc_binary(
+    name = "ppisp_batch_cc",
+    srcs = ["binding.cpp"],
+    copts = [
+        "-DTORCH_API_INCLUDE_EXTENSION_H",
+        "-DTORCH_EXTENSION_NAME=libppisp_batch_cc",
+    ],
+    linkopts = [
+        "-Wl,--no-undefined",
+        "-Wl,--as-needed",
+    ],
+    linkshared = True,
+    deps = [
+        ":ppisp_batch_cuda",
+        "//deps/torch:torch_headers",
+        "//nurec/libs/kernel_utils:ku_cc",
+        "@nurec_pip_deps//torch:libc10",
+        "@nurec_pip_deps//torch:libc10_cuda",
+        "@nurec_pip_deps//torch:libtorch_cpu",
+        "@nurec_pip_deps//torch:libtorch_python",
+        "@rules_python//python/cc:current_py_cc_libs",
+    ],
+)
+
+py_library(
+    name = "pylib",
+    srcs = ["__init__.py"],
+    data = [":ppisp_batch_cc"],
+    deps = [
+        "//nurec/utils:pylib_camera_batch_metadata",
+        pip_requirement("torch"),
+    ],
+)
+
+pytest_test(
+    name = "ppisp_batch_test",
+    srcs = ["ppisp_batch_test.py"],
+    deps = [
+        ":pylib",
+        "//nurec/utils:pylib_camera_batch_metadata",
+        pip_requirement("ppisp"),
+        pip_requirement("torch"),
+    ],
+)

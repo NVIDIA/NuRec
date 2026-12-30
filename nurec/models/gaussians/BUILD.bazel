@@ -33,15 +33,23 @@ py_library(
     name = "pylib",
     srcs = [
         "__init__.py",
+        "body_initialization.py",
+        "body_motion_math.py",
         "construction_barriers.py",
         "construction_barriers_model.py",
         "gaussians_model.py",
         "initialization_pipeline.py",
         "initializations.py",
         "interpolated_table_gaussians.py",
+        "motion_basis_gaussians.py",
         "renderers.py",
+        "renderers_batch.py",
+        "renderers_batch_prepare.py",
+        "renderers_batch_raster.py",
+        "renderers_batch_types.py",
         "segment_plan.py",
         "temporal_deformation_storage.py",
+        "thin_3dgut.py",
         "utils.py",
         "vehicle_light.py",
     ],
@@ -49,38 +57,46 @@ py_library(
         "//:core_package_group",
     ],
     deps = [
-        "//apps/av/road_mesh:pylib",
-        pip_requirement("nvidia-ncore"),
-        pip_requirement("numpy"),
-        pip_requirement("torch"),
-        pip_requirement("tqdm"),
-        pip_requirement("lietorch"),
-        pip_requirement("point-cloud-utils"),
         ":pylib_cc_gsplat",
+        "//apps/av/road_mesh:pylib",
         "//nurec/config:pylib",
         "//nurec/config:pylib_leaf_schemas",
         "//nurec/config:pylib_trainer_config",
         "//nurec/datasets:pylib",
         "//nurec/datasets:pylib_tracks",
-        "//nurec/libs/cuboid_relocation:pylib_cc",
         "//nurec/libs/geometry/kernels:pylib",
+        "//nurec/libs/motion_basis:pylib",
         "//nurec/libs/packed_ops:pylib_cc",
         "//nurec/models:pylib",
         "//nurec/models/base:pylib",
         "//nurec/models/gaussians/collect:pylib",
         "//nurec/utils:pylib",
+        "//nurec/utils:pylib_body_data",
         "//nurec/utils:pylib_cached_device_tensor",
+        "//nurec/utils:pylib_camera_batch_metadata",
         "//nurec/utils:pylib_initialization",
         "//nurec/utils:pylib_lidar_object_init_points",
         "//nurec/utils:pylib_misc",
         "//nurec/utils:pylib_morton",
+        "//nurec/utils:pylib_ncore_types",
         "//nurec/utils:pylib_ncore_utils",
         "//nurec/utils:pylib_optim",
+        "//nurec/utils:pylib_profiling",
         "//nurec/utils:pylib_renamed_keys",
+        "//nurec/utils:pylib_render_meta_keys",
+        "//nurec/utils:pylib_tensor_views",
         "//nurec/utils:pylib_tile_mask",
         "//nurec/utils:pylib_types",
         "//nurec/utils/io:pylib",
         "//nurec/visualdebugger:pylib",
+        "@gsplat//:pylib",
+        pip_requirement("lietorch"),
+        pip_requirement("numpy"),
+        pip_requirement("nvidia-ncore"),
+        pip_requirement("point-cloud-utils"),
+        pip_requirement("scipy"),
+        pip_requirement("torch"),
+        pip_requirement("tqdm"),
     ],
 )
 
@@ -108,6 +124,9 @@ py_library(
 py_library(
     name = "pylib_gaussians_composite",
     srcs = [
+        "camera_batch_collection.py",
+        "camera_batch_motion.py",
+        "camera_batch_postprocessing.py",
         "context_composite.py",
         "gaussians_composite.py",
     ],
@@ -116,10 +135,20 @@ py_library(
         ":pylib_edit_hook",
         ":pylib_fused_parameter_gather",
         "//nurec/datasets:pylib",
+        "//nurec/libs/slang_gaussians:pylib",
+        "//nurec/models:pylib",
+        "//nurec/models/gaussians/collect:pylib",
         "//nurec/models/gaussians/strategies:pylib",
+        "//nurec/models/post_processings/ppisp_batch:pylib",
+        "//nurec/utils:pylib_camera_batch_metadata",
+        "//nurec/utils:pylib_checkpoint_transfer",
         "//nurec/utils:pylib_component_only_mask",
         "//nurec/utils:pylib_initialization",
+        "//nurec/utils:pylib_profiling",
         "//nurec/utils:pylib_selective_adam_visibility",
+        "//nurec/utils:pylib_tensor_views",
+        "//nurec/utils:pylib_types",
+        pip_requirement("nvidia-ncore"),
         pip_requirement("torch"),
     ],
 )
@@ -154,6 +183,24 @@ pytest_test(
         ":pylib",
         "//nurec/models:pylib",
         "//nurec/utils:pylib",
+    ],
+)
+
+pytest_test(
+    name = "construction_barriers_actor_test",
+    srcs = ["construction_barriers_actor_test.py"],
+    deps = [
+        ":pylib",
+        ":pylib_cc_gsplat",
+        "//nurec/config:pylib",
+        "//nurec/datasets:pylib",
+        "//nurec/models:pylib",
+        "//nurec/models/gaussians/collect:pylib",
+        "//nurec/utils:pylib",
+        "//nurec/utils:pylib_types",
+        pip_requirement("lietorch"),
+        pip_requirement("numpy"),
+        pip_requirement("torch"),
     ],
 )
 
@@ -227,6 +274,18 @@ pytest_test(
 )
 
 pytest_test(
+    name = "thin_3dgut_test",
+    srcs = ["thin_3dgut_test.py"],
+    deps = [
+        ":pylib",
+        ":pylib_cc_gsplat",
+        ":pylib_gaussians_composite",
+        "//nurec/config:pylib",
+        pip_requirement("torch"),
+    ],
+)
+
+pytest_test(
     name = "vehicle_light_test",
     srcs = ["vehicle_light_test.py"],
     deps = [
@@ -239,6 +298,7 @@ pytest_test(
 pytest_test(
     name = "gaussians_composite_test",
     srcs = [
+        "camera_batch_postprocessing_test.py",
         "gaussians_composite_test.py",
     ],
     deps = [
@@ -249,7 +309,11 @@ pytest_test(
         "//nurec/libs/gaussian_collective_payload_ops:pylib_cc",
         "//nurec/models:pylib",
         "//nurec/models/gaussians/strategies:pylib",
+        "//nurec/render:pylib",
+        "//nurec/utils:pylib_camera_batch_metadata",
         "//nurec/utils:pylib_morton",
+        "//nurec/utils:pylib_tensor_views",
+        "//nurec/utils:pylib_types",
         pip_requirement("numpy"),
         pip_requirement("omegaconf"),
         pip_requirement("torch"),
@@ -311,6 +375,7 @@ pytest_test(
         pip_requirement("torch"),
         "//nurec/models:pylib",
         "//nurec/models/base:pylib",
+        "//nurec/render:pylib",
         "//nurec/utils:pylib",
         "//nurec/utils:pylib_renamed_keys",
         "@rules_python//python/runfiles",
@@ -331,6 +396,7 @@ pytest_test(
         "//nurec/models:pylib",
         "//nurec/utils:pylib",
         "//nurec/utils:pylib_types",
+        "//nurec/utils/sensors:pylib_ncore_sensors_converters",
     ],
 )
 
@@ -347,7 +413,9 @@ pytest_test(
         pip_requirement("torch"),
         "//nurec/config:pylib",
         "//nurec/config:pylib_parse",
+        "//nurec/libs/slang_gaussians:pylib",
         "//nurec/libs/vren:pylib",
+        "//nurec/models/gaussians/collect:pylib",
         "//nurec/utils:pylib",
     ],
 )
@@ -370,15 +438,67 @@ pytest_test(
 )
 
 pytest_test(
-    name = "gsplat_viewmat_test",
-    srcs = ["gsplat_viewmat_test.py"],
-    data = [
-        "@test_data_prober_generated//:gsplat_viewmat",
-    ],
+    name = "camera_batch_collection_test",
+    srcs = ["camera_batch_collection_test.py"],
     deps = [
         ":pylib",
+        ":pylib_gaussians_composite",
+        "//nurec/models/gaussians/collect:pylib",
         pip_requirement("torch"),
-        "//nurec/libs/geometry/kernels:pylib",
+    ],
+)
+
+pytest_test(
+    name = "body_initialization_test",
+    srcs = ["body_initialization_test.py"],
+    data = ["//configs"],
+    deps = [
+        ":pylib",
+        "//nurec/utils:pylib_body_data",
+        pip_requirement("hydra-core"),
+        pip_requirement("numpy"),
+        pip_requirement("omegaconf"),
+        pip_requirement("scipy"),
+        pip_requirement("torch"),
+    ],
+)
+
+pytest_test(
+    name = "camera_batch_motion_test",
+    srcs = ["camera_batch_motion_test.py"],
+    deps = [
+        ":pylib",
+        ":pylib_gaussians_composite",
+        "//nurec/libs/slang_gaussians:pylib",
+        "//nurec/models/gaussians/collect:pylib",
+        "//nurec/utils:pylib_camera_batch_metadata",
+        pip_requirement("nvidia-ncore"),
+        pip_requirement("slangtorch"),
+        pip_requirement("torch"),
+    ],
+)
+
+pytest_test(
+    name = "camera_batch_deformation_test",
+    srcs = ["camera_batch_deformation_test.py"],
+    deps = [
+        ":pylib",
+        ":pylib_gaussians_composite",
+        "//nurec/models:pylib",
+        "//nurec/models/gaussians/collect:pylib",
+        "//nurec/utils:pylib_camera_batch_metadata",
+        pip_requirement("torch"),
+    ],
+)
+
+pytest_test(
+    name = "motion_basis_gaussians_test",
+    srcs = ["motion_basis_gaussians_test.py"],
+    deps = [
+        ":pylib",
+        "//nurec/datasets:pylib",
+        "//nurec/models/gaussians/collect:pylib",
         "//nurec/utils:pylib",
+        pip_requirement("torch"),
     ],
 )

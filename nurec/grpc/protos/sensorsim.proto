@@ -278,6 +278,20 @@ enum CameraRenderProduct {
     CAMERA_RENDER_PRODUCT_SEMANTICS_COLORIZED = 2;  // semantic class colors
 }
 
+// All modes use a uniform scale. Keep-aspect can exceed the request by one pixel after rounding.
+// Crop modes cover the request and return its exact size. They do not crop when fit already matches.
+enum ResolutionFit {
+    // Match the limiting axis and floor the other one. The other axis can exceed the request
+    // (a 3848x2168 camera at 1920x1080 renders 1920x1081).
+    RESOLUTION_FIT_KEEP_ASPECT_RATIO = 0;
+    // Scale to cover the request, then crop the overflowing axis at the center.
+    RESOLUTION_FIT_CROP_CENTER = 1;
+    // Scale to cover the request, then keep the top rows or left columns.
+    RESOLUTION_FIT_CROP_START = 2;
+    // Scale to cover the request, then keep the bottom rows or right columns.
+    RESOLUTION_FIT_CROP_END = 3;
+}
+
 // Source of tracks for overlaying bounding boxes on output camera images
 // UNSPECIFIED = no bbox overlay (default)
 // MODEL = Learned/calibrated tracks in the checkpoint.
@@ -294,6 +308,19 @@ message BboxColor {
     uint32 r = 1;
     uint32 g = 2;
     uint32 b = 3;
+}
+
+// Candidate IDs are intersected with the actual model's tracked owners under the
+// render lock. Required IDs must be included among candidates and present in that
+// model, or the request fails. Owned candidates absent from dynamic_objects are
+// hidden. Listed objects supply poses even outside the scope and retain their
+// existing lookup/error behavior. Unlisted actors outside the effective scope
+// retain defaults. A present empty scope hides no tracks. With no scope, a true
+// actor_snapshot_present controls all owner tracks; a legacy unmarked nonempty
+// request retains per-owner editing behavior.
+message ActorSnapshotScope {
+    repeated string track_ids = 1;
+    repeated string required_track_ids = 2;
 }
 
 message RGBRenderRequest {
@@ -358,6 +385,20 @@ message RGBRenderRequest {
     bool   use_rdma        = 25;
     string rdma_session_id = 26;
     uint32 rdma_buffer_id  = 27;
+
+    ResolutionFit resolution_fit = 28;
+    // When true, dynamic_objects controls all owner tracks for this request, or
+    // the scoped update described below when actor_snapshot_scope is present.
+    // Unset or false with an empty list uses the default scene. An unset marker
+    // with a nonempty list retains legacy per-owner editing; owners with no matching
+    // listed objects keep their defaults. False with a nonempty list is invalid.
+    // A supporting server reports actor_snapshot.present=stateless-v1. Discovery
+    // is advisory; also require actor_snapshot_applied on each render response.
+    optional bool actor_snapshot_present = 29;
+    // Optional restriction of omission-based hiding to the named tracks. Listed
+    // objects may be outside the scope and still supply poses. Requires a snapshot;
+    // supporting servers report actor_snapshot.scope=owned-candidates-v1.
+    optional ActorSnapshotScope actor_snapshot_scope = 30;
 }
 
 message CameraRenderRequest {
@@ -431,6 +472,12 @@ message CameraRenderRequest {
     bool   use_rdma        = 22;
     string rdma_session_id = 23;
     uint32 rdma_buffer_id  = 24;
+
+    ResolutionFit resolution_fit = 25;
+    // Same explicit, scoped and legacy snapshot semantics as RGBRenderRequest.
+    // See RGBRenderRequest for capability discovery and response receipt requirements.
+    optional bool actor_snapshot_present = 26;
+    optional ActorSnapshotScope actor_snapshot_scope = 27;
 }
 
 message AvailableCamerasRequest {
@@ -504,6 +551,10 @@ message CameraRenderOutput {
 
 message CameraRenderReturn {
     repeated CameraRenderOutput camera_render_outputs = 1;
+    // "owned-candidates-v1" when this backend applied a marker=true or scoped
+    // snapshot; empty means unacknowledged (including unscoped legacy requests).
+    // For those requests, reject a missing or mismatched receipt before use.
+    string actor_snapshot_applied = 2;
 }
 
 message RGBRenderReturn {
@@ -516,6 +567,8 @@ message RGBRenderReturn {
     uint32 buffer_id = 3;
     // For RDMA (use_rdma=true): size of the RDMA WRITE that delivered the frame.
     uint64 bytes_written = 4;
+    // Same per-render acknowledgment as CameraRenderReturn.
+    string actor_snapshot_applied = 5;
 }
 
 message BatchCameraRenderRequest {
@@ -771,6 +824,8 @@ message LidarRenderReturn {
     // layer are zero. A ray is valid when
     // (byte[layer * ceil(num_rays / 8) + ray / 8] >> (ray % 8)) & 1 is set.
     bytes ray_valid_masks_packed = 17;
+    // Same per-render acknowledgment as CameraRenderReturn.
+    string actor_snapshot_applied = 18;
 }
 
 message LidarRenderRequest {
@@ -816,6 +871,11 @@ message LidarRenderRequest {
     // Explicit UNSPECIFIED or unknown values are rejected with INVALID_ARGUMENT.
     // Must be empty in point-cloud mode; otherwise INVALID_ARGUMENT is returned.
     repeated LidarReturnType return_types = 13;
+
+    // Same explicit, scoped and legacy snapshot semantics as RGBRenderRequest.
+    // See RGBRenderRequest for capability discovery and response receipt requirements.
+    optional bool actor_snapshot_present = 14;
+    optional ActorSnapshotScope actor_snapshot_scope = 15;
 }
 
 message DynamicObjectTrack {
@@ -862,6 +922,8 @@ message RestoreModelParametersRequest {
 //   "enable_harmonizer_temporal" temporal Harmonizer enabled at launch ("True" / "False"); the two
 //                                are mutually exclusive, the server enables at most one
 //   "asset_edits.aspect_state"   present ("stateless-v1") when DynamicObject.aspect_state is honoured
+//   "actor_snapshot.present"    present ("stateless-v1") when explicit actor snapshots are honoured
+//   "actor_snapshot.scope"      present ("owned-candidates-v1") when candidate scopes are honoured
 // The Harmonizer keys are launch flags, not load status: if the model fails to load, harmonized
 // renders return the load error.
 message ServerConfig {

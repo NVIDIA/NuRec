@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Ruff settings aligned with nre's pyproject.toml, whose `//:format.check`
-# also lints these files with this config.
+# Ruff settings aligned with NuRec's root pyproject.toml, whose
+# `//:format.check` also lints these files with this config.
 
 [tool.ruff]
 target-version = "py313"

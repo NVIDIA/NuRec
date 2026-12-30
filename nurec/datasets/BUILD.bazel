@@ -56,13 +56,17 @@ py_library(
         "//nurec/libs/ray_utils:pylib_cc",
         "//nurec/libs/vren:pylib",
         "//nurec/libs/vren:pylib_cc",
+        "//nurec/lidar/firing_patterns:recovery",
+        "//nurec/lidar/firing_patterns:templates",
         "//nurec/models/gaussians:pylib_cc_gsplat",
         "//nurec/ncore_backends:pylib",
         "//nurec/utils:pylib",
+        "//nurec/utils:pylib_body_data",
         "//nurec/utils:pylib_image_resolution",
         "//nurec/utils:pylib_initialization",
         "//nurec/utils:pylib_morph",
         "//nurec/utils:pylib_ncore_utils",
+        "//nurec/utils:pylib_pixel_mask_rle",
         "//nurec/visualdebugger:pylib",
     ],
 )
@@ -84,6 +88,7 @@ pytest_test(
     srcs = ["utils_test.py"],
     deps = [
         ":pylib",
+        "//nurec/utils:pylib_tests",
         "//nurec/utils:pylib_types",
     ],
 )
@@ -150,6 +155,7 @@ pytest_test(
     srcs = ["vehicle_light_test.py"],
     deps = [
         ":pylib",
+        "//nurec/utils:pylib_pixel_mask_rle",
         pip_requirement("numpy"),
         pip_requirement("opencv-python"),
     ],
@@ -162,6 +168,7 @@ pytest_test(
         ":pylib",
         pip_requirement("numpy"),
         pip_requirement("pandas"),
+        pip_requirement("pillow"),
         pip_requirement("torch"),
         pip_requirement("torchvision"),
     ],

@@ -292,12 +292,20 @@ class CamerasTest(CommonTestCase):
         return torch.cat([main_diag, anti_diag, top, bottom, left, right], dim=0).cuda()
 
     def test_ncore_camera_rays_to_image_points_consistency(self) -> None:
-        def check(ref_projection: CameraModel.ImagePointsReturn, projection: CameraModel.ImagePointsReturn):
+        def check(
+            ref_projection: CameraModel.ImagePointsReturn,
+            projection: CameraModel.ImagePointsReturn,
+            valid_only: bool = False,
+        ):
             # check for consistency
             self._compareTensor(ref_projection.valid_flag, projection.valid_flag)
+            # Image points of invalid OpenCV pinhole projections are placeholders outside the image, which NCore and
+            # the kernels place differently (they bound out-of-range rays differently, see nrs/nre#507): for these
+            # models only valid image points are compared
+            points = ref_projection.valid_flag.bool() if valid_only else slice(None)
             self._compareTensor(
-                ref_projection.image_points,
-                projection.image_points,
+                ref_projection.image_points[points],
+                projection.image_points[points],
                 # sub 3 decimal pixel accuracy is sufficient
                 decimal=3,
             )
@@ -323,6 +331,7 @@ class CamerasTest(CommonTestCase):
                 ncore_camera_model.camera_rays_to_image_points(self.camera_points),
                 # evaluate cuda model
                 camera_rays_to_image_points(ncore_camera_model_parameters, self.camera_points),
+                valid_only=isinstance(ncore_camera_model_parameters, OpenCVPinholeCameraModelParameters),
             )
 
     @parameterized.parameterized.expand((True, False))

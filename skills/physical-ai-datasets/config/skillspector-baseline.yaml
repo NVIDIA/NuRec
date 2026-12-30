@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+version: 2
+rules:
+  - id: "TP4"
+    path: "SKILL.md"
+    reason: "reference/workflow skill that documents example commands, and the scanner reads the examples as runtime behavior. This rule suppresses TP4 findings reported on this skill's root manifest, including future ones."

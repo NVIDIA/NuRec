@@ -7,6 +7,7 @@ import pytest
 
 from omegaconf import DictConfig, OmegaConf
 from pydantic import ValidationError
+from python.runfiles import runfiles
 
 from nurec.config.base_schema import config_to_primitive, resolve_per_sensor
 from nurec.config.model import (
@@ -32,6 +33,65 @@ from nurec.utils.tile_mask import (
     DEFAULT_POSE_JITTER_TRANSLATION_M,
     DEFAULT_RAY_SUBSAMPLE,
 )
+
+
+@pytest.mark.parametrize("source", ["old_checkpoint", "renderer_yaml"])
+@pytest.mark.parametrize("unstructured", [False, True, {"spinning": False, "mems": True}])
+def test_distance_defaults_preserve_existing_sensor_behavior(source, unstructured):
+    if source == "renderer_yaml":
+        path = runfiles.Create().Rlocation("_main/configs/model/gaussians/renderer/3dgut_gsplat.yaml")
+        raw = OmegaConf.load(path)
+    else:
+        raw = OmegaConf.create({"name": "3dgut-gsplat"})
+    raw.lidar_unstructured = unstructured
+    before = OmegaConf.to_container(raw)
+    if source == "old_checkpoint":
+        OmegaConf.set_readonly(raw, True)
+    config = GSplatRendererConfig.model_validate(raw)
+    if source == "old_checkpoint":
+        assert OmegaConf.to_container(raw) == before
+    assert config.distance_mode_camera == "accumulated"
+    assert config.distance_mode_lidar == "auto"
+    for sensor_id in ("spinning", "mems"):
+        is_unstructured = resolve_per_sensor(config.lidar_unstructured, sensor_id)
+        assert config.lidar_distance_mode(unstructured=is_unstructured) == (
+            "expected" if is_unstructured else "accumulated"
+        )
+
+
+@pytest.mark.parametrize("camera", ["expected", "accumulated"])
+@pytest.mark.parametrize("lidar", ["auto", "expected", "accumulated"])
+def test_distance_modes_round_trip_and_independence(camera, lidar):
+    config = GSplatRendererConfig(name="3dgut-gsplat", distance_mode_camera=camera, distance_mode_lidar=lidar)
+    # Match parsed.yaml serialization/reload, not just the in-memory model.
+    serialized = OmegaConf.to_yaml(OmegaConf.create(config_to_primitive(config)))
+    restored = GSplatRendererConfig.model_validate(OmegaConf.create(serialized))
+    assert restored.distance_mode_camera == camera
+    assert restored.distance_mode_lidar == lidar
+    assert "distance_mode" not in restored.model_dump()
+    for unstructured in (False, True):
+        expected = ("expected" if unstructured else "accumulated") if lidar == "auto" else lidar
+        assert restored.lidar_distance_mode(unstructured=unstructured) == expected
+
+
+@pytest.mark.parametrize("mode", ["expected", "accumulated"])
+@pytest.mark.parametrize("overrides", [{}, {"distance_mode_camera": "accumulated"}, {"distance_mode_lidar": "auto"}])
+def test_explicit_legacy_distance_mode_migrates_without_overriding_sensor_settings(mode, overrides):
+    raw = OmegaConf.create({"name": "3dgut-gsplat", "distance_mode": mode, **overrides})
+    before = OmegaConf.to_container(raw)
+    OmegaConf.set_readonly(raw, True)
+    config = GSplatRendererConfig.model_validate(raw)
+    assert OmegaConf.to_container(raw) == before
+    assert config.distance_mode_camera == overrides.get("distance_mode_camera", mode)
+    assert config.distance_mode_lidar == overrides.get("distance_mode_lidar", mode)
+    assert "distance_mode" not in config.model_dump()
+    assert GSplatRendererConfig.model_validate(config.model_dump()) == config
+
+
+@pytest.mark.parametrize("field", ["distance_mode", "distance_mode_camera", "distance_mode_lidar"])
+def test_distance_mode_rejects_unknown(field):
+    with pytest.raises(ValidationError, match="distance_mode"):
+        GSplatRendererConfig.model_validate({"name": "3dgut-gsplat", field: "median"})
 
 
 def test_projection_config_defaults() -> None:
@@ -169,6 +229,45 @@ def test_camera_lidar_tiling_config_strategy_rejects_unknown_value() -> None:
     """Random strings still get rejected by the default enum validator."""
     with pytest.raises(ValidationError):
         CameraLidarTilingConfig.model_validate({"strategy": "not-a-strategy"})
+
+
+def test_gsplat_camera_tiling_mode_defaults_to_plain() -> None:
+    assert GSplatRendererConfig.model_validate({"name": "3dgut-gsplat"}).camera_tiling_mode == "plain"
+
+
+@pytest.mark.parametrize("mode", ["plain", "macro-auto", "macro-8"])
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"name": "3dgut-gsplat", "sparse_segments": True},
+        {"name": "3dgs-gsplat", "packed": True},
+        {"name": "3dgs-gsplat", "sparse_grad": True},
+    ],
+)
+def test_camera_macro_tiling_rejects_unsupported_settings(mode: str, overrides: dict[str, Any]) -> None:
+    config = {**overrides, "camera_tiling_mode": mode}
+    if mode == "plain":
+        assert GSplatRendererConfig.model_validate(config).camera_tiling_mode == mode
+    else:
+        with pytest.raises(ValidationError, match="camera_tiling_mode"):
+            GSplatRendererConfig.model_validate(config)
+
+
+@pytest.mark.parametrize("mode", ["macro-auto", "macro-8"])
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"name": "3dgut-gsplat", "packed": True, "sparse_grad": True},
+        {"name": "3dgut-gsplat", "sparse_segments": True, "cache_static_gaussians": False},
+        {"name": "3dgs-gsplat"},
+    ],
+)
+def test_camera_macro_tiling_accepts_dense_paths(mode: str, overrides: dict[str, Any]) -> None:
+    config = GSplatRendererConfig.model_validate(
+        {**overrides, "camera_tiling_mode": mode, "active_tile_mask": {"enabled": True}}
+    )
+    assert config.camera_tiling_mode == mode
+    assert config.active_tile_mask.enabled
 
 
 def test_camera_lidar_tiling_config_custom_rejects_unsupported_tile_size() -> None:
@@ -413,6 +512,55 @@ def test_gsplat_renderer_config_minimal() -> None:
     assert config.tiling is not None
     assert config.tiling.camera is not None
     assert config.tiling.camera.tile_width == 16
+
+
+def test_thin_3dgut_config_defaults_disabled() -> None:
+    config = GSplatRendererConfig.model_validate({"name": "3dgut-gsplat"})
+
+    assert config.thin_3dgut.enabled is False
+    assert config.thin_3dgut.layer_names is None
+    assert config.thin_3dgut.thickness_ratio == pytest.approx(0.01)
+    assert config.thin_3dgut.min_thickness == pytest.approx(1.0e-6)
+
+
+def test_thin_3dgut_config_accepts_valid_override() -> None:
+    config = GSplatRendererConfig.model_validate(
+        {
+            "name": "3dgut-gsplat",
+            "thin_3dgut": {"enabled": True, "thickness_ratio": 0.02, "min_thickness": 2.0e-6},
+        }
+    )
+
+    assert config.thin_3dgut.enabled is True
+    assert config.thin_3dgut.thickness_ratio == pytest.approx(0.02)
+    assert config.thin_3dgut.min_thickness == pytest.approx(2.0e-6)
+
+
+@pytest.mark.parametrize("layers", [None, [], ["background", "road"]])
+def test_thin_layer_selection_survives_config_roundtrip(layers):
+    config = GSplatRendererConfig.model_validate(
+        {"name": "3dgut-gsplat", "thin_3dgut": {"enabled": True, "layer_names": layers}}
+    )
+    restored = GSplatRendererConfig.model_validate(OmegaConf.to_container(config.to_dictconfig()))
+    assert restored.thin_3dgut.layer_names == layers
+
+
+@pytest.mark.parametrize(
+    "thin_3dgut",
+    [
+        {"thickness_ratio": 0.0},
+        {"thickness_ratio": 1.01},
+        {"min_thickness": 0.0},
+    ],
+)
+def test_thin_3dgut_config_rejects_invalid_bounds(thin_3dgut: dict[str, float]) -> None:
+    with pytest.raises(ValidationError):
+        GSplatRendererConfig.model_validate({"name": "3dgut-gsplat", "thin_3dgut": thin_3dgut})
+
+
+def test_thin_3dgut_config_rejects_3dgs_renderer() -> None:
+    with pytest.raises(ValidationError, match="requires name='3dgut-gsplat'"):
+        GSplatRendererConfig.model_validate({"name": "3dgs-gsplat", "thin_3dgut": {"enabled": True}})
 
 
 def test_gsplat_renderer_tensor_cache_sizes() -> None:

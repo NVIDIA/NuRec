@@ -1,0 +1,61 @@
+# SPDX-FileCopyrightText: Copyright (c) 2023-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Import all architecture-specific dependencies for aarch64
+
+-r requirements_3_13_common.in
+
+# aarch64 build of usd-core wheel (26.3 for UsdVol ParticleField schema API)
+usd-core @ file:///opt/nvidia/nurec-build-deps/wheelhouse/usd_core-26.3-cp313-none-manylinux_2_31_aarch64.whl#sha256=3527ebd9ab98a87b5930634d76a373b43114a6e1bce232a24500cb8e7448e144
+
+# The resolver allows pre-releases and resolves each platform's lockfile
+# independently, so an unconstrained aarch64 resolve drifts to newer or
+# pre-release versions of packages the x86_64 lockfile holds back. Pin the
+# packages whose drift breaks aarch64 CI to the x86_64 lockfile versions
+# (omegaconf is pinned in requirements_3_13_common.in for the same reason):
+# scikit-learn 1.9 removes the private BaseEstimator._get_default_requests
+# API that cuml 25.10 wraps, breaking every import of cuml.
+scikit-learn==1.6.1
+# slangtorch 1.3.20 fails mypy checks that 1.3.18 passes.
+slangtorch==1.3.18
+# trimesh 5.0.0rc1 replaces Trimesh with Geometry in return types, failing mypy.
+trimesh==4.0.3
+
+# Custom wheels with platform-specific release URLs.
+# Update both architectures together when possible.
+numpy @ file:///opt/nvidia/nurec-build-deps/wheelhouse/numpy-1.26.4-cp313-cp313-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl#sha256=fd28c23d39b2557d3381447d09702abf8ae1598bf029e2795708e55d2dc36b2d
+point-cloud-utils @ file:///opt/nvidia/nurec-build-deps/wheelhouse/point_cloud_utils-0.34.0+nre1-cp313-cp313-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl#sha256=1490ba98a5d6e4dbcab2cadd61672fdfa6d1b030cec2b109fd8be1940585d1a1 # cp313 OpenMP-signal-guarded build (see !3919); earlier versions had .ply output issues
+# OpenCV rebuilt against FFmpeg 9.1 and without Qt.
+opencv-python @ file:///opt/nvidia/nurec-build-deps/wheelhouse/opencv_python-4.10.0.84+nre6-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.whl#sha256=3eb4cf158ef373110fd4c1d0973eb93060ae66066e71dfd94609f8aeb6392234
+# LGPL imageio-ffmpeg wheel — h264_nvenc + libsvtav1.
+imageio-ffmpeg @ file:///opt/nvidia/nurec-build-deps/wheelhouse/imageio_ffmpeg-0.6.0+nre7-py3-none-manylinux_2_31_aarch64.whl#sha256=27d32d4087c3fb134a183dcd0529e81cab3af1f4269bc92558305846ac8d7a94
+# upstream torch with its cuda-toolkit extras expanded (hence .nre1)
+torch @ file:///opt/nvidia/nurec-build-deps/wheelhouse/torch-2.11.0+cu128.nre1-cp313-cp313-manylinux_2_28_aarch64.whl#sha256=f837660d5b768ed72f4493d669a945a7b47f3c70512ba7e1599f5027847348b9
+# upstream torchvision, re-hosted unmodified
+torchvision @ file:///opt/nvidia/nurec-build-deps/wheelhouse/torchvision-0.26.0+cu128-cp313-cp313-manylinux_2_28_aarch64.whl#sha256=c4a9cacd521f2a4df0bcd9d8e96704771b928f478f1f3067e4085bb53a1da298
+# sam2 pre-built from sdist for Bazel determinism
+sam2 @ file:///opt/nvidia/nurec-build-deps/wheelhouse/sam2-1.1.0+pt2.11.0cu128sm80to120ptx100-cp313-cp313-linux_aarch64.whl#sha256=f8c84e9b8dbf0f7f5b69744d94ca5d59d4b85cd24a930a917eb0de3c3f567186
+# apex built for commit 312acb44f9fe05cab8c67bba6daa0e64d3737863
+apex @ file:///opt/nvidia/nurec-build-deps/wheelhouse/apex-0.1+git312acb4pt2.11.0cu128sm80to120ptx100-cp313-cp313-linux_aarch64.whl#sha256=7ab2ad33bbc514ddbc414efd5ca6b4d4e92529e72bd308a967b265c2d9dc1530
+# lietorch built for `master` commit e7df86554156b36846008d8ddbcc4d8521a16554
+lietorch @ file:///opt/nvidia/nurec-build-deps/wheelhouse/lietorch-0.3+gite7df865pt2.11.0cu128sm80to120ptx100.nre1-cp313-cp313-linux_aarch64.whl#sha256=344fd150f4377f260a04cb62f945564c5320502e1c34d5d8ec0ac44e7dd0739e
+# mmcv built for commit 3a5fb4b9
+# Keep: no `nurec/` file imports mmcv, but @mmseg_repo does (mmseg/__init__.py, mmseg/apis/inference.py)
+# and apps/av/aux_gen/estimators.py imports mmseg.apis for Mask2Former.
+mmcv @ file:///opt/nvidia/nurec-build-deps/wheelhouse/mmcv-2.2.0+git3a5fb4b9pt2.11.0cu128sm80to120ptx100-cp313-cp313-linux_aarch64.whl#sha256=a3b342e4a936c5fc7887e5bb62b3a648f61aa8e8a47fb74b04b2853c66a6a21f
+# Built from v1.3.0 tag (commit a247368)
+ppisp @ file:///opt/nvidia/nurec-build-deps/wheelhouse/ppisp-1.3.0+gita247368pt2.11.0cu128sm80to120ptx100-cp313-cp313-linux_aarch64.whl#sha256=a9f2fcd0e98da71617bbd126ae0225ca82f5f13249f98210619cd243c3ef0b82
+# tinycudann built for commit 9555f524ce4915b240392f5544cec39cf0e16cd2
+tinycudann @ file:///opt/nvidia/nurec-build-deps/wheelhouse/tinycudann-1.8.6+git9555f52pt2.11.0cu128sm75to120-cp313-cp313-linux_aarch64.whl#sha256=8a8f4f1178a017d2e43e0b8dfdaae8ba6cc7db61ef08b4dd1e423cb4b8363cb7
+# torch_scatter built for commit 6cf77c420f837a427b0d57965e414d68c1bd89ec
+torch-scatter @ file:///opt/nvidia/nurec-build-deps/wheelhouse/torch_scatter-2.1.2+git6cf77c4pt2.11.0cu128sm80to120ptx100-cp313-cp313-linux_aarch64.whl#sha256=1c0e9f51ab131bbf581766f743aba8b8aa71cf44addf3fcccde0cab3f677991a
+# Mamba-SSM for faster instant_nurec network; only pulled in behind //bazel/conditions:mamba.
+causal-conv1d @ file:///opt/nvidia/nurec-build-deps/wheelhouse/causal_conv1d-1.5.2+git9332030pt2.11.0cu128sm80to120ptx100-cp313-cp313-linux_aarch64.whl#sha256=14ee88395a2a7065614718ebc78ef57893dea700c72a858c7fbbe2c019f81cf4
+mamba-ssm @ file:///opt/nvidia/nurec-build-deps/wheelhouse/mamba_ssm-2.3.1+pt2.11.0cu128sm80to120ptx100-cp313-cp313-linux_aarch64.whl#sha256=c193168f3ac3a3b605455e8c028249937a439ce53e65dfcda49c88f5d5f343da
+transformer-engine @ file:///opt/nvidia/nurec-build-deps/wheelhouse/transformer_engine-1.12.0+pt2.11.0cu128sm80to120ptx100.nre1-cp313-cp313-linux_aarch64.whl#sha256=785b129af2876d244c40f10247ccae8884dd7642350fc28f0a4a4abfa9cde438
+# Checkpoint-backed Harmonizer runtime.
+cosmos-predict2 @ file:///opt/nvidia/nurec-build-deps/wheelhouse/cosmos_predict2-1.0.9+nre2-py3-none-any.whl#sha256=8118bbf63d292b76a8a0cf89dd1f5ce674e9d196a3f330a466afa9e580dab2b6
+# decord is pulled in transitively by cosmos-predict2. The PyPI wheel vendors
+# ffmpeg 4.1.6, which the container scan reports as release-blocking, so pin the custom build
+# that links the same LGPL ffmpeg the opencv-python and imageio-ffmpeg wheels carry.
+decord @ file:///opt/nvidia/nurec-build-deps/wheelhouse/decord-0.6.0+nre5-cp313-cp313-manylinux_2_31_aarch64.whl#sha256=346ad049d99adc5ed007638855a81ab3a4540e9932ea7be484f393f545327c83

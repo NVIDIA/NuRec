@@ -15,6 +15,7 @@ data source and cuboid tracks, which the per-step contract does not depend on.
 
 from types import SimpleNamespace
 from typing import Any, TypeVar, cast
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -29,6 +30,7 @@ from nurec.models.gaussians.gaussians_model import (
     SHGaussianModel,
 )
 from nurec.models.gaussians.interpolated_table_gaussians import InterpolatedTableDeformableGaussianModel
+from nurec.models.gaussians.motion_basis_gaussians import MotionBasisDeformableGaussianModel
 from nurec.models.gaussians.vehicle_light import VehicleLightRigidGaussianModel
 
 
@@ -66,6 +68,9 @@ def _bare(model_class: type[_ModelT], *, fourier_freeze_until_step: int = 0) -> 
             Any, SimpleNamespace(fourier_freeze_until_step=fourier_freeze_until_step, deformation_start_iteration=100)
         )
         model.use_deformation = False
+    if isinstance(model, MotionBasisDeformableGaussianModel):
+        model.config.representation_mode = "shape-of-motion"
+        model.config.motion_basis = cast(Any, SimpleNamespace(start_iteration=100))
     if isinstance(model, DeformableGaussianModel):
         model.config = cast(
             Any, SimpleNamespace(fourier_freeze_until_step=fourier_freeze_until_step, deformnet_start_iteration=100)
@@ -94,6 +99,7 @@ def _bare(model_class: type[_ModelT], *, fourier_freeze_until_step: int = 0) -> 
         model.use_deformation = True
         model.gaussians_hit_counter = torch.tensor([0, 1, 5, 7], dtype=torch.int32)
         model.gaussians_hit_mask = torch.zeros(4, dtype=torch.bool)
+    model.config.anchor_layer = None  # Simuli anchor re-binding off; see the anchor test below.
     return model
 
 
@@ -109,6 +115,7 @@ _LAYER_CLASSES: list[type[SHGaussianModel]] = [
     DeformableGaussianModel,
     DeformableRigidAssetModel,
     InterpolatedTableDeformableGaussianModel,
+    MotionBasisDeformableGaussianModel,
     VehicleLightRigidGaussianModel,
 ]
 
@@ -160,6 +167,18 @@ def test_tracks_calib_and_time_embed_are_updated_exactly_once_per_step(model_cla
     assert time_embed.calls == [(_EPOCH, 4_321, _SYSTEM)]
     # Both modules' additional parameters reach the caller.
     assert set(returned) == {"tracks_calib/marker", "time_embed/marker"}
+
+
+@pytest.mark.parametrize("model_class", _LAYER_CLASSES, ids=lambda cls: cls.__name__)
+def test_anchors_are_rebound_exactly_once_per_step(model_class: type[SHGaussianModel]) -> None:
+    """Simuli re-binds anchored layers in the base hook, so every class reaches it once through ``super()``."""
+    model = _bare(model_class)
+    rebind = MagicMock()
+    model.maybe_update_anchor_positions = rebind
+
+    model.update_step_train_batch_start(_EPOCH, 1_000, _SYSTEM)
+
+    rebind.assert_called_once_with(1_000, _SYSTEM)
 
 
 def test_sh_model_updates_time_embed_once_and_returns_its_parameters() -> None:

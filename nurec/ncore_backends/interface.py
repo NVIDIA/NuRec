@@ -8,7 +8,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import NamedTuple, Protocol
+from typing import Literal, NamedTuple, Protocol
 
 import numpy as np
 
@@ -16,6 +16,7 @@ from PIL import Image
 from upath import UPath
 
 import ncore.data
+import ncore.geometry
 
 from nurec.lidar.firing_patterns.schema import LidarFiringPatternTemplatesData
 
@@ -38,6 +39,21 @@ class DatasetRequest(NamedTuple):
     intrinsics_component_group: str = "default"
     masks_component_group: str | None = "default"
     cuboids_component_group: str | None = "default"
+    # How lidar / radar point clouds are motion-compensated (NCore's MotionCompensator.Parameters.Method):
+    # "interpolated" (default, ~5x faster) or "exact"
+    motion_compensation_method: Literal["exact", "interpolated"] = "interpolated"
+    # Maximum deviation of the interpolated from the exact motion compensation (in meters, NCore's
+    # MotionCompensator.Parameters.interpolation_tolerance); None for NCore's default
+    motion_compensation_interpolation_tolerance_m: float | None = None
+
+    def motion_compensator_parameters(self) -> ncore.geometry.MotionCompensator.Parameters:
+        """NCore motion compensator parameters of the requested motion compensation."""
+        method = ncore.geometry.MotionCompensator.Parameters.Method[self.motion_compensation_method.upper()]
+        if self.motion_compensation_interpolation_tolerance_m is None:
+            return ncore.geometry.MotionCompensator.Parameters(method)
+        return ncore.geometry.MotionCompensator.Parameters(
+            method, interpolation_tolerance=self.motion_compensation_interpolation_tolerance_m
+        )
 
 
 @dataclass(frozen=True)

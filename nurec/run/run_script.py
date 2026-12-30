@@ -11,10 +11,11 @@ import click
 from python.runfiles import runfiles
 
 
-@click.command()
+@click.command(context_settings={"allow_interspersed_args": False})
 @click.argument("script_path", type=str)
-def run_script(script_path: str):
-    """Run a custom Python script with NuRec environment."""
+@click.argument("script_args", nargs=-1, type=click.UNPROCESSED)
+def run_script(script_path: str, script_args: tuple[str, ...]):
+    """Run a custom Python script with NuRec environment, passing SCRIPT_ARGS to it as `python` would."""
     # Resolve script path - try multiple locations
     script_file = Path(script_path)
 
@@ -40,7 +41,9 @@ def run_script(script_path: str):
         raise click.ClickException(f"Script not found: {script_file}")
 
     # Set up argv for the script
-    sys.argv = [str(script_file)]
+    sys.argv = [str(script_file), *script_args]
+    # As `python script.py` does: modules next to the script are importable.
+    sys.path.insert(0, str(script_file.parent))
 
     # Run the script as __main__
     runpy.run_path(str(script_file), run_name="__main__")

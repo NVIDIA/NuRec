@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+load("@nurec_pip_deps//:requirements.bzl", pip_requirement = "requirement")
+load("//bazel/pytest:defs.bzl", "pytest_test")
+
+package(default_visibility = ["//skills/nurec-onboard:__subpackages__"])
+
+# Composes run-nurec's template and mixins through NuRec's own parser, so a
+# referenced option block that is renamed or restructured fails here.
+pytest_test(
+    name = "config_skeleton_compose_test",
+    srcs = ["config_skeleton_compose_test.py"],
+    data = [
+        "//configs",
+        "//skills/nurec-onboard:run_nurec_config_assets",
+    ],
+    deps = [
+        "//nurec/config:pylib_parse",
+        pip_requirement("omegaconf"),
+    ],
+)

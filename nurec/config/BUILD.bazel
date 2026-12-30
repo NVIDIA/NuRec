@@ -91,6 +91,7 @@ py_library(
     name = "pylib_leaf_schemas",
     srcs = [
         "checkpoint.py",
+        "component_only.py",
         "ground_mesh.py",
         "harmonizer.py",
         "logger.py",
@@ -122,7 +123,6 @@ py_library(
         "__init__.py",
         "asset_harvest.py",
         "base_schema.py",
-        "component_only.py",
         "datamodule.py",
         "dataset.py",
         "nurec.py",
@@ -153,12 +153,45 @@ py_library(
     ],
 )
 
+py_library(
+    name = "pylib_nighttime",
+    srcs = ["nighttime.py"],
+    deps = [
+        ":pylib",
+        ":pylib_leaf_schemas",
+        ":pylib_parse",
+        "//nurec:pylib_reporoot",
+        "//nurec/ncore_backends:pylib",
+        "//nurec/utils:pylib_solar_daytime",
+        pip_requirement("omegaconf"),
+        pip_requirement("pyyaml"),
+        pip_requirement("universal-pathlib"),
+    ],
+)
+
+pytest_test(
+    name = "nighttime_test",
+    srcs = ["nighttime_test.py"],
+    data = ["//configs"],
+    # Production config composition is expensive; keep each shard within the CI timeout.
+    shard_count = 4,
+    deps = [
+        ":pylib_nighttime",
+        ":pylib_parse",
+        "//nurec:pylib_reporoot",
+        "//nurec/utils:pylib_solar_daytime",
+        pip_requirement("omegaconf"),
+    ],
+)
+
 # Keep Hydra composition and in-process-instant_nurec materialization out of schema-only consumers.
 py_library(
     name = "pylib_parse",
     srcs = ["parse.py"],
     visibility = DEFAULT_VISIBILITY + [
         "//:asset_harvester_package_group",
+        # nurec-onboard composes its run-nurec config skeleton in a test
+        "//skills/nurec-onboard/nurec-onboard/steps/run-nurec/scripts:__pkg__",
     ],
     deps = [
         ":pylib",
@@ -231,6 +264,16 @@ pytest_test(
 )
 
 pytest_test(
+    name = "gradient_accumulation_guard_test",
+    srcs = ["gradient_accumulation_guard_test.py"],
+    data = ["//configs"],
+    deps = [
+        ":pylib",
+        ":pylib_parse",
+    ],
+)
+
+pytest_test(
     name = "config_backward_compat_test",
     srcs = ["config_backward_compat_test.py"],
     data = [
@@ -263,9 +306,37 @@ pytest_test(
 pytest_test(
     name = "renderer_config_test",
     srcs = ["renderer_config_test.py"],
+    data = ["//configs"],
     deps = [
         ":pylib",
         "//nurec/utils:pylib_tile_mask",
+        "@rules_python//python/runfiles",
+    ],
+)
+
+# model.calib.optimizer pose_lm (configs/model/calib/free_pose_lm.yaml) through the real Hydra composition (CPU).
+pytest_test(
+    name = "pose_lm_config_test",
+    srcs = ["pose_lm_config_test.py"],
+    data = ["//configs"],
+    deps = [
+        ":pylib",
+        ":pylib_leaf_schemas",
+        ":pylib_parse",
+    ],
+)
+
+# system.convergence_tracker: defaults, refusals and the block through the real Hydra composition (CPU).
+pytest_test(
+    name = "convergence_tracker_config_test",
+    srcs = ["convergence_tracker_config_test.py"],
+    data = ["//configs"],
+    deps = [
+        ":pylib",
+        ":pylib_parse",
+        pip_requirement("hydra-core"),
+        pip_requirement("omegaconf"),
+        pip_requirement("pydantic"),
     ],
 )
 
@@ -274,5 +345,37 @@ pytest_test(
     srcs = ["strategy_config_test.py"],
     deps = [
         ":pylib",
+    ],
+)
+
+# The car2sim_15k preset through the real Hydra composition: the 15k recipe's leaves, car2sim_6cam untouched (CPU).
+pytest_test(
+    name = "car2sim_15k_config_test",
+    srcs = ["car2sim_15k_config_test.py"],
+    data = ["//configs"],
+    deps = [
+        ":pylib",
+        ":pylib_parse",
+        "//nurec:pylib_reporoot",
+        "//nurec/utils:pylib_trainer",
+        pip_requirement("omegaconf"),
+    ],
+)
+
+py_library(
+    name = "pylib_trainer_testing",
+    testonly = True,
+    srcs = ["trainer_testing.py"],
+    deps = [":pylib_trainer_config"],
+)
+
+# Car2Sim one- and two-mile long-reconstruction presets and their two-mile scaling (CPU).
+pytest_test(
+    name = "car2sim_long_reconstruction_config_test",
+    srcs = ["car2sim_long_reconstruction_config_test.py"],
+    data = ["//configs"],
+    deps = [
+        ":pylib_parse",
+        pip_requirement("omegaconf"),
     ],
 )

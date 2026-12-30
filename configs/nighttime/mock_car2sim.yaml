@@ -1,0 +1,8 @@
+# @package _global_
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Example values for exercising conditional composition; replace with a tuned recipe.
+trainer:
+  training_step_scaling_factor: 1.25
+  batch_size_scaling_factor: 0.75

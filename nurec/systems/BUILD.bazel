@@ -12,6 +12,228 @@ DEFAULT_VISIBILITY = [
 
 package(default_visibility = DEFAULT_VISIBILITY)
 
+# The convergence tracker: the per-row contribution average and tag of the Gaussian layers, the tag donor gate and the
+# glue the Gaussian system calls (which also gives the warm-up cull its ranking value). Built by the system only when
+# system.convergence_tracker.enabled. The design note convergence-tracker.md lives with the repository's design
+# proposals (not part of the open-source release).
+py_library(
+    name = "pylib_convergence_tracker",
+    srcs = ["convergence_tracker.py"],
+    deps = [
+        "//nurec/config:pylib",
+        "//nurec/libs/convergence_tracker:pylib",
+        pip_requirement("torch"),
+    ],
+)
+
+py_library(
+    name = "pylib_tag_donor_gate",
+    srcs = ["tag_donor_gate.py"],
+    deps = [
+        ":pylib_convergence_tracker",
+        pip_requirement("torch"),
+    ],
+)
+
+py_library(
+    name = "pylib_convergence_tracking",
+    srcs = ["convergence_tracking.py"],
+    deps = [
+        ":pylib_convergence_tracker",
+        ":pylib_tag_donor_gate",
+        "//nurec/config:pylib",
+        "//nurec/models:pylib_utils",
+        "//nurec/models/gaussians:pylib",
+        "//nurec/models/gaussians/strategies:pylib",
+        "//nurec/utils:pylib_render_meta_keys",
+        pip_requirement("torch"),
+    ],
+)
+
+# The tracker tests' shared fakes: a fake training system with every read the glue makes, a fake MCMC strategy with
+# the three listener registries, an operator counter and one bitwise comparison.
+py_library(
+    name = "pylib_convergence_testing",
+    testonly = True,
+    srcs = ["convergence_testing.py"],
+    deps = [
+        ":pylib_convergence_tracking",
+        "//nurec/config:pylib",
+        "//nurec/models/gaussians/strategies:pylib",
+        "//nurec/utils:pylib_render_meta_keys",
+        pip_requirement("torch"),
+    ],
+)
+
+# A lineage id per row through the strategy's row listeners, with an event log and parents files: no training path
+# builds it (the tracker follows the listeners itself); the strategy's listener tests check the events against it.
+py_library(
+    name = "pylib_row_lineage",
+    testonly = True,
+    srcs = ["row_lineage.py"],
+    deps = [
+        "//nurec/models/gaussians/strategies:pylib",
+        pip_requirement("numpy"),
+        pip_requirement("torch"),
+    ],
+)
+
+pytest_test(
+    name = "row_lineage_test",
+    size = "small",
+    srcs = ["row_lineage_test.py"],
+    deps = [
+        ":pylib_row_lineage",
+        "//nurec/models/gaussians/strategies:pylib",
+        pip_requirement("torch"),
+    ],
+)
+
+# The tracker on known numbers (CPU): the fold, the quantile cut and the low-contribution bit, the warm-up, the row
+# events, the readers' unknown rows.
+pytest_test(
+    name = "convergence_tracker_test",
+    srcs = ["convergence_tracker_test.py"],
+    deps = [
+        ":pylib_convergence_tracker",
+        "//nurec/config:pylib",
+        pip_requirement("torch"),
+    ],
+)
+
+# The same known numbers on the GPU; skips without CUDA. The CPU target runs mypy over the shared source.
+pytest_test(
+    name = "convergence_tracker_gpu_test",
+    srcs = ["convergence_tracker_test.py"],
+    env = {"NUREC_TRACKER_TEST_DEVICE": "cuda"},
+    mypy = False,
+    tags = ["gpu"],
+    deps = [
+        ":pylib_convergence_tracker",
+        "//nurec/config:pylib",
+        pip_requirement("torch"),
+    ],
+)
+
+pytest_test(
+    name = "tag_donor_gate_test",
+    srcs = ["tag_donor_gate_test.py"],
+    deps = [
+        ":pylib_convergence_tracker",
+        ":pylib_tag_donor_gate",
+        "//nurec/config:pylib",
+        pip_requirement("torch"),
+    ],
+)
+
+# The glue on a fake system and strategy around the real trackers and donor gate (CPU).
+pytest_test(
+    name = "convergence_tracking_test",
+    srcs = ["convergence_tracking_test.py"],
+    deps = [
+        ":pylib_convergence_testing",
+        ":pylib_convergence_tracker",
+        ":pylib_convergence_tracking",
+        ":pylib_tag_donor_gate",
+        "//nurec/config:pylib",
+        "//nurec/models:pylib_utils",
+        "//nurec/models/gaussians:pylib",
+        "//nurec/models/gaussians/strategies:pylib",
+        "//nurec/models/gaussians/strategies:pylib_warmup_cull",
+        "//nurec/utils:pylib_render_meta_keys",
+        pip_requirement("torch"),
+    ],
+)
+
+# The glue on the kernel fold against the glue on the torch path, end to end on two identical fake CUDA systems
+# (bitwise averages and tags through reorders, relocations and additions, an unrendered layer, integer and float
+# radii) and its launches per step; skips without CUDA.
+pytest_test(
+    name = "convergence_fold_kernel_gpu_test",
+    srcs = ["convergence_fold_kernel_gpu_test.py"],
+    tags = ["gpu"],
+    deps = [
+        ":pylib_convergence_testing",
+        ":pylib_convergence_tracker",
+        ":pylib_convergence_tracking",
+        "//nurec/config:pylib",
+        "//nurec/models/gaussians/strategies:pylib",
+        pip_requirement("torch"),
+    ],
+)
+
+_FUSED_FOLD_PROFILE_CASE = "test_the_fused_fold_is_one_launch_per_step_and_the_torch_fold_many"
+
+_FUSED_FOLD_GPU_TEST_DEPS = [
+    ":pylib_convergence_testing",
+    ":pylib_convergence_tracker",
+    ":pylib_convergence_tracking",
+    "//nurec/config:pylib",
+    "//nurec/libs/convergence_tracker:pylib",
+    "//nurec/models/gaussians/strategies:pylib",
+    "//nurec/models/gaussians/strategies:pylib_warmup_cull",
+    "//nurec/utils:pylib_tests",
+    pip_requirement("torch"),
+]
+
+# The fused fold against the torch fold: bitwise opacity and contribution,
+# input validation, and warm-up culling through row edits. Skips without CUDA.
+pytest_test(
+    name = "convergence_fused_fold_gpu_test",
+    timeout = "long",
+    srcs = ["convergence_fused_fold_gpu_test.py"],
+    args = [
+        "-k",
+        "'not " + _FUSED_FOLD_PROFILE_CASE + "'",
+    ],
+    tags = ["gpu"],
+    deps = _FUSED_FOLD_GPU_TEST_DEPS,
+)
+
+# Keep CUPTI's exit workaround out of the numerical suite so it can report
+# coverage. The same source is already type-checked by the target above.
+pytest_test(
+    name = "convergence_fused_fold_profile_gpu_test",
+    timeout = "long",
+    srcs = ["convergence_fused_fold_gpu_test.py"],
+    args = [
+        "-k",
+        _FUSED_FOLD_PROFILE_CASE,
+    ],
+    mypy = False,
+    tags = ["gpu"],
+    deps = _FUSED_FOLD_GPU_TEST_DEPS,
+)
+
+# The tracker inside real 60-step trainings of the small clip with the MCMC strategy: the trackers against the live
+# layers through relocation and addition, the tracker on and off, the donor gate, the warm-up cull and the preset's
+# block; skips without CUDA.
+pytest_test(
+    name = "convergence_tracking_gpu_test",
+    timeout = "long",
+    srcs = ["convergence_tracking_gpu_test.py"],
+    data = [
+        "//configs",
+        "@test_data_ncore_v4//:ncore_clipgt_1sec",
+    ],
+    tags = ["gpu"],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
+    deps = [
+        ":pylib",
+        ":pylib_convergence_tracker",
+        ":pylib_convergence_tracking",
+        "//nurec/config:pylib",
+        "//nurec/config:pylib_parse",
+        "//nurec/models/gaussians:pylib",
+        "//nurec/models/gaussians/strategies:pylib",
+        "//nurec/run:pylib",
+        pip_requirement("click"),
+        pip_requirement("numpy"),
+        pip_requirement("torch"),
+        "@rules_python//python/runfiles",
+    ],
+)
+
 py_library(
     name = "pylib",
     srcs = [
@@ -24,6 +246,7 @@ py_library(
     ],
     visibility = DEFAULT_VISIBILITY + [],
     deps = [
+        ":pylib_convergence_tracking",
         "//apps/av/road_mesh:pylib",
         "//nurec/artifact:pylib",
         "//nurec/compression:pylib_usdz",
@@ -42,6 +265,8 @@ py_library(
         "//nurec/models/base:pylib",
         "//nurec/models/gaussians:pylib",
         "//nurec/models/gaussians:pylib_gaussians_composite",
+        "//nurec/models/gaussians/strategies:pylib",
+        "//nurec/models/gaussians/strategies:pylib_warmup_cull",
         "//nurec/utils:pylib",
         "//nurec/utils:pylib_component_only_mask",
         "//nurec/utils:pylib_component_only_supervision",
@@ -109,6 +334,8 @@ pytest_test(
     deps = [
         ":pylib",
         "//nurec/config:pylib",
+        "//nurec/models/gaussians/strategies:pylib",
+        pip_requirement("pytorch-lightning"),
         pip_requirement("torch"),
     ],
 )
@@ -136,9 +363,34 @@ pytest_test(
 )
 
 pytest_test(
+    name = "gaussians_garbage_collection_test",
+    srcs = ["gaussians_garbage_collection_test.py"],
+    deps = [":pylib"],
+)
+
+pytest_test(
     name = "gaussians_validation_test",
     srcs = ["gaussians_validation_test.py"],
     deps = [
         ":pylib",
+        "//nurec/utils:pylib_types",
+        pip_requirement("imageio"),
+    ],
+)
+
+# FreePoseCalib binding PoseLM to the ray stash and GaussiansSystem._pose_lm_attach_render with its refusals, on a CPU
+# view geometry without sensor models and synthetic stashes.
+pytest_test(
+    name = "pose_lm_wiring_test",
+    srcs = ["pose_lm_wiring_test.py"],
+    deps = [
+        ":pylib",
+        "//nurec/config:pylib",
+        "//nurec/models:pylib",
+        "//nurec/utils:pylib_geometry",
+        "//nurec/utils:pylib_optim",
+        "//nurec/utils:pylib_pose_lm",
+        "//nurec/utils:pylib_types",
+        pip_requirement("torch"),
     ],
 )

@@ -6,7 +6,7 @@ ARG BASE_IMAGE=nvcr.io/nvidia/base/ubuntu:noble-20260911
 # Image containing NuRec's pre-installed development dependencies
 ARG NUREC_DEV_DEPS_IMAGE=pass-dev-deps-image-through-the-nurec-dev-deps-image-build-arg.invalid/nurec-dev-deps
 
-FROM ${NUREC_DEV_DEPS_IMAGE} AS dev-deps
+FROM --platform=linux/amd64 ${NUREC_DEV_DEPS_IMAGE} AS dev-deps
 
 FROM ${BASE_IMAGE}
 COPY --from=dev-deps /opt/nvidia/nurec-build-deps /opt/nvidia/nurec-build-deps
@@ -23,20 +23,15 @@ RUN \
     # Add additional system libraries
     apt-get update -qq --fix-missing && \
     apt-get -y install --no-install-recommends \
-        gcc g++ gcc-11 g++-11 lcov libglib2.0-0 libopenblas-dev libgl1 clang ccache curl file \
-        git git-lfs unzip zip wget xz-utils jq sudo pandoc jupyter-nbconvert python3-pip \
-        patchelf docker.io docker-buildx \
+        gcc g++ gcc-11 g++-11 lcov libglib2.0-0 libopenblas0 libgl1 ccache ca-certificates curl file \
+        git git-lfs unzip zip jq sudo docker.io docker-buildx \
     && \
     rm -rf /var/lib/apt/lists/*
-
-RUN \
-    # Add python -> python3 symlink (required for bazel-build image entrypoints)
-    ln -s /usr/bin/python3 /usr/bin/python
 
 ARG BAZELISK_VERSION=v1.20.0
 RUN \
     # Install bazelisk
-    wget https://github.com/bazelbuild/bazelisk/releases/download/${BAZELISK_VERSION}/bazelisk-linux-${TARGETARCH} -O /usr/local/bin/bazelisk && \
+    curl -fsSL https://github.com/bazelbuild/bazelisk/releases/download/${BAZELISK_VERSION}/bazelisk-linux-${TARGETARCH} -o /usr/local/bin/bazelisk && \
     chmod +x /usr/local/bin/bazelisk
 
 # Create foreign docker group to allow access to host's /var/run/docker.sock.

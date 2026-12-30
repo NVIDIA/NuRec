@@ -86,7 +86,7 @@ def to_simple_pinhole_model_parameters(
         image_points = (image_points.float() - center_torch) * percentile + center_torch
         pinhole_pixel_distance *= percentile
 
-    camera_rays = camera_model.image_points_to_camera_rays(image_points.float())
+    camera_rays = camera_model.image_points_to_camera_rays(image_points.float()).camera_rays
     camera_rays = torch.nn.functional.normalize(camera_rays, dim=-1)
     angles = torch.arccos(camera_rays[:, 2])
     match reduce:

@@ -37,7 +37,7 @@ Turns on Claude Code's built-in sandbox (Limited autorun mode). [`run.sh`](../ru
 
 ## `sandbox.excludedCommands: ["docker *"]`
 
-Deliberate **escape hatch** for the GPU + host-mount Docker workload. Any command matching `docker *` runs on the host, outside the sandbox, with whatever flags the SKILL prescribes (typically `--gpus all`, host-path volume mounts via `-v`, and on some hosts `--network host`). The trust boundary for Docker actions therefore shifts to the SKILL files plus operator review of the printed command.
+Deliberate **escape hatch** for the GPU + host-mount Docker workload. Any command matching `docker *` runs on the host, outside the sandbox, with whatever flags the SKILL prescribes (typically `--gpus all` and host-path volume mounts via `-v`). The trust boundary for Docker actions therefore shifts to the SKILL files plus operator review of the printed command.
 
 See the [`README.md` Security section](../README.md#security) for the full implication.
 

@@ -276,6 +276,35 @@ class LidarFiringPatternTemplateSet:
             frame_start_tolerance_us=data.frame_start_tolerance_us,
         )
 
+    def to_data(self) -> LidarFiringPatternTemplatesData:
+        """Flatten the templates into the artifact representation; the inverse of ``from_data``.
+
+        Raises:
+            ValueError: If only some templates carry packet boundaries.
+        """
+        counts = [template.n_rays for template in self.templates]
+        packets = [template.packet_ray_offsets for template in self.templates]
+        packet_ray_offsets = template_packet_offsets = None
+        if any(p is not None for p in packets):
+            present = [p for p in packets if p is not None]
+            if len(present) < len(packets):
+                raise ValueError("either every template or none carries packet boundaries")
+            ray_begins = np.cumsum([0, *counts[:-1]])
+            packet_ray_offsets = np.concatenate(
+                [np.zeros(1, dtype=np.int64)] + [p[1:] + begin for p, begin in zip(present, ray_begins)]
+            ).astype(np.int64)
+            template_packet_offsets = np.cumsum([0] + [len(p) - 1 for p in present], dtype=np.int64)
+        return LidarFiringPatternTemplatesData(
+            directions_sensor=np.concatenate([t.directions_sensor for t in self.templates]),
+            timestamp_offsets_us=np.concatenate([t.timestamp_offsets_us for t in self.templates]),
+            template_ray_offsets=np.cumsum([0] + counts, dtype=np.int64),
+            packet_ray_offsets=packet_ray_offsets,
+            template_packet_offsets=template_packet_offsets,
+            reference_frame_start_us=self.reference_frame_start_us,
+            frame_period_us=self.frame_period_us,
+            frame_start_tolerance_us=self.frame_start_tolerance_us,
+        )
+
     def select_index(self, frame_start_us: int) -> int:
         """Select a phase statelessly from the nearest frame-grid point.
 

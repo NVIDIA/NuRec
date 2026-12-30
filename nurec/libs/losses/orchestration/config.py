@@ -60,6 +60,9 @@ class LossItemConfig(BaseConfigSchema):
     mask_semantic_classes: list[str] | None = None
     semantic_lambdas: list[float] | None = None
 
+    # Simuli anchor architecture (loss-specific)
+    anchor_layer_detach: bool = False  # anchor_loss: detach the anchor layer's positions
+
     confidence_alpha_: float | None = None
 
     per_image_loss: bool | None = Field(default=None, description="Whether loss is computed per-image or per-ray")
@@ -87,6 +90,12 @@ class LossItemConfig(BaseConfigSchema):
     # Gaussian_scale, gaussian_density
     layer_lambdas: dict[str, float] | None = None
 
+    # Resolution-normalized screen-footprint tail loss.
+    screen_footprint_radius_fraction_cap: float | None = Field(default=None, gt=0.0)
+    screen_footprint_reference_count: int | None = Field(default=None, gt=0)
+    screen_footprint_world_backstop_m: float | None = Field(default=None, gt=0.0)
+    screen_footprint_world_backstop_weight: float = Field(default=0.0, ge=0.0)
+
     # Gaussian Z Scale
     road_z_scale: float | None = None
 
@@ -103,6 +112,15 @@ class LossItemConfig(BaseConfigSchema):
     min_distance: float | None = None
     max_distance: float | None = None
     normalize_by_opacity: bool | None = None
+
+    # Expected-ray-depth / rendered-normal self-consistency (not GT normals).
+    depth_normal_min_opacity: float = Field(default=0.5, gt=0.0, le=1.0, allow_inf_nan=False)
+    depth_normal_max_relative_depth_jump: float = Field(default=0.1, gt=0.0, allow_inf_nan=False)
+    depth_normal_detach_depth: bool = False
+    semantic_classes: list[str] | None = Field(
+        default=None,
+        description="DN camera-label class names: None selects all eligible pixels, [] selects none.",
+    )
 
     # bce_clipped, bce_truncated
     clip_opacity: float | None = None
@@ -277,11 +295,56 @@ def _scalar_loss_return(name: str, value: torch.Tensor, weight: float) -> LossRe
     return LossReturn(name=name, value=value, lambda_=weight, reduce_fn=lambda value, **_: value)
 
 
+def camera_view_total(other: list[torch.Tensor], view_growing: list[torch.Tensor], camera_views: int) -> torch.Tensor:
+    """Step total for ``camera_views`` (k) camera views: ``k * sum(other) + sum(view_growing)``.
+
+    Both loss paths call this function when k > 1. The arguments hold the lambda-weighted scalar
+    values of the view-growing losses of the step and of all its other losses.
+
+    The factor targets Gaussian parameters, whose gradients sum across distributed ranks.
+    Dense modules use averaged gradients across ranks, so this rule gives them k times that gradient.
+    Adam can reduce the effect of this scale, but epsilon and gradient clipping can change the update.
+
+    Camera means pool valid pixels across views. A view with more valid pixels receives more weight.
+    Thus k times a pooled mean equals the sum of per-view means only with equal valid counts.
+    For one valid pixel of error 1 and nine of error 0, the two objectives are 0.2 and 1.
+    This pooled weighting is intentional and also applies to masks that differ between cameras.
+    Most losses do not grow with the number of views, so they get the factor k: a camera loss with
+    ``reduce: mean`` (one mean over the valid pixels of all views), the road loss (the mean of its
+    per-view values), a regularizer over all Gaussians, a lidar loss, and a scalar from
+    ``append_loss``.
+
+    A view-growing loss (``BaseLoss.grows_with_camera_views``) gets no factor:
+
+    - A camera loss or LPIPS with ``reduce: sum`` sums over all views.
+    - ``gaussian_scale`` and ``gaussian_density`` with ``visibility_filter: true`` receive
+      ``visibility_count``, the number of views that see each Gaussian after active tile masks.
+      Their weighted means equal the sum of the per-view means, including overlapping views.
+      The binary visibility union still controls SelectiveAdam and MCMC.
+      Occlusion-aware regularizers retain the existing per-step union of positive accumulated weights,
+      because the renderer does not provide those weights separately for each view.
+
+    Only the total gets the factor. The values, weights and logs of the losses stay unscaled.
+    """
+    if not view_growing:
+        return camera_views * torch.stack(other).sum()
+    growing = torch.stack(view_growing).sum()
+    if not other:
+        return growing
+    return camera_views * torch.stack(other).sum() + growing
+
+
 @dataclass(slots=True)
 class LossAggregatorReturn:
-    """Contains all the individual loss returns."""
+    """Contains all the individual loss returns.
+
+    With ``camera_views`` above 1, ``total_value`` follows ``camera_view_total``, and
+    ``view_growing_names`` names the view-growing losses.
+    """
 
     loss_returns: dict[str, LossReturn]
+    camera_views: int = 1
+    view_growing_names: frozenset[str] = frozenset()
     total_value: torch.Tensor = field(init=False)
 
     def __post_init__(self) -> None:
@@ -293,7 +356,12 @@ class LossAggregatorReturn:
 
     def reduce(self) -> torch.Tensor:
         """Performs loss value reduction and lambda-weighting for all loss returns."""
-        return torch.sum(torch.stack([lr.reduced_value for lr in self.loss_returns.values()]))
+        if self.camera_views == 1:
+            return torch.sum(torch.stack([lr.reduced_value for lr in self.loss_returns.values()]))
+        returns = self.loss_returns.items()
+        other = [lr.reduced_value for name, lr in returns if name not in self.view_growing_names]
+        view_growing = [lr.reduced_value for name, lr in returns if name in self.view_growing_names]
+        return camera_view_total(other, view_growing, self.camera_views)
 
     @property
     def names(self) -> tuple[str, ...]:
@@ -467,6 +535,8 @@ class LossAccumulatorReturn:
     including PPISP, receive their outer weights in the CUDA finalizer. Every
     entry exposed by ``weighted_values`` therefore has the same weighted meaning.
     Reporting weights are retained separately and never reapplied to family slots.
+    With ``camera_views`` above 1 the total follows ``camera_view_total``, and
+    ``view_growing_names`` names the view-growing losses. The slots stay unscaled.
     """
 
     def __init__(
@@ -474,7 +544,11 @@ class LossAccumulatorReturn:
         weighted_vector: torch.Tensor,
         slots_by_name: Mapping[str, int],
         weights_by_name: dict[str, float],
+        camera_views: int = 1,
+        view_growing_names: frozenset[str] = frozenset(),
     ) -> None:
+        self._camera_views = camera_views
+        self._view_growing_names = view_growing_names
         self._weighted_vector = weighted_vector
         self._slots_by_name = dict(slots_by_name)
         self.weights_by_name = weights_by_name
@@ -522,7 +596,17 @@ class LossAccumulatorReturn:
             with ScopedTimer(f"LossAccumulator/{loss.name}/reduce"):
                 scalars.append(loss.reduce_unweighted())
         with ScopedTimer("LossAccumulator/reduce"):
-            result = finalize_accumulated_losses(self._weighted_vector, scalars, self._scalar_weights)
+            total, weighted_values = finalize_accumulated_losses(self._weighted_vector, scalars, self._scalar_weights)
+            if self._camera_views > 1:
+                growing = {slot for name, slot in self._slots_by_name.items() if name in self._view_growing_names}
+                # Unbind returns views. camera_view_total stacks them on the device without a host transfer.
+                slots = weighted_values.unbind(0)
+                total = camera_view_total(
+                    [value for slot, value in enumerate(slots) if slot not in growing],
+                    [value for slot, value in enumerate(slots) if slot in growing],
+                    self._camera_views,
+                )
+            result = total, weighted_values
         # Reads under no_grad/inference_mode must not replace the later training
         # objective with detached outputs, including when only a scalar needs grad.
         if torch.is_grad_enabled() or not (

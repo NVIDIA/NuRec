@@ -15,6 +15,109 @@ from apps.av.road_mesh.ground_mesh import (
 from nurec.libs.ground_mesh.interface import ground_mesh  # type: ignore
 
 
+def _grid_mesh(heights: np.ndarray) -> tuple[torch.Tensor, torch.Tensor]:
+    ys, xs = np.indices(heights.shape)
+    points = np.stack([xs.ravel() + 0.5, ys.ravel() + 0.5, heights.ravel()], axis=1).astype(np.float32)
+    vertices_t, triangles_t, _ = ground_mesh.build_grid_mesh_mean(
+        torch.as_tensor(points, device="cuda"), cell_size=1.0, hole_fill_min_neighbors=0
+    )
+    return vertices_t, triangles_t
+
+
+def _surface_heights(vertices: np.ndarray, triangles: np.ndarray, xy: np.ndarray) -> np.ndarray:
+    """Heights of a 2.5D mesh at ``xy``; asserts every sample is covered."""
+    a, b, c = (vertices[triangles[:, k]].astype(np.float64) for k in range(3))
+    p = xy[:, None, :]
+
+    def cross(o: np.ndarray, q: np.ndarray, r: np.ndarray) -> np.ndarray:
+        return (q[..., 0] - o[..., 0]) * (r[..., 1] - o[..., 1]) - (q[..., 1] - o[..., 1]) * (r[..., 0] - o[..., 0])
+
+    weights = np.stack([cross(p, b, c), cross(a, p, c), cross(a, b, p)], axis=-1) / cross(a, b, c)[None, :, None]
+    inside = (weights >= -1e-9).all(axis=-1)
+    assert inside.any(axis=1).all(), "mesh does not cover every sample"
+    face = inside.argmax(axis=1)
+    corner_heights = np.stack([a[face, 2], b[face, 2], c[face, 2]], axis=-1)
+    return (weights[np.arange(len(xy)), face] * corner_heights).sum(axis=-1)
+
+
+def _boundary_edges(triangles: np.ndarray) -> np.ndarray:
+    edges = np.sort(triangles[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2), axis=1)
+    unique, counts = np.unique(edges, axis=0, return_counts=True)
+    assert counts.max() <= 2, "non-manifold edge"
+    return unique[counts == 1]
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "ground_mesh CUDA extension requires a GPU")
+class ConsolidateFlatGridMeshTest(unittest.TestCase):
+    def _consolidate(self, heights: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        vertices_t, triangles_t = _grid_mesh(heights)
+        keep_t, new_triangles_t = ground_mesh.consolidate_flat_grid_mesh(vertices_t, triangles_t, cell_size=1.0)
+        vertices = vertices_t.cpu().numpy()
+        return vertices, triangles_t.cpu().numpy(), vertices[keep_t.cpu().numpy()], new_triangles_t.cpu().numpy()
+
+    def _assert_same_surface(self, heights: np.ndarray, tolerance: float) -> tuple[np.ndarray, np.ndarray]:
+        vertices, triangles, new_vertices, new_triangles = self._consolidate(heights)
+        # Every overlay vertex of the dense and consolidated meshes lies on this 1/12-cell lattice,
+        # so the sampled max error is the exact max error.
+        (x0, y0), (x1, y1) = vertices[:, :2].min(axis=0), vertices[:, :2].max(axis=0)
+        xs, ys = np.meshgrid(
+            np.linspace(x0, x1, 12 * (heights.shape[1] - 1) + 1), np.linspace(y0, y1, 12 * (heights.shape[0] - 1) + 1)
+        )
+        xy = np.stack([xs.ravel(), ys.ravel()], axis=1)
+        error = np.abs(_surface_heights(new_vertices, new_triangles, xy) - _surface_heights(vertices, triangles, xy))
+        self.assertLessEqual(error.max(), tolerance)
+
+        a, b, c = (new_vertices[new_triangles[:, k], :2].astype(np.float64) for k in range(3))
+        signed_area: np.ndarray = (b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0])
+        self.assertTrue((signed_area > 0).all())
+        self.assertAlmostEqual(signed_area.sum() / 2, float((heights.shape[0] - 1) * (heights.shape[1] - 1)))
+        # A crack or T-junction would add boundary edges inside the footprint.
+        boundary = new_vertices[_boundary_edges(new_triangles)][..., :2]
+        perimeter = np.linalg.norm(boundary[:, 0] - boundary[:, 1], axis=1).sum()
+        self.assertAlmostEqual(perimeter, 2.0 * (heights.shape[0] + heights.shape[1] - 2))
+        return new_vertices, new_triangles
+
+    def test_flat_grid_shrinks_to_block_fans(self) -> None:
+        new_vertices, new_triangles = self._assert_same_surface(np.zeros((9, 9)), tolerance=0.0)
+
+        # Four 4x4 blocks: a 3x3 lattice of shared corners plus one center each.
+        self.assertEqual(len(new_vertices), 13)
+        self.assertEqual(len(new_triangles), 16)
+
+    def test_2x2_blocks_are_retried_after_4x4_verification_split(self) -> None:
+        heights = np.zeros((5, 9))
+        # The left 4x4 block passes its initial corner-fan check. The right block stays dense and
+        # retains the shared-edge midpoint, which makes the left fan exceed tolerance on recheck.
+        heights[2, 3] = -0.09
+        heights[2, 4] = 0.09
+        heights[2, 6] = 1.0
+
+        new_vertices, _ = self._assert_same_surface(heights, tolerance=0.1)
+
+        # Retrying the newly uncovered 2x2 blocks consolidates the flat left pair and removes their
+        # shared-edge midpoint. Without the retry, the split 4x4 area remains completely dense.
+        self.assertFalse(np.isclose(new_vertices[:, :2], [1.5, 2.5], rtol=0.0, atol=1e-6).all(axis=1).any())
+
+    def test_slope_noise_step_and_bump_stay_within_tolerance(self) -> None:
+        rng = np.random.default_rng(5238)
+        xs = np.arange(25)[None, :].repeat(17, axis=0)
+        heights = 0.02 * xs + rng.uniform(-0.06, 0.06, xs.shape) + np.where(xs >= 12, 0.3, 0.0)
+        heights[6, 2] += 0.5
+
+        new_vertices, _ = self._assert_same_surface(heights, tolerance=0.1)
+
+        self.assertLess(len(new_vertices), heights.size)
+        self.assertTrue(np.isclose(new_vertices[:, 2], heights[6, 2], rtol=0.0, atol=1e-6).any())
+
+    def test_twisted_cells_near_tolerance_stay_within_tolerance(self) -> None:
+        # Noise near the tolerance twists cells, so fan spokes cross dense diagonals at heights the
+        # lattice points alone do not bound.
+        for seed in range(8):
+            with self.subTest(seed=seed):
+                heights = np.random.default_rng(seed).uniform(-0.1, 0.1, (17, 17))
+                self._assert_same_surface(heights, tolerance=0.1)
+
+
 @unittest.skipUnless(torch.cuda.is_available(), "ground_mesh CUDA extension requires a GPU")
 class GroundMeshKernelTest(unittest.TestCase):
     def test_build_grid_mesh_mean_matches_python_reference(self) -> None:

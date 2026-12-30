@@ -16,6 +16,12 @@ from nurec.utils.lpips_network import LPIPSNetwork
 from nurec.utils.packed_ops import packed_weighted_sum
 
 
+@register_loss_fn("identity")
+def identity_loss(input: torch.Tensor) -> torch.Tensor:
+    """Return a precomputed element-wise penalty unchanged."""
+    return input
+
+
 register_loss_fn("bce_clipped")(gsplat_fn.bce_clipped)
 
 

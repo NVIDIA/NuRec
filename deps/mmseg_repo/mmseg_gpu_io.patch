@@ -120,7 +120,7 @@ index f278f7f..14ecf69 100644
 +# Changes: added a TensorRT GPU-resident I/O inference path.
 +# Upstream project: https://github.com/open-mmlab/mmsegmentation
 +# Licensed under the Apache License, Version 2.0.
-@@ -239,3 +243,172 @@
+@@ -239,3 +243,182 @@
 +def get_model_device_input_spec(
 +        model: Union[BaseSegmentor, Mask2formerInferencer],
 +        resolution: tuple) -> tuple:
@@ -171,7 +171,9 @@ index f278f7f..14ecf69 100644
 +
 +    Returns:
 +        A CUDA ``SegDataSample`` containing ``seg_logits.data`` as
-+        ``[C, H, W]``, ``pred_sem_seg.data`` as ``[1, H, W]``, and optional
++        ``[C, H, W]`` or, for engines exporting the input of their final
++        resize, ``seg_logits_lowres.data`` as ``[C, h, w]``,
++        ``pred_sem_seg.data`` as ``[1, H, W]``, and optional
 +        backbone features with the configured model shape and dtype.
 +        TensorRT fields alias engine bindings and remain valid only until the
 +        next inference.
@@ -209,20 +211,28 @@ index f278f7f..14ecf69 100644
 +            f'device inference input is on {img.device}, expected {expected_device}')
 +
 +    if isinstance(model, Mask2formerInferencer):
-+        raw_outputs = model.infer_device(img, stream)
-+        if len(raw_outputs) < 2:
-+            raise RuntimeError(
-+                f'TensorRT returned {len(raw_outputs)} outputs, expected at least 2')
++        raw_outputs = dict(zip((out.name for out in model.outputs), model.infer_device(img, stream)))
++        if 'seg_logits' not in raw_outputs and 'seg_logits_lowres' not in raw_outputs:
++            raise RuntimeError(f'TensorRT outputs {sorted(raw_outputs)} lack seg_logits')
 +        prediction = SegDataSample()
-+        prediction.seg_logits = PixelData(
-+            data=raw_outputs[0].reshape(
-+                len(model.dataset_meta['classes']), height, width))
-+        prediction.pred_sem_seg = PixelData(
-+            data=raw_outputs[1].reshape(1, height, width))
-+        if len(raw_outputs) >= 3 and raw_outputs[2].numel():
++        if 'seg_logits' in raw_outputs:
++            prediction.seg_logits = PixelData(
++                data=raw_outputs['seg_logits'].reshape(
++                    len(model.dataset_meta['classes']), height, width))
++        if 'seg_logits_lowres' in raw_outputs:
++            lowres_shape = next(
++                tuple(out.numpy_shape) for out in model.outputs
++                if out.name == 'seg_logits_lowres')
++            prediction.seg_logits_lowres = PixelData(
++                data=raw_outputs['seg_logits_lowres'].reshape(
++                    len(model.dataset_meta['classes']), *lowres_shape[-2:]))
++        if 'pred_sem_seg' in raw_outputs:
++            prediction.pred_sem_seg = PixelData(
++                data=raw_outputs['pred_sem_seg'].reshape(1, height, width))
++        backbone_feats = raw_outputs.get('backbone_feats')
++        if backbone_feats is not None and backbone_feats.numel():
 +            prediction.backbone_feats = PixelData(
-+                data=raw_outputs[2].reshape(
-+                    tuple(model.cfg.trt_settings.backbone_feats_shape)))
++                data=backbone_feats.reshape(tuple(model.cfg.trt_settings.backbone_feats_shape)))
 +        return prediction
 +
 +    supported_transforms = {

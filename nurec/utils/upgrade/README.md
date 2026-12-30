@@ -132,7 +132,7 @@ As you implement your upgrade function (next section), steps 3 and 4 can be repe
 
 In the appropriate file (`config.py` or `model.py`), define a new Python function that performs the necessary transformation.
 
-- A **config upgrade** function needs to be decorated with `@register_config_upgrade` and accepts a `DictConfig` object to upgrade from. It should modify the config **in-place**.
+- A **config upgrade** function is decorated with `@register_config_upgrade`. It accepts a `DictConfig` and must return an independent config without modifying its input.
 - A **model upgrade** function needs to be decorated with `@register_model_upgrade`, and should accept two arguments: the `state_dict` (a mutable mapping) to upgrade from and the original (pre-upgrade) `DictConfig`. It should **return** the modified `state_dict`.
 - Give the function a descriptive name that clearly indicates its purpose (e.g., `_rename_optimizer_to_scheduler`).
 - The decorators bind `from_version` and `to_version` to the function.
@@ -151,10 +151,12 @@ In `nurec/utils/upgrade/config.py`:
 # ... existing code ...
 
 @register_config_upgrade(from_version=(0, 3, 0), to_version=(0, 3, 1))
-def _rename_optimizer_to_scheduler(cfg: DictConfig) -> None:
-    """Renames the system.optimizer config key to system.scheduler."""
-    if "optimizer" in cfg.system:
-        cfg.system.scheduler = cfg.system.pop("optimizer")
+def _rename_optimizer_to_scheduler(cfg: DictConfig) -> DictConfig:
+    """Rename system.optimizer to system.scheduler without changing the input."""
+    out = OmegaConf.create(OmegaConf.to_container(cfg, resolve=True))
+    if "optimizer" in out.system:
+        out.system.scheduler = out.system.pop("optimizer")
+    return out
 
 # ... existing code ...
 ```

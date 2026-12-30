@@ -22,6 +22,7 @@ py_library(
         "fid.py",
         "higher_order_moments.py",
         "lidar_common.py",
+        "lpas.py",
         "lpips.py",
         "ntd.py",
         "object_level_perceptual.py",
@@ -43,6 +44,7 @@ py_library(
         pip_requirement("scipy"),
         pip_requirement("scikit-learn"),
         pip_requirement("transformers"),
+        pip_requirement("opencv-python"),
         pip_requirement("pillow"),
         "//nurec/datasets:pylib",
         "//nurec/metrics:pylib_metric",
@@ -62,6 +64,18 @@ pytest_test(
     deps = [
         ":pylib",
         "//nurec/metrics:pylib_utils",
+    ],
+)
+
+pytest_test(
+    name = "lpas_test",
+    srcs = ["lpas_test.py"],
+    deps = [
+        ":pylib",
+        "//nurec/metrics:pylib",
+        "//nurec/metrics:pylib_utils",
+        pip_requirement("numpy"),
+        pip_requirement("torch"),
     ],
 )
 

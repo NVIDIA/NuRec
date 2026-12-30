@@ -1,0 +1,176 @@
+# @package _global_
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Dataset layout (dataset.path=<root>/<seq>.json). The aux loader only reads
+# aux stores named <seq>.aux.<signal>.zarr.itar from each shard's own folder,
+# so a multi-shard sequence uses one folder per shard:
+#   <root>/<seq>.json                                  # shards[i].path: shard_NNN/<seq>-NNNNN.zarr.itar
+#   <root>/shard_NNN/<seq>-NNNNN.zarr.itar
+#   <root>/shard_NNN/<seq>.aux.sseg.zarr.itar          # renamed from <seq>-NNNNN.aux.sseg.zarr.itar
+#   <root>/shard_NNN/<seq>.aux.lidar-sseg.zarr.itar
+#   <root>/shard_NNN/<seq>.aux.lidar-camvis.zarr.itar
+#   <root>/shard_000/<seq>.aux.egomask.zarr.itar       # one per sequence
+# Length: list only the window's shards and their pose-range in <seq>.json, or
+# trim with dataset.seek_offset_sec / dataset.duration_sec. Keep exactly one
+# egomask store, in the folder of one listed shard.
+# One-mile Car2Sim long-reconstruction preset with GEM-X body initialization,
+# motion-basis deformables, an elevation-aware unicycle prior for rigids, and
+# visibility-masked dynamic-rigid optimization:
+#   - SelectiveAdam updates only rows seen in the step, including density and scale,
+#   - MCMC position noise only moves seen dynamic-rigid rows,
+#   - relocation ignores invisibility for dynamic rigids, so vehicles leaving
+#     view are not recycled.
+# The two-mile profile inherits these settings and doubles route-length-dependent
+# values. Schedules use raw sample units; PPISP uses global steps.
+
+defaults:
+- /apps/prod/Hyperion-8.1/car2sim
+- override /apps/prod/Hyperion-8.1/options/background_init: lidar_rig_trajectory
+- override /apps/prod/Hyperion-8.1/options/strategy: mcmc
+# GEM-X body initialization and motion-basis deformation for dynamic deformables.
+- override /apps/prod/Hyperion-8.1/options/dynamic_deformables_init: gemx_body_lidar
+- override /apps/prod/Hyperion-8.1/options/dynamic_deformables_model: motion_basis
+# Keep the recorded four-layer reconstruction; Car2Sim enables these extra layers.
+- override /apps/prod/Hyperion-8.1/options/vehicle_light_layer: null
+- override /apps/prod/options/construction_barriers: null
+- override /apps/prod/Hyperion-8.1/options/dynamic_rigids_track_calibration: elevation_aware_unicycle
+# Twenty temporal colour bands on dynamic rigids, frozen until their scheduled unfreeze step.
+- override /apps/prod/options/temporal_appearance@model.layers.dynamic_rigids: fourier_features_dim_20
+- override /apps/prod/Hyperion-8.1/options/dynamic_rigids_optimizer: position_lr_4e-5_selective_adam
+- _self_
+mode: train
+dataset:
+  n_samples_per_epoch: 360000
+  samplers:
+    batch_sampler:
+      camera_frame_sampler:
+        ego_motion_weighting:
+          enabled: false
+          speed_threshold_mps: 0.25
+          transition_buffer_sec: 1.0
+          stationary_multiplicity: 1
+          moving_multiplicity: 4
+      lidar_frame_sampler:
+        ego_motion_weighting:
+          enabled: false
+          speed_threshold_mps: 0.25
+          transition_buffer_sec: 1.0
+          stationary_multiplicity: 1
+          moving_multiplicity: 4
+trainer:
+  # Reference topology: one node, four GPUs.
+  world_size: 4
+  device_count: 4
+checkpoint:
+  every_n_train_steps: 45000
+  save_on_preemption: true
+  artifact:
+    enabled: false
+model:
+  calib:
+    enabled: false
+  gaussian_density_selective: true
+  gaussian_scale_selective: true
+  post_processing:
+    b:
+      scheduler_warmup_steps: 875
+      scheduler_decay_max_steps: 90000
+  layers:
+    background:
+      initialization:
+        num_point_cloud_points: 10200000
+        step_frame: 4
+      progressive_training:
+        increase_frequency: 7000
+    road:
+      initialization:
+        surface_init_mode: vertex
+        surface_init_num_gaussians: null
+        num_point_cloud_points: 4800000
+        surface_init_seed: 42
+        surface_init_area_mode: surface
+      progressive_training:
+        increase_frequency: 7000
+    dynamic_rigids:
+      fourier_freeze_until_step: 33333
+      initialization:
+        num_point_cloud_points_in_layer: 2000000
+      progressive_training:
+        increase_frequency: 7000
+      tracks_calib:
+        start_global_step: 3500
+        fix_first_pose: true
+        fix_last_pose: true
+        pitch_slope_clamp_rad: 1.2
+        short_gap_fusion:
+          enabled: false
+        optimizer:
+          name: fused_adam
+          args:
+            lr: 1.0e-4
+            eps: 1.e-15
+            betas: [0.9, 0.99]
+    dynamic_deformables:
+      initialization:
+        # Dense pedestrian scenes can need 2x more (body initialization fails when exceeded).
+        body_total_point_limit: 4000000
+      progressive_training:
+        increase_frequency: 7000
+      tracks_calib:
+        start_global_step: 3500
+  strategy:
+    exclude_layer_ids:
+    - road
+    add:
+      start_iteration: 6000
+      end_iteration: ${dataset.n_samples_per_epoch}
+      frequency: 3000
+      max_n_gaussians: 24000000
+    relocate:
+      start_iteration: 6000
+      # Stop relocating before the end of training so the final topology can settle.
+      end_iteration: 300000
+      frequency: 3000
+      max_invisible_steps: 12000
+      opacity_only_layer_ids:
+      - dynamic_rigids
+    perturb:
+      start_iteration: 12
+      frequency: 12
+      visible_only_layer_ids:
+      - dynamic_rigids
+system:
+  training_scale_cap_by_layer_m:
+    background: 20.0
+    dynamic_rigids: 3.0
+    dynamic_deformables: 3.0
+  record_quality_metrics:
+    psnr_interval: 500
+loss:
+  gaussian_screen_footprint_tail:
+    fn: identity
+    lambda_: 0.05
+    reduce:
+      name: sum
+    visibility_filter: true
+    occlusion_aware: false
+    layer_name: background
+    screen_footprint_radius_fraction_cap: 0.01
+    screen_footprint_reference_count: 24000000
+    screen_footprint_world_backstop_m: 20.0
+    screen_footprint_world_backstop_weight: 0.1
+  semantic:
+    start_step: 7000
+  node_semantic_gaussians:
+    start_step: 7000
+  depth_normal_consistency:
+    start_step: 49000
+  unicycle_pose:
+    fn: abs
+    reduce:
+      name: mean
+    lambda_: 0.01
+    lambdas:
+      consistency: 0.5
+      smoothness: 0.01
+      pose: 0.1

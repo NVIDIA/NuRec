@@ -1,0 +1,109 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+load("@mypy_integration//:rules.bzl", "mypy_stubs")
+load("@nurec_pip_deps//:requirements.bzl", pip_requirement = "requirement")
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library")
+load("@rules_python//python:defs.bzl", "py_binary", "py_library")
+load("//bazel/pytest:defs.bzl", "pytest_test")
+
+package(default_visibility = [
+    "//:core_package_group",
+])
+
+exports_files([
+    "pack_engines.py",
+])
+
+cc_library(
+    name = "reader",
+    hdrs = [
+        "mapped_file.h",
+        "packed_engine_reader.h",
+    ],
+    includes = ["."],
+)
+
+cc_binary(
+    name = "_trt_engine_pack.so",
+    srcs = [
+        "trt_engine_pack_module.cpp",
+        "trt_packed_reader.h",
+    ],
+    linkshared = True,
+    # Exact module-local ABI identifiers of the pinned TensorRT 10.13 wheels.
+    local_defines = ["PYBIND11_INTERNALS_VERSION=4"] + select({
+        "@platforms//cpu:aarch64": ['PYBIND11_BUILD_ABI=\\"_cxxabi1013\\"'],
+        "@platforms//cpu:x86_64": ['PYBIND11_BUILD_ABI=\\"_cxxabi1016\\"'],
+    }),
+    deps = [
+        ":reader",
+        "@pybind11",
+        "@rules_cuda//cuda:runtime",
+        "@rules_python//python/cc:current_py_cc_headers",
+        "@tensorrt_headers//:headers",
+    ],
+)
+
+mypy_stubs(
+    name = "native_stubs",
+    srcs = ["_trt_engine_pack.pyi"],
+)
+
+py_library(
+    name = "pylib",
+    srcs = ["__init__.py"],
+    data = [":_trt_engine_pack.so"],
+    pyi_srcs = ["_trt_engine_pack.pyi"],
+    visibility = [
+        "//:core_package_group",
+    ],
+    deps = [":native_stubs"],
+)
+
+py_library(
+    name = "pack_engines_lib",
+    srcs = ["pack_engines.py"],
+    visibility = [
+        "//:core_package_group",
+    ],
+    deps = ["@fastcdc"],
+)
+
+py_binary(
+    name = "pack_engines",
+    srcs = ["pack_engines.py"],
+    main = "pack_engines.py",
+    deps = ["@fastcdc"],
+)
+
+cc_binary(
+    name = "packed_engine_reader_check",
+    srcs = ["packed_engine_reader_test.cpp"],
+    deps = [":reader"],
+)
+
+pytest_test(
+    name = "pack_engines_test",
+    size = "small",
+    srcs = ["pack_engines_test.py"],
+    data = [":packed_engine_reader_check"],
+    env = {"PACKED_ENGINE_READER_CHECK": "$(rootpath :packed_engine_reader_check)"},
+    mypy = False,
+    deps = [":pack_engines_lib"],
+)
+
+pytest_test(
+    name = "native_reader_test",
+    srcs = ["native_reader_test.py"],
+    mypy = False,
+    deps = [
+        ":pack_engines_lib",
+        ":pylib",
+        "//nurec/libs/ray_utils:pylib_cc",
+        pip_requirement("numpy"),
+        pip_requirement("tensorrt-cu12"),
+        pip_requirement("tensorrt-cu12-bindings"),
+        pip_requirement("tensorrt-cu12-libs"),
+    ],
+)

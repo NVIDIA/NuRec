@@ -82,6 +82,7 @@ from nurec.grpc.multiproc_serve import (
     _require_supported_renderer,
     _resolve_download_cache_size,
     _scene_attach_listener,
+    _SceneTableClosedError,
     _serve_until_stop,
     _signal_shutdown,
     _wait_for_worker_stop_reason,
@@ -99,7 +100,7 @@ from nurec.grpc.protos.sensorsim_pb2_grpc import (
     add_SensorsimServiceServicer_to_server,
 )
 from nurec.grpc.scene_cache import SceneCache, SceneCacheEviction, SceneCacheEvictionError
-from nurec.grpc.serve import serve_grpc
+from nurec.grpc.serve import Backend, _classify_render_exception, serve_grpc
 from nurec.models.gaussians.gaussians_composite import GaussiansComposite
 from nurec.models.gaussians.gaussians_model import BaseGaussianModel
 from nurec.models.gaussians.strategies.mcmc import MCMCStrategy
@@ -1494,6 +1495,8 @@ def test_get_server_config_fallback_overlays_true_multiprocess_topology() -> Non
     config = dict(response.server_config)
     assert config["serving.mode"] == "multiprocess"  # overlaid over the worker's single_process
     assert config["scene_prefetch.enabled"] == "False"
+    assert config["cuda_ipc.multi_session_batch"] == "False"
+    assert config["cuda_ipc.fit_within"] == "False"
     assert config["multiproc.workers"] == "3"  # reflects the real worker count
 
 
@@ -1860,6 +1863,108 @@ def test_render_camera_routes_to_a_worker() -> None:
     proxy.render_camera(sensorsim_pb2.CameraRenderRequest(scene_id="s"), _FakeContext())
 
     assert used == [7]
+
+
+def test_proxy_routes_candidate_scopes_to_each_actual_worker_model() -> None:
+    """Round-robin workers may own different IDs; resolution happens at each real Backend render."""
+    seen: list[tuple[int, list[str]]] = []
+
+    class Worker:
+        def __init__(self, index: int, owned: set[str]) -> None:
+            self.index = index
+            model = mock.MagicMock()
+            model.supports_edit_actors.return_value = True
+            model.actor_track_ids.return_value = owned
+            camera_bank = mock.MagicMock()
+            self.backend = Backend(
+                renderable_model=model,
+                camera_bank=camera_bank,
+                world_to_nurec=mock.MagicMock(),
+                scene_time_range_us=mock.MagicMock(),
+                lidar_bank=mock.MagicMock(),
+                asset_bank=mock.MagicMock(),
+                source_artifact=mock.MagicMock(),
+                backend_cache_key=mock.MagicMock(),
+            )
+            bundle = mock.MagicMock()
+            bundle.rendering_data.w = bundle.rendering_data.h = 1
+            camera_bank._get_camera.return_value.build_ray_bundle.return_value = bundle
+
+            def render(*_args, **kwargs):
+                assert self.backend._render_lock.locked()
+                seen.append((self.index, list(kwargs["actors_snapshot"].scope_actor_ids)))
+                return SimpleNamespace(color_image=torch.zeros(1, 1, 3))
+
+            model.render_camera_frame_from_ray_bundle.side_effect = render
+
+        def render_rgb(self, request, timeout=None):
+            try:
+                _, _, receipt = self.backend.render_rgb_request(request, enable_editing_actors=True)
+            except ValueError as exc:
+                status, message = _classify_render_exception(exc)
+                raise _FakeRpcError(status, message) from exc
+            return sensorsim_pb2.RGBRenderReturn(image_bytes=b"rgb", actor_snapshot_applied=receipt)
+
+    proxy = RenderProxy([Worker(0, {"mandatory", "first"}), Worker(1, {"mandatory", "second"})])
+    request = sensorsim_pb2.RGBRenderRequest(scene_id="scene", actor_snapshot_present=True)
+    request.actor_snapshot_scope.track_ids.extend(["mandatory", "first", "second", "not-modeled"])
+    request.actor_snapshot_scope.required_track_ids.append("mandatory")
+    assert proxy.render_rgb(request, _FakeContext()).actor_snapshot_applied == "owned-candidates-v1"
+    assert proxy.render_rgb(request, _FakeContext()).actor_snapshot_applied == "owned-candidates-v1"
+    assert seen == [(0, ["mandatory", "first"]), (1, ["mandatory", "second"])]
+
+    # No wire scope still resolves a full snapshot against each selected worker.
+    request.ClearField("actor_snapshot_scope")
+    assert proxy.render_rgb(request, _FakeContext()).actor_snapshot_applied == "owned-candidates-v1"
+    assert proxy.render_rgb(request, _FakeContext()).actor_snapshot_applied == "owned-candidates-v1"
+    assert seen[2:] == [(0, ["first", "mandatory"]), (1, ["mandatory", "second"])]
+    request.actor_snapshot_scope.track_ids.extend(["mandatory", "first", "second", "not-modeled"])
+    request.actor_snapshot_scope.required_track_ids.append("mandatory")
+
+    request.actor_snapshot_scope.required_track_ids.append("first")
+    proxy.render_rgb(request, _FakeContext())
+    with pytest.raises(_AbortError) as error:
+        proxy.render_rgb(request, _FakeContext())
+    assert error.value.code == grpc.StatusCode.INVALID_ARGUMENT
+    assert "first" in error.value.details
+    assert len(seen) == 5
+
+
+def test_proxy_forwards_worker_receipts_per_batch_item() -> None:
+    class Worker:
+        def __init__(self, receipt: str) -> None:
+            self.receipt = receipt
+
+        def render_rgb(self, request, timeout=None):
+            return sensorsim_pb2.RGBRenderReturn(image_bytes=b"rgb", actor_snapshot_applied=self.receipt)
+
+        def render_camera(self, request, timeout=None):
+            return sensorsim_pb2.CameraRenderReturn(actor_snapshot_applied=self.receipt)
+
+    for batch_type, item_type, request_type, method in (
+        (
+            sensorsim_pb2.BatchRGBRenderRequest,
+            sensorsim_pb2.BatchRGBRenderRequestItem,
+            sensorsim_pb2.RGBRenderRequest,
+            "batch_render_rgb",
+        ),
+        (
+            sensorsim_pb2.BatchCameraRenderRequest,
+            sensorsim_pb2.BatchCameraRenderRequestItem,
+            sensorsim_pb2.CameraRenderRequest,
+            "batch_render_camera",
+        ),
+    ):
+        proxy = RenderProxy([Worker("owned-candidates-v1"), Worker("")])
+        batch = batch_type(
+            items=[
+                item_type(camera_name=str(i), request=request_type(scene_id="scene", actor_snapshot_present=True))
+                for i in range(2)
+            ]
+        )
+        response = getattr(proxy, method)(batch, _FakeContext())
+        assert all(item.success for item in response.items)
+        assert sorted(item.result.actor_snapshot_applied for item in response.items) == ["", "owned-candidates-v1"]
 
 
 def test_batch_render_rgb_admits_per_item() -> None:
@@ -2442,7 +2547,11 @@ def test_scene_attach_listener_runtime_cycle_releases_on_attach_and_reattach(mon
         thread.join(timeout=2.0)
 
 
-def test_worker_bootstrap_aliases_and_releases_before_service_and_ready(monkeypatch) -> None:
+# Only worker 0 lists the whole hood bank at startup: the proxy sends get_available_ego_masks only to it.
+@pytest.mark.parametrize(("worker_id", "lists_egocar_hoods"), [(0, True), (2, False)])
+def test_worker_bootstrap_aliases_and_releases_before_service_and_ready(
+    monkeypatch, worker_id: int, lists_egocar_hoods: bool
+) -> None:
     # Drive the REAL `_worker` bootstrap far enough to prove the build-and-release seam (line ~2903) runs and
     # completes BEFORE SensorSimService construction, cache publication, server start, or the "ready" message.
     # A monkeypatched SensorSimService records its own turn and raises, stopping the worker right after the
@@ -2476,7 +2585,7 @@ def test_worker_bootstrap_aliases_and_releases_before_service_and_ready(monkeypa
 
     with pytest.raises(SystemExit) as caught:
         _mp._worker(
-            worker_id=2,
+            worker_id=worker_id,
             scene_id="s",
             artifact_path="/art",
             config=WorkerSpawnConfig(renderer_name="gsplat", enable_editing_actors=False),
@@ -2490,9 +2599,10 @@ def test_worker_bootstrap_aliases_and_releases_before_service_and_ready(monkeypa
     # The bootstrap alias/release ran BEFORE the service was constructed...
     assert order == ["release", "service"]
     assert service_options["allow_automatic_backend_eviction"] is False
+    assert service_options["list_egocar_hoods_at_startup"] is lists_egocar_hoods
     # ...and because we stopped at service construction, the worker never published a "ready" port.
     kind, wid, _payload = port_q.get_nowait()
-    assert (kind, wid) == ("error", 2)
+    assert (kind, wid) == ("error", worker_id)
     assert port_q.empty()  # no "ready" was ever emitted
 
 
@@ -2544,6 +2654,59 @@ def test_worker_failed_port_bind_fails_startup_loudly(monkeypatch) -> None:
     assert (kind, wid) == ("error", 7)  # an error, not a phantom "ready" port
     assert "failed to bind worker gRPC server" in payload
     assert port_q.empty()  # no "ready" was ever emitted
+
+
+@pytest.mark.parametrize("listener_stops", [True, False])
+def test_worker_clean_stop_joins_scene_listener_then_releases_scene_table(monkeypatch, listener_stops, caplog) -> None:
+    # A clean STOP must free the worker's resident IPC backends before exit (a leftover owner IPC ref count
+    # aborts the owner at exit): after the scene listener exits, or after the bounded join if it is stuck.
+    order: list[str] = []
+    scene_q: queue.Queue = queue.Queue()
+
+    class _Server:
+        def add_insecure_port(self, _target: str) -> int:
+            return 1
+
+        def start(self) -> None:
+            pass
+
+    def _listener(*args, **kwargs) -> None:  # noqa: ANN002, ANN003
+        _scene_attach_listener(*args, **kwargs)
+        order.append("listener exited")
+
+    def _serve_until_stop(*_a, **_k) -> WorkerStopReason:  # noqa: ANN002, ANN003
+        if listener_stops:
+            scene_q.put((_SCENE_STOP,))  # the owner stops the listener before the lifecycle STOP
+        return WorkerStopReason.STOP
+
+    monkeypatch.setattr(_mp, "_owner_parent_signals", lambda: (object(), lambda: True))
+    monkeypatch.setattr(_mp, "collect_cuda_worker_diagnostics", lambda: {"gpu_uuid": "GPU-test"})
+    monkeypatch.setattr(_mp.grpc, "server", lambda *_a, **_k: _Server())
+    monkeypatch.setattr(_mp, "SensorSimService", lambda *_a, **_k: SimpleNamespace())
+    monkeypatch.setattr(_mp, "add_SensorsimServiceServicer_to_server", lambda *_a, **_k: None)
+    monkeypatch.setattr(_mp, "_scene_attach_listener", _listener)
+    monkeypatch.setattr(_mp, "_serve_until_stop", _serve_until_stop)
+    monkeypatch.setattr(_mp, "_SCENE_EXIT_JOIN_S", 0.05)
+    monkeypatch.setattr(_WorkerSceneTable, "release_all", lambda _self: order.append("released"))
+
+    port_q: queue.Queue = queue.Queue()
+    _mp._worker(
+        worker_id=3,
+        scene_id=None,
+        artifact_path=None,
+        config=WorkerSpawnConfig(renderer_name="gsplat", enable_editing_actors=False),
+        attach_req_q=queue.Queue(),
+        attach_resp_q=queue.Queue(),
+        port_q=port_q,
+        lifecycle_rx=None,
+        scene_q=scene_q,
+        scene_ack_q=queue.Queue(),
+    )
+
+    assert port_q.get_nowait()[0] == "ready"
+    assert order == (["listener exited", "released"] if listener_stops else ["released", "released"])
+    assert ("cause the owner to abort at exit" in caplog.text) == (not listener_stops)
+    scene_q.put((_SCENE_STOP,))  # let a stuck listener exit
 
 
 def _start_scene_listener(builder):
@@ -3098,6 +3261,77 @@ def test_worker_scene_table_refuses_detach_of_in_use_backend_until_render_comple
     finally:
         channel.stop()
         thread.join(timeout=2.0)
+
+
+def test_worker_scene_table_release_all_drops_spares_and_keeps_in_use_backend(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Worker exit frees its owner-IPC backends before interpreter teardown (a leftover IPC ref count aborts the
+    # owner at exit), but never one a render still holds.
+    from nurec.grpc.serve import Backend, BackendCache
+
+    def _new_backend(scene_id: str) -> Backend:
+        return Backend(
+            renderable_model=None,  # type: ignore[arg-type]
+            camera_bank=None,  # type: ignore[arg-type]
+            world_to_nurec=None,  # type: ignore[arg-type]
+            scene_time_range_us=None,  # type: ignore[arg-type]
+            lidar_bank=None,  # type: ignore[arg-type]
+            asset_bank=None,  # type: ignore[arg-type]
+            source_artifact=None,  # type: ignore[arg-type]
+            backend_cache_key=BackendCacheKey(SceneCacheKey(scene_id=scene_id), "0" * 64),
+        )
+
+    cache = BackendCache(maxsize=8)
+    service = _ResidentSceneService(cache)
+    table = _WorkerSceneTable(service)
+    table["a"] = _new_backend("a")
+    table["b"] = _new_backend("b")
+    in_flight = cache.checkout(table["b"].backend_cache_key.key_hash)
+    assert in_flight is not None
+
+    table.release_all()
+
+    assert "a" not in table and "b" in table
+    assert not cache.spares and in_flight in cache.in_use
+    assert list(service.registered.values()) == [in_flight]
+    assert caplog.messages.count("worker scenes still in use at exit: ['b']") == 1
+
+    # The drain closes the table: a late attach cannot publish, and its listener returns (dropping its IPC refs).
+    with pytest.raises(_SceneTableClosedError):
+        table["c"] = _new_backend("c")
+    push_q: queue.Queue = queue.Queue()
+    ack_q: queue.Queue = queue.Queue()
+    push_q.put((_SCENE_ATTACH, 7, "c", "/art", {}, ()))
+    listener = threading.Thread(
+        target=_scene_attach_listener,
+        args=(table, lambda _sid, _path, _ipc, edit_journal=(): _new_backend("c"), push_q, ack_q),
+        daemon=True,
+    )
+    listener.start()
+    listener.join(timeout=2.0)
+    assert not listener.is_alive()
+    assert ack_q.get_nowait()[:2] == (7, "uncertain")
+    assert "c" not in table and not cache.spares
+
+    cache.checkin(in_flight)
+    table.release_all()
+    assert "b" not in table and not cache.spares and not service.registered
+
+
+def test_worker_scene_table_release_all_continues_after_scene_failure(caplog: pytest.LogCaptureFixture) -> None:
+    service = mock.Mock()
+    service.backend_cache.maxsize = 8
+    table = _WorkerSceneTable(service)
+    for scene_id in ("broken", "spare"):
+        backend = mock.Mock(backend_cache_key=BackendCacheKey(SceneCacheKey(scene_id=scene_id), "0" * 64))
+        table[scene_id] = backend
+    service.backend_cache.remove_by_key.side_effect = [RuntimeError("remove failed"), None]
+
+    table.release_all()
+
+    assert "broken" in table and "spare" not in table
+    assert "could not release worker scene 'broken' at exit: RuntimeError('remove failed')" in caplog.messages
 
 
 def test_scene_attach_listener_releases_backend_and_ipc_frame_locals_after_detach() -> None:
@@ -8206,18 +8440,23 @@ def test_validate_multiproc_download_cache_contract() -> None:
     assert _mp.validate_multiproc_download_cache(adequate, require_scene_cache=True) is None
 
 
-@pytest.mark.parametrize("feature", ["enable_harmonizer_temporal", "camera_only"])
+@pytest.mark.parametrize(
+    "feature,value",
+    [
+        ("enable_harmonizer_temporal", True),
+        ("camera_only", True),
+        ("gsplat_camera_tiling", "macro-8"),
+        ("gsplat_tile_local_rays", True),
+    ],
+)
 def test_run_drop_in_refuses_unsupported_features_before_spawning(
-    feature: str, monkeypatch: pytest.MonkeyPatch
+    feature: str, value: bool | str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def unexpected_start(*args, **kwargs):
         pytest.fail("Invalid configuration must be rejected before starting workers")
 
     monkeypatch.setattr(_mp, "start_worker_pool", unexpected_start)
-    config = GrpcServerConfig(
-        enable_harmonizer_temporal=feature == "enable_harmonizer_temporal",
-        camera_only=feature == "camera_only",
-    )
+    config = GrpcServerConfig.model_validate({"renderer": "gsplat", feature: value})
     with pytest.raises(ValueError, match=feature.replace("_", "-")):
         _mp.run_drop_in(config, num_workers=2)
 

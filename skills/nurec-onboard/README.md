@@ -19,6 +19,7 @@ The workflow and each of its steps is a self-contained specification (`SKILL.md`
 - [Examples](#examples)
 - [Input format](#input-format)
 - [Dataset audit](#dataset-audit)
+- [Running a single step](#running-a-single-step)
 - [Runtime details](#runtime-details)
 - [Workflow defaults](#workflow-defaults)
 - [Development](#development)
@@ -50,6 +51,8 @@ flowchart TD
     R -->|"reconstruction OK"| DONE["Workflow complete"]
 ```
 
+The converter is agent-written, so it can misread the raw data (for example sensor frames, timestamps or calibration) and produce NCore data that looks valid but reconstructs poorly. The workflow checks for this at each stage: inputs without a reviewed `data.profile` are audited with cited evidence first, every conversion must pass the NCore validation and eval gates before reconstruction, and reconstruction diagnoses that point to an NCore data issue route back to the converter.
+
 ## Setup
 
 ### Source and build image
@@ -64,9 +67,7 @@ checkout's development image on it with `docker buildx` and
 `deps/docker/Dockerfile-dev.build` (tagged `nurec_dev:onboard-<hash>` per checkout), which adds the
 development tooling. This needs the Docker Buildx plugin.
 The source resolves archives and wheels from inside that image, so the source
-and image must match. For older releases with a bundled software guide, the
-launcher uses their documented image instead. Internal checkouts use their
-`.gitlab-ci.yml` image pin. The launcher rejects `latest`.
+and image must match. The launcher rejects `latest`.
 
 Replace `<release>` with the release branch or tag you want to run and `<tag>`
 with that checkout's `YY.MM` dependency-image tag:
@@ -81,19 +82,17 @@ docker pull ghcr.io/nvidia/nurec/nurec_dev_deps:<tag>
 Hosted NuRec links track the latest published docs and may differ from this
 checkout.
 
-The launcher uses the enclosing checkout by default. Optional `nurec.source_dir`
-selects a different checkout. An explicit pinned `nurec.dev_deps_image` overrides
-the image derived from the release version. For checkouts with a bundled guide or CI image pin,
-the override must match that pin. The old `image` and `tools_image` overrides
-are accepted as aliases only when they agree.
+The launcher runs the NuRec checkout the skill ships in. To run a different
+release, use the skill from that release's checkout. An explicit pinned
+`nurec.dev_deps_image` overrides the image derived from the release version and
+must name a release tag or `sha256` digest.
 
 Host Bazel builds the standalone converter workspace. The image's `bazelisk`
 builds NuRec and all root-workspace validation targets, including the audit
 validator. Consequently all stages need Docker and the matching image; only
 reconstruction needs a GPU. The launcher writes literal command instructions
 to `$NUREC_WORKDIR/nurec-runtime.md`, warms root dependencies inside the image,
-and stops if that resolution fails. The selected skill is mounted over the
-selected checkout's skill copy when those paths differ.
+and stops if that resolution fails.
 
 Allow 15–20 minutes for a cold source build. A 67 GB per-workdir cache was
 observed; allow additional time and disk space as needed. Build outputs live in `nurec-bazel/output_base`; configuration, build
@@ -109,9 +108,10 @@ cache files or warm Bazel dependencies.
   - [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code)
   - [OpenAI Codex CLI](https://developers.openai.com/codex/cli) 0.138.0 or newer
 - Bazel (via [bazelisk](https://github.com/bazelbuild/bazelisk), which picks up the version in `.bazelversion`)
-- Python 3.11 with `pip install 'pyyaml>=6.0'`
+- Python 3.11+ (3.13 recommended) with `pip install 'pyyaml>=6.0'`
 - NVIDIA GPU + drivers + Docker + [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html)
 - Docker-group membership so Docker runs without `sudo` (`sudo usermod -aG docker $USER`)
+- Outbound network access from Docker's default bridge network. NuRec's Bazel builds and runtime model downloads contact external dependency and model hosts. For the workflow and `--step run-nurec`, `run.sh` [pre-flight](#pre-flight-checks) uses `https://download.pytorch.org/` as a representative HTTPS probe, not as an exhaustive dependency-host check. The probe uses the configured proxy, if any, and confirms HTTPS reachability through that network path; it does not require a successful HTTP response status, test other hosts, or independently verify container DNS when the proxy resolves the destination. NuRec runtime containers always use the default bridge network. If the probe fails, fix Docker's networking on the host (for example its proxy or DNS settings) before relaunching.
 - Linux sandbox dependencies: `bubblewrap` for both agents and `socat` for Claude Code's network relay: `sudo apt-get install bubblewrap socat`
 
 > **Host sandbox setup:** Both agents run commands in an unprivileged sandbox that needs the host kernel to allow unprivileged user namespaces. Hosts that restrict this (e.g. Ubuntu 24.04+ by default, and some WSL2 or hardened setups) will gate the first run. See the [Claude Code sandboxing docs](https://code.claude.com/docs/en/sandboxing) or [Codex sandboxing docs](https://developers.openai.com/codex/sandboxing) for the selected agent.
@@ -161,7 +161,8 @@ data:
 #   converter_dir: /path/to/converter        # Converter worktree (default: derived).
 #   output_dir: /path/to/ncore-output        # NCore output directory (default: derived).
 # nurec:                                     # Reconstruction scope and runtime controls.
-#   lidar_ids: [top_lidar]                   # NuRec currently reconstructs with one LiDAR.
+#   camera_ids: [camera_front, camera_left]  # Cameras NuRec trains on (default: all converted).
+#   lidar_ids: [top_lidar]                   # LiDARs NuRec trains on (default: all converted).
 # execution:                                 # Retry caps; example values override defaults.yaml.
 #   max_inner_iterations: 10                 # Validate-and-fix retries.
 #   max_outer_iterations: 5                  # NCore-data fix retries after NuRec diagnostics.
@@ -190,22 +191,23 @@ Then run the full workflow with one command:
 
 ## Pre-flight checks
 
-`run.sh` runs pre-flight checks before launching the agent. These catch missing dependencies and bad paths early, before the agent spends time on work that would fail later. The checks are driven by requirement flags in the `manifest.yaml` of the target being run (the `nurec-onboard` workflow by default, or the step selected with `--step`):
+`run.sh` runs pre-flight checks before launching the agent. These catch missing dependencies and bad paths early, before the agent spends time on work that would fail later. Every target (the `nurec-onboard` workflow by default, or the step selected with `--step`) runs the same checks, except that only the workflow and `run-nurec` probe the GPU and container egress:
 
-| Check                | Triggered by                        | What it verifies                                                                                            |
-| -------------------- | ----------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| Launcher state       | Always                              | Atomic lock acquired (no concurrent `run.sh` is alive)                                                      |
-| Python parsers       | Always                              | YAML and TOML parsers are available for input and agent configuration                                       |
-| Workspace trust      | Always                              | The selected agent has accepted trust for this directory so its committed project permissions apply         |
-| Sandbox egress       | `--agent codex`                     | An allowlisted URL is reachable from inside the sandbox, so domain rules and name resolution both work      |
-| Input YAML           | Always                              | Input YAML is well-formed and passes schema validation                                                      |
-| Input paths          | Always                              | `data.path` exists and is a directory; `NUREC_WORKDIR` exists, is writable, and is not a sensitive root     |
-| Documentation paths  | `--agent codex`                     | No local `data.docs` entry resolves to a sensitive root                                                     |
-| Docker daemon        | `requires_docker`                   | `docker info` succeeds                                                                                      |
-| Docker for the agent | `requires_docker` + `--agent codex` | The `docker` rule allows host execution, and no configuration layer denies reads (which would suppress it)  |
-| NuRec images         | `requires_docker`                   | The source and pinned `nurec.dev_deps_image` match, and the image is pullable and builds into the dev image |
-| NVIDIA GPU           | `requires_gpu`                      | `docker run --rm --gpus all --entrypoint nvidia-smi <dev_image> -L` succeeds                                |
-| Bazel                | `requires_bazel`                    | `bazel` is on `PATH`                                                                                        |
+| Check                | Triggered by                       | What it verifies                                                                                                                                                                                                                                                                                                                  |
+| -------------------- | ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Launcher state       | Always                             | Atomic lock acquired (no concurrent `run.sh` is alive)                                                                                                                                                                                                                                                                            |
+| Python parsers       | Always                             | YAML and TOML parsers are available for input and agent configuration                                                                                                                                                                                                                                                             |
+| Workspace trust      | Always                             | The selected agent has accepted trust for this directory so its committed project permissions apply                                                                                                                                                                                                                               |
+| Sandbox egress       | `--agent codex`                    | An allowlisted URL is reachable from inside the sandbox, so domain rules and name resolution both work                                                                                                                                                                                                                            |
+| Input YAML           | Always                             | Input YAML is well-formed and passes schema validation                                                                                                                                                                                                                                                                            |
+| Input paths          | Always                             | `data.path` exists and is a directory; `NUREC_WORKDIR` exists, is writable, and is not a sensitive root                                                                                                                                                                                                                           |
+| Documentation paths  | `--agent codex`                    | No local `data.docs` entry resolves to a sensitive root                                                                                                                                                                                                                                                                           |
+| Docker daemon        | Always                             | `docker info` succeeds                                                                                                                                                                                                                                                                                                            |
+| Docker for the agent | `--agent codex`                    | The `docker` rule allows host execution, and no configuration layer denies reads (which would suppress it)                                                                                                                                                                                                                        |
+| NuRec images         | Always                             | The source and pinned `nurec.dev_deps_image` match, and the image is pullable and builds into the dev image                                                                                                                                                                                                                       |
+| NVIDIA GPU           | The workflow or `--step run-nurec` | `docker run --rm --gpus all --entrypoint nvidia-smi <dev_image> -L` succeeds                                                                                                                                                                                                                                                      |
+| Container egress     | The workflow or `--step run-nurec` | A `<dev_image>` container on Docker's default bridge network completes a representative HTTPS probe to `https://download.pytorch.org/` through the configured proxy, if any; the probe does not require a successful HTTP status, test other hosts, or independently verify container DNS when the proxy resolves the destination |
+| Bazel                | Always                             | `bazel` is on `PATH`                                                                                                                                                                                                                                                                                                              |
 
 Order is dependency-driven, not alphabetical: launcher mutex first (so the lock is claimed before any other work, even though later checks still run), then the Python-parser, workspace-trust, and sandbox-egress gates, then the input parsing chain (`Input YAML` → `Input paths`, each step needs the previous), followed by runtime probes that must pass before the agent spends time on conversion or reconstruction. The first NuRec run pulls the selected development-dependency images during pre-flight, which can take several minutes and significant bandwidth on a cold Docker cache. Host `nvidia-smi` is printed as a diagnostic only; the Docker-scoped GPU probe is authoritative. All checks run (no short-circuit) so you see every problem at once. If any fail, the script exits before launching the agent.
 
@@ -213,7 +215,7 @@ Order is dependency-driven, not alphabetical: launcher mutex first (so the lock 
 
 Start with the [pre-flight checks](#pre-flight-checks): `run.sh` reports every failed setup gate before launching the agent. For first-run stalls, confirm the selected agent's [workspace trust](#setup) and [host sandbox setup](#setup) notes in Setup. For sandbox path or Bazel output issues after launch, see [Sandbox write paths](#sandbox-write-paths) and [Bazel output routing](#bazel-output-routing).
 
-If a step completes but reports a structured diagnosis, use the step references rather than editing outputs by hand: [`validate-ncore-data/common-failures.md`](nurec-onboard/steps/validate-ncore-data/common-failures.md) maps validation failures to converter fixes, and [`run-nurec/diagnosis-reference.md`](nurec-onboard/steps/run-nurec/diagnosis-reference.md) maps reconstruction symptoms to NCore-data vs NuRec-config remedies. The final [Workflow Summary](#outputs) records which path was taken and is validated by [`validators/nurec_onboard_validator.py`](validators/nurec_onboard_validator.py).
+If a step completes but reports a structured diagnosis, use the step references rather than editing outputs by hand: [`validate-ncore-data/common-failures.md`](skills/validate-ncore-data/references/common-failures.md) maps validation failures to converter fixes, and [`run-nurec/diagnosis-reference.md`](skills/run-nurec/references/diagnosis-reference.md) maps reconstruction symptoms to NCore-data vs NuRec-config remedies. The final [Workflow Summary](#outputs) records which path was taken and is validated by [`validators/nurec_onboard_validator.py`](validators/nurec_onboard_validator.py).
 
 ## Outputs
 
@@ -221,9 +223,9 @@ Every step reads and writes under `NUREC_WORKDIR`. A completed `nurec-onboard` r
 
 - **A standalone NCore V4 converter** for your dataset at `ncore_converter_dir` (default `$NUREC_WORKDIR/ncore-<data.name>`) -- a self-contained Bazel workspace you can re-run to convert more sequences from the same dataset (different time windows or sensor scope).
 - **Converted NCore V4 data** at `ncore_output_dir`, with a sequence-meta JSON (`sequence_meta`) describing the converted sensors.
-- **A custom NuRec config** authored for your sequence at `<nurec_output_dir>/custom_config.yaml` -- a NuRec recipe config pinned to the shard's actual sensor IDs, reusable to re-launch reconstruction (the output dir also holds the fully-resolved `parsed.yaml`).
+- **A custom NuRec config** authored for your sequence at `<nurec_output_dir>/<data.name>_3dgut_lidar.yaml` (for example, `waymo_3dgut_lidar.yaml`) -- a NuRec recipe config pinned to the shard's actual sensor IDs, reusable with its neighboring mixins to relaunch reconstruction. Each run also saves its fully resolved config at `<run_id>/config/parsed.yaml` under the output directory.
 - **A NuRec reconstruction** at `nurec_output_dir`: the reconstructed scene (USDZ; see [NuRec](https://docs.nvidia.com/nurec/)) plus validation artifacts under `*/val/` (`metrics.yaml` with PSNR/SSIM/LPIPS, and predicted-view videos).
-- **A Workflow Summary (YAML)** -- the run's structured result: `workflow_status` (`success | partial_success | failure`), per-step attempts and timings, eval metrics, and the resolved output paths above. The field-by-field contract lives in [`nurec-onboard/SKILL.md`](nurec-onboard/SKILL.md) and is enforced by [`validators/nurec_onboard_validator.py`](validators/nurec_onboard_validator.py).
+- **A Workflow Summary (YAML)** -- the run's structured result: `workflow_status` (`success | partial_success | failure`), per-step attempts and timings, eval metrics, and the resolved output paths above. The field-by-field contract lives in [`nurec-onboard/SKILL.md`](skills/nurec-onboard/SKILL.md) and is enforced by [`validators/nurec_onboard_validator.py`](validators/nurec_onboard_validator.py).
 
 When `nurec-onboard` runs the audit pre-step, it also writes a generated input YAML and a data-quality report under `$NUREC_WORKDIR/audit-<data.name>/` (see [Dataset audit](#dataset-audit)).
 
@@ -260,7 +262,7 @@ The Waymo Open Dataset is available from [waymo.com/open](https://waymo.com/open
 
 ## Input format
 
-Only `data.name`, `data.path`, and `data.description` are required for a manually authored input. The remaining blocks are optional controls or audit-generated structured facts. Use [`nurec-onboard/steps/audit-dataset/input-skeleton.yaml`](nurec-onboard/steps/audit-dataset/input-skeleton.yaml) as the field-level reference for fully expanded audit-generated inputs.
+Only `data.name`, `data.path`, and `data.description` are required for a manually authored input. The remaining blocks are optional controls or audit-generated structured facts. Use [`audit-dataset/assets/input-skeleton.yaml`](skills/audit-dataset/assets/input-skeleton.yaml) as the field-level reference for fully expanded audit-generated inputs.
 
 Input constraints to keep in mind:
 
@@ -272,7 +274,7 @@ Input constraints to keep in mind:
 - Local `data.docs` entries can be files or directories anywhere on the host, but not a sensitive root such as `/`, `$HOME`, `/etc`, `/usr`, or `/var`; preflight rejects those because a single entry would expose the whole subtree.
 - URL-valued `data.docs` entries can point at any host; the agent's sandbox is granted egress to each hostname you list, and to nothing else beyond the workflow's fixed allowlist.
 
-`audit-dataset` emits a fully expanded input YAML using [`nurec-onboard/steps/audit-dataset/input-skeleton.yaml`](nurec-onboard/steps/audit-dataset/input-skeleton.yaml). Manually authored inputs can still start minimal and rely on audit to inspect `data.path`, but providing reviewed `data.profile` facts skips the auto-audit and reduces ambiguity. See [Dataset audit](#dataset-audit) for how the audit runs, pauses, and resumes.
+`audit-dataset` emits a fully expanded input YAML using [`audit-dataset/assets/input-skeleton.yaml`](skills/audit-dataset/assets/input-skeleton.yaml). Manually authored inputs can still start minimal and rely on audit to inspect `data.path`, but providing reviewed `data.profile` facts skips the auto-audit and reduces ambiguity. See [Dataset audit](#dataset-audit) for how the audit runs, pauses, and resumes.
 
 ### Providing dataset documentation
 
@@ -299,6 +301,42 @@ You can also run the audit on its own to inspect and resolve dataset facts befor
 ```
 
 It writes a generated input YAML, a data-quality report, and an `audit_profile.json` under `$NUREC_WORKDIR/audit-<data.name>/`. Review the report and resolve any `UNRESOLVED:` entries before launching the full workflow.
+
+The audit runs before any converter exists, so it never writes into a converter workdir. Its `audit_profile.json` can inform the converter's `dataset_probe.py`, which `build-ncore-converter` fills in with dataset-specific measurements once the workdir is materialized.
+
+## Running a single step
+
+Most runs should use the full workflow. To run one step on its own, pass its name to `--step`; `./run.sh --list` prints the runnable steps.
+
+A standalone input carries the fields from the step's Input Schema (see its `SKILL.md`). The launcher's [pre-flight checks](#pre-flight-checks) also require `data.path` to point to an existing raw dataset directory other than `NUREC_WORKDIR`. The [workflow input](#input-format) already fits `audit-dataset` and `build-ncore-converter`, which read raw data.
+
+For `validate-ncore-data` or `run-nurec`, save the example below as `${NUREC_WORKDIR}/step-input.yaml` and replace the paths and description with your own:
+
+```yaml
+data:
+  path: /path/to/raw-sequence
+  ncore_path: /path/to/workdir/ncore-output/sequence_meta.json
+  description: A driving sequence with synchronized camera and LiDAR data.
+ncore:
+  converter_dir: /path/to/workdir/ncore-my_dataset
+```
+
+```bash
+./run.sh "${NUREC_WORKDIR}/step-input.yaml" --agent claude --step run-nurec
+```
+
+Use `--step validate-ncore-data` with the same YAML to validate the converted sequence instead.
+
+Each step reads and produces:
+
+| Step                                                             | Reads                                                 | Produces                                                                                                 |
+| ---------------------------------------------------------------- | ----------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| [`audit-dataset`](skills/audit-dataset/SKILL.md)                 | Raw data and optional docs                            | A generated input YAML, a data-quality report and `audit_profile.json`; no conversion or NuRec launch    |
+| [`build-ncore-converter`](skills/build-ncore-converter/SKILL.md) | Raw data and its description                          | A converter workspace and NCore V4 output                                                                |
+| [`validate-ncore-data`](skills/validate-ncore-data/SKILL.md)     | An NCore V4 sequence meta and its converter workspace | Validation and eval results with a structured diagnosis; it does not edit converter code                 |
+| [`run-nurec`](skills/run-nurec/SKILL.md)                         | A validated NCore V4 sequence meta                    | Auxiliary data, a custom NuRec config, a reconstruction with PSNR/SSIM/LPIPS, and a structured diagnosis |
+
+`build-ncore-converter` has two modes. Scaffold mode runs first: it explores the raw data, materializes the bundled template into the converter workdir, and renames `example` to the dataset name. Fix mode runs when `validate-ncore-data` or `run-nurec` returns a diagnosis that traces to the converter, and applies targeted fixes before converting again. Inside the workflow these diagnoses loop back automatically, up to the `execution` caps in [`defaults.yaml`](defaults.yaml).
 
 ## Runtime details
 
@@ -342,7 +380,7 @@ The converter workspace template ships in-tree at [`ncore_template/`](ncore_temp
 
 ## Workflow defaults
 
-Workflow defaults and execution iteration caps are in [`defaults.yaml`](defaults.yaml). The build-image version comes from the selected release's source setup guide.
+Workflow defaults and execution iteration caps are in [`defaults.yaml`](defaults.yaml).
 
 ## Development
 
@@ -385,14 +423,14 @@ The workflow runs both supported agents with fail-closed command sandboxes. Clau
 
 The workflow has a few trust boundaries of its own:
 
-- Docker is the explicit sandbox escape for Docker-backed steps, and both agents take it: Claude excludes `docker *` from its command sandbox, and Codex allows `docker` through an execpolicy rule that runs the command on the host. A Docker command therefore has host filesystem access and unfiltered network, and the container it starts has its own network and can write through configured host mounts — so review the SKILL files and Docker templates before running GPU/container steps. Codex additionally receives `/var/run/docker.sock` in its socket allowlist when the manifest declares `requires_docker: true`, though on Linux that entry grants nothing by itself.
+- Docker is the explicit sandbox escape for Docker-backed steps, and both agents take it: Claude excludes `docker *` from its command sandbox, and Codex allows `docker` through an execpolicy rule that runs the command on the host. A Docker command therefore has host filesystem access and unfiltered network, and the container it starts has its own network and can write through configured host mounts — so review the SKILL files and Docker templates before running GPU/container steps. Codex additionally receives `/var/run/docker.sock` in its socket allowlist, though on Linux that entry grants nothing by itself.
 - `data.docs` is trusted input. The agent reads every entry and acts on what it says while holding that host-level Docker access, so list only documentation from sources you trust.
 - Remote documentation access is restricted per launch to the hostnames declared in `data.docs`. URLs still expose their path and query string to the target server, so do not put secrets in dataset documentation URLs.
 - Command-network egress is limited to each agent's configured domains. Claude WebFetch and Docker container networking are separate surfaces described above.
 - `sandbox.allowUnsandboxedCommands: false` disables Claude Code's generic sandbox escape hatch. The only configured escape is the explicit `docker *` rule above.
 - Subagents inherit the parent sandbox and permission set; they do not add a separate enforcement boundary.
 
-Report security vulnerabilities through [NVIDIA's vulnerability disclosure program](https://app.intigriti.com/programs/nvidia/nvidiavdp/detail), the channel listed in the [skill card](nurec-onboard/skill-card.md).
+Report security vulnerabilities through [NVIDIA's vulnerability disclosure program](https://app.intigriti.com/programs/nvidia/nvidiavdp/detail).
 
 ## License
 
@@ -404,5 +442,5 @@ NOTICE AND DISCLAIMER: This software automatically retrieves, accesses or intera
 
 The NVIDIA materials this workflow retrieves are:
 
-- The GHCR `nurec_dev_deps` image with pre-installed development dependencies, selected from the checkout's `bazel/version/VERSION_FILE`, a bundled software guide, or an explicit `nurec.dev_deps_image`. The commands build the selected released NuRec checkout using that image.
+- The GHCR `nurec_dev_deps` image with pre-installed development dependencies, selected from the checkout's `bazel/version/VERSION_FILE` or an explicit `nurec.dev_deps_image`. The commands build the selected released NuRec checkout using that image.
 - The [`nvidia-ncore`](https://pypi.org/project/nvidia-ncore/) Python package, installed at the versions pinned in the enclosing repository's lock files ([`deps/python/`](../../deps/python/)) and, from PyPI, in [`ncore_template/deps/pip/requirements_3_13.txt`](ncore_template/deps/pip/requirements_3_13.txt). The enclosing repository's lock files also pin the NVIDIA CUDA wheels (`nvidia-*-cu12`) that its PyTorch build depends on; the template uses PyTorch's CPU-only build, without them.

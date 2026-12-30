@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import copy
+import gc
 import logging
 import math
 import weakref
@@ -67,6 +68,7 @@ from nurec.models.tracks_calib import (
 from nurec.models.utils import ExpActivation, get_activation, update_module_step
 from nurec.utils.batch import DataAndRenderingBatch, RenderingData
 from nurec.utils.cuda_rng import get_cuda_generator
+from nurec.utils.knn import knn_points
 from nurec.utils.misc import all_gather_tensor_list, unpack_optional
 from nurec.utils.morton import VOXEL_SIZE, morton_sort_order
 from nurec.utils.optim import OptimizerLRSchedulerConfig, configure_optimizers
@@ -188,6 +190,21 @@ def distributed_all_gather_gaussian_parameters(
     keys = list(local_parameters.keys()) if keys is None else keys
     assert len(keys) > 0, "keys must be non-empty"
 
+    # The gather concatenates every key into one tensor, so mixed dtypes promote to a floating type. Integer
+    # buffers such as `gaussian_unique_ids` (values near 2**62) would lose their low bits, so each integer dtype
+    # is gathered on its own. The split depends only on dtypes, which every rank shares.
+    integer_dtypes = list(
+        dict.fromkeys(d for d in (local_parameters[k].dtype for k in keys) if not d.is_floating_point)
+    )
+    if integer_dtypes and len(integer_dtypes) + any(local_parameters[k].dtype.is_floating_point for k in keys) > 1:
+        floating_keys = [k for k in keys if local_parameters[k].dtype.is_floating_point]
+        key_groups = ([floating_keys] if floating_keys else []) + [
+            [k for k in keys if local_parameters[k].dtype == dtype] for dtype in integer_dtypes
+        ]
+        for key_group in key_groups:
+            distributed_all_gather_gaussian_parameters(local_parameters, key_group, stable, group=group)
+        return local_parameters
+
     world_size = torch.distributed.get_world_size(group)
 
     # reshape all parameters to [num_gaussians, D] and record the shapes
@@ -255,6 +272,13 @@ class BaseGaussianModel(BaseModel, ABC):
     camera_extra_signal: nn.Parameter | nn.UninitializedParameter
     # Lidar-specific extra signals [n_gaussians, lidar_extra_signal_dim]
     lidar_extra_signal: nn.Parameter | nn.UninitializedParameter
+
+    # Simuli anchor: allocation generation (advanced on every checkpoint load), training step of the current
+    # MCMC topology update, and the (step, next counter) cursor used to mint fresh `gaussian_unique_ids` for
+    # copied rows (see gsplat_mcmc_adapter._mint_unique_ids).
+    fresh_unique_id_generation: int = 0
+    fresh_unique_id_step: int = 0
+    fresh_unique_id_cursor: tuple[int, int] = (-1, 0)
 
     scene_extent: float
 
@@ -413,6 +437,18 @@ class BaseGaussianModel(BaseModel, ABC):
         self.camera_extra_signal = nn.UninitializedParameter()
         self.lidar_extra_signal = nn.UninitializedParameter()
 
+        # --- Simuli anchor architecture (only allocated when this layer declares an anchor_layer) ---
+        # Mirrors the existing `gaussian_cuboid_ids` buffer machinery. Stores, per Gaussian, the ids of
+        # its K nearest anchor Gaussians in the referenced LiDAR-depth layer (see update_anchor_positions).
+        self.gaussian_anchor_ids: nn.Buffer | nn.UninitializedBuffer | None = (
+            nn.UninitializedBuffer() if self.config.anchor_layer is not None else None
+        )
+        # Stable per-Gaussian ids for anchor layers, so an anchored layer can reference anchor Gaussians
+        # by id (robust to densification reindexing). Allocated only for depth/anchor layers.
+        self.gaussian_unique_ids: nn.Buffer | nn.UninitializedBuffer | None = (
+            nn.UninitializedBuffer() if self.config.create_unique_gaussian_ids else None
+        )
+
         # Defer initialization of Gaussians buffers and validate the model's parameters.
         def _maybe_initialize_gaussians():
             if init_from_datasource:
@@ -474,7 +510,7 @@ class BaseGaussianModel(BaseModel, ABC):
         BaseModel.mark_as_sharded(self.extra_signal)
         BaseModel.mark_as_sharded(self.camera_extra_signal)
         BaseModel.mark_as_sharded(self.lidar_extra_signal)
-        return ret + [
+        sharded = [
             "positions",
             "rotations",
             "scales",
@@ -483,6 +519,20 @@ class BaseGaussianModel(BaseModel, ABC):
             "camera_extra_signal",
             "lidar_extra_signal",
         ]
+        # Simuli anchor: these per-Gaussian buffers are row-aligned with `positions` (each rank holds its
+        # own shard of anchor/unique ids), so they must be marked
+        # sharded too — otherwise DDP checkpoint save/load restores the wrong local slice. The name is
+        # listed whenever the layer enables the buffer, including while it is still lazy (resume builds the
+        # model with init_from_datasource=False and caches this list before the buffers materialize); only
+        # materialized tensors can carry the sharded mark.
+        for name in ("gaussian_anchor_ids", "gaussian_unique_ids"):
+            buf = getattr(self, name, None)
+            if buf is None:
+                continue
+            if not isinstance(buf, nn.UninitializedBuffer):
+                BaseModel.mark_as_sharded(buf)
+            sharded.append(name)
+        return ret + sharded
 
     def initialize_gaussians_from_datasource(
         self,
@@ -540,20 +590,47 @@ class BaseGaussianModel(BaseModel, ABC):
         )
         self.lidar_extra_signal = nn.Parameter(lidar_extra_signal)
 
+        # --- Simuli anchor architecture: populate the buffers declared in __init__ (all gated + off by
+        # default). world_rank/world_size were computed above for the sharded position slice. ---
+        if self.config.anchor_layer is not None:
+            self.gaussian_anchor_ids = nn.Buffer(
+                torch.full(
+                    (self.positions.shape[0], self.config.anchors_per_gaussian),
+                    -1,
+                    dtype=torch.int64,
+                    device=self.device,
+                )
+            )
+        if self.config.create_unique_gaussian_ids:
+            # Use each locally-held Gaussian's GLOBAL index so ids are unique across DDP ranks and stay
+            # aligned with the sharded positions (initializer.positions[world_rank::world_size]).
+            self.gaussian_unique_ids = nn.Buffer(
+                torch.arange(initializer.positions.shape[0], dtype=torch.int64, device=self.device)[
+                    world_rank::world_size
+                ]
+            )
+
     def configure_optimizers(self, name_prefix: str = "") -> list[OptimizerLRSchedulerConfig]:
         """
         Configure the optimizers of the Gaussian model. We keep a reference to the optimizers such that the strategies
         can modify them, but also pass it to the global optimizers to perform steps/backwards.
         """
 
-        optimizers = configure_optimizers(self.config.to_dictconfig(), self.trainer_config, self, name_prefix)
+        optimizers = configure_optimizers(
+            self.config.to_dictconfig(),
+            self.trainer_config,
+            self,
+            name_prefix,
+            consolidate_selective_adam=str(self.trainer_config.precision) in {"32", "32-true"},
+        )
 
         for opt in optimizers:
-            for param_group in opt["optimizer"].param_groups:
+            for group_index, param_group in enumerate(opt["optimizer"].param_groups):
                 if "positions" in param_group["name"] and self.config.scale_pos_lr_by_scene_extent:
                     param_group["lr"] *= 0.5 * self.scene_extent  # Multiply the position lr by the scene scale
                     if "lr_scheduler" in opt:
-                        opt["lr_scheduler"]["scheduler"].base_lrs[0] *= 0.5 * self.scene_extent
+                        scheduler = opt["lr_scheduler"]["scheduler"]
+                        scheduler.base_lrs[group_index] *= 0.5 * self.scene_extent
 
         # Make a reference to the optimizer such that the strategies will be able to modify it
         self.optimizers = optimizers
@@ -732,7 +809,13 @@ class BaseGaussianModel(BaseModel, ABC):
         mappings and copy a donor's complete trajectory.
         """
 
-    def validate_mcmc_row_update(self, recycled_row_indices: torch.Tensor | None) -> None:
+    def validate_mcmc_row_update(
+        self,
+        recycled_row_indices: torch.Tensor | None,
+        *,
+        source_row_map: torch.Tensor | None = None,
+        retained_count: int | None = None,
+    ) -> None:
         """Fail before mutation when a model cannot represent an MCMC row plan."""
 
     def get_layer_config(self) -> collect.LayerConfigBase:
@@ -874,7 +957,17 @@ class BaseGaussianModel(BaseModel, ABC):
         NOTE: please add row-aligned per-Gaussian buffers here, chaining through super().
         Morton reorder read this to keep rows in step.
         """
-        return {}
+        # Simuli anchor buffers (only present when the layer enables them; otherwise None/absent ->
+        # skipped). Read via getattr so models built without the heavy __init__ (e.g. test fixtures)
+        # that never set these attributes do not raise AttributeError.
+        buffers: dict[str, torch.Tensor] = {}
+        anchor_ids = getattr(self, "gaussian_anchor_ids", None)
+        if isinstance(anchor_ids, torch.Tensor):
+            buffers["gaussian_anchor_ids"] = anchor_ids
+        unique_ids = getattr(self, "gaussian_unique_ids", None)
+        if isinstance(unique_ids, torch.Tensor):
+            buffers["gaussian_unique_ids"] = unique_ids
+        return buffers
 
     @staticmethod
     def background_keep_mask(
@@ -922,6 +1015,7 @@ class BaseGaussianModel(BaseModel, ABC):
         # row-count mismatch (collector asserts `nb_gaussians == camera_extra_signal.shape[0]`).
         self.camera_extra_signal = nn.Parameter(self.camera_extra_signal[include_mask])
         self.lidar_extra_signal = nn.Parameter(self.lidar_extra_signal[include_mask])
+        self._edit_anchor_id_rows(include_mask)
 
         return include_mask
 
@@ -1125,6 +1219,26 @@ class BaseGaussianModel(BaseModel, ABC):
         self.overriden_parameters["extra_signal"] = self.extra_signal
         self.overriden_parameters["camera_extra_signal"] = self.camera_extra_signal
         self.overriden_parameters["lidar_extra_signal"] = self.lidar_extra_signal
+        # getattr: models built without the heavy __init__ (test fixtures) may not set these anchor attrs.
+        anchor_ids = getattr(self, "gaussian_anchor_ids", None)
+        if isinstance(anchor_ids, torch.Tensor):
+            self.overriden_buffers["gaussian_anchor_ids"] = anchor_ids
+        unique_ids = getattr(self, "gaussian_unique_ids", None)
+        if isinstance(unique_ids, torch.Tensor):
+            self.overriden_buffers["gaussian_unique_ids"] = unique_ids
+
+    def _edit_anchor_id_rows(self, keep: torch.Tensor, n_appended: int = 0) -> None:
+        """Keep the per-Gaussian id buffers row-aligned through an inference-time row edit.
+
+        The rows selected by ``keep`` are kept, followed by ``n_appended`` new rows that have neither an anchor nor
+        an id (-1). ``restore_training_parameters`` brings back the saved ids.
+        """
+        for name in ("gaussian_anchor_ids", "gaussian_unique_ids"):
+            ids = getattr(self, name, None)
+            if not isinstance(ids, torch.Tensor) or isinstance(ids, nn.parameter.UninitializedBuffer):
+                continue
+            appended = ids.new_full((n_appended, *ids.shape[1:]), -1)
+            setattr(self, name, nn.Buffer(torch.cat([ids[keep], appended])))
 
     def restore_training_parameters(self) -> None:
         if len(self.overriden_parameters) > 0:
@@ -1141,6 +1255,10 @@ class BaseGaussianModel(BaseModel, ABC):
                 self.camera_extra_signal = self.overriden_parameters["camera_extra_signal"]
             if "lidar_extra_signal" in self.overriden_parameters:
                 self.lidar_extra_signal = self.overriden_parameters["lidar_extra_signal"]
+            if "gaussian_anchor_ids" in self.overriden_buffers:
+                self.gaussian_anchor_ids = self.overriden_buffers["gaussian_anchor_ids"]
+            if "gaussian_unique_ids" in self.overriden_buffers:
+                self.gaussian_unique_ids = self.overriden_buffers["gaussian_unique_ids"]
             self.overriden_parameters = {}
             self.overriden_buffers = {}
             self.overriden_state = {}
@@ -1150,6 +1268,74 @@ class BaseGaussianModel(BaseModel, ABC):
         self.overriden_parameters = {}
         self.overriden_buffers = {}
         self.overriden_state = {}
+
+    def maybe_update_anchor_positions(self, global_step: int, system) -> None:
+        """Re-bind this layer to its anchor layer every ``anchor_update_frequency`` training steps.
+
+        No-op unless this layer sets ``anchor_layer``. Called from ``update_step_train_batch_start``, which every
+        layer class reaches through ``super()``.
+        """
+        if (
+            self.training
+            and self.config.anchor_layer is not None
+            and global_step % self.config.anchor_update_frequency == 0
+        ):
+            self.update_anchor_positions(system.model.gaussians_nodes[self.config.anchor_layer])
+
+    def update_anchor_positions(self, anchor_layer: "BaseGaussianModel") -> None:
+        """Simuli anchor mechanism: set each Gaussian's `gaussian_anchor_ids` to the ids of its K
+        nearest anchor Gaussians in `anchor_layer` (a LiDAR-depth layer). Ported from ht/simuli-backup.
+
+        Track-bound layers (both sides carry `gaussian_cuboid_ids`) store cuboid-local positions, so the
+        search runs per track: a Gaussian is only anchored to anchors of its own track. Slots without a
+        candidate (fewer than K anchors, or none in the track) keep the -1 "missing" sentinel.
+        """
+        assert isinstance(self.gaussian_anchor_ids, torch.Tensor), "gaussian_anchor_ids must be initialized"
+        assert isinstance(anchor_layer.gaussian_unique_ids, torch.Tensor), (
+            "anchor_layer's gaussian_unique_ids must be initialized"
+        )
+        positions = self.get_positions()
+        anchor_positions = anchor_layer.get_positions()
+        anchor_ids = torch.full_like(self.gaussian_anchor_ids, -1)
+
+        track_ids = getattr(self, "gaussian_cuboid_ids", None)
+        anchor_track_ids = getattr(anchor_layer, "gaussian_cuboid_ids", None)
+
+        def _materialized(t) -> bool:
+            return isinstance(t, torch.Tensor) and not isinstance(t, nn.UninitializedBuffer)
+
+        if _materialized(track_ids) and _materialized(anchor_track_ids):
+            for track_id in torch.unique(track_ids):
+                rows = (track_ids == track_id).nonzero(as_tuple=True)[0]
+                anchor_rows = (anchor_track_ids == track_id).nonzero(as_tuple=True)[0]
+                anchor_ids[rows] = self._nearest_anchor_ids(
+                    positions[rows], anchor_positions[anchor_rows], anchor_layer.gaussian_unique_ids[anchor_rows]
+                )
+        else:
+            anchor_ids = self._nearest_anchor_ids(positions, anchor_positions, anchor_layer.gaussian_unique_ids)
+
+        self.gaussian_anchor_ids.data.copy_(anchor_ids)
+        gc.collect()
+        torch.cuda.empty_cache()
+
+    def _nearest_anchor_ids(
+        self, positions: torch.Tensor, anchor_positions: torch.Tensor, anchor_unique_ids: torch.Tensor
+    ) -> torch.Tensor:
+        """Unique ids of the K nearest anchors per position, padded with -1 when fewer than K exist."""
+        k = self.config.anchors_per_gaussian
+        out = torch.full((positions.shape[0], k), -1, dtype=torch.int64, device=positions.device)
+        k_eff = min(k, anchor_positions.shape[0])
+        if positions.shape[0] == 0 or k_eff == 0:
+            return out
+        # Chunked to bound the KNN's peak memory on large layers.
+        for chunk_start in range(0, positions.shape[0], 100000):
+            idx = knn_points(
+                positions[chunk_start : chunk_start + 100000].unsqueeze(0),
+                anchor_positions.unsqueeze(0),
+                K=k_eff,
+            ).idx.squeeze(0)
+            out[chunk_start : chunk_start + idx.shape[0], :k_eff] = anchor_unique_ids[idx]
+        return out
 
     def get_number_of_gaussians_per_track(self) -> dict[str, int]:
         """
@@ -1414,6 +1600,8 @@ class SHGaussianModel(BaseGaussianModel):
 
     def update_step_train_batch_start(self, epoch: int, global_step: int, system, **kwargs) -> dict[str, torch.Tensor]:
         self._global_step_for_freeze = global_step
+        # Simuli: periodically re-bind this layer's Gaussians to their nearest anchors (no-op unless configured).
+        self.maybe_update_anchor_positions(global_step, system)
         additional_parameters: dict[str, torch.Tensor] = {}
         if self.time_embed is not None:
             additional_parameters |= update_module_step(self.time_embed, epoch, global_step, system)
@@ -1428,10 +1616,15 @@ class SHGaussianModel(BaseGaussianModel):
 
         self.log_extra_parameters(system, epoch, global_step)
 
-    @ScopedTimer("SHGaussianModel/log_extra_parameters")
     def log_extra_parameters(self, system, epoch: int, global_step: int) -> None:
-        system.log("n_active_features", self.n_active_features)
+        if getattr(system, "discards_log_metrics", False) is True:
+            return
 
+        self._log_enabled_metrics(system)
+
+    @ScopedTimer("SHGaussianModel/log_extra_parameters")
+    def _log_enabled_metrics(self, system) -> None:
+        system.log("n_active_features", self.n_active_features)
         for optimizer in self.optimizers:
             for param_group in optimizer["optimizer"].param_groups:
                 if "name" in param_group:
@@ -1710,9 +1903,9 @@ class RigidGaussianModel(SHGaussianModel):
         this layer's local stride may differ and does not affect shared motion.
         Pose samples and timestamp packing may differ: the owner can coalesce its
         motion timeline while this layer retains its original appearance frames.
-        With is_static=True, the pose data passed to interpolation after calibration
-        or actor edits must contain two consecutive samples per owner track, in
-        owner-track order.
+        With is_static=True, calibrated motion has two consecutive samples per
+        owner track. Edited poses are packed in request order and mapped back to
+        the owner's indices before collection.
         """
 
         if source is self:
@@ -1754,7 +1947,9 @@ class RigidGaussianModel(SHGaussianModel):
         source = self.get_motion_source()
         return source.tracks_calib(source.cuboid_tracks)
 
-    def create_tracks_edit_from_cuboid_tracks(self, edited_cuboid_tracks: CuboidTracks) -> LayerTrackIds.Edit:
+    def create_tracks_edit_from_cuboid_tracks(
+        self, edited_cuboid_tracks: CuboidTracks, scope_track_ids: Optional[List[str]] = None
+    ) -> LayerTrackIds.Edit | None:
         edited_track_ids = unpack_optional(edited_cuboid_tracks.tracks_id)
         if len(set(edited_track_ids)) != len(edited_track_ids):
             raise ValueError("Edited cuboid tracks must have unique track IDs")
@@ -1767,20 +1962,33 @@ class RigidGaussianModel(SHGaussianModel):
         owner_index_by_id: dict[str, int] = {}
         for index, track_id in enumerate(motion_tracks.tracks_id):
             owner_index_by_id.setdefault(track_id, index)
-        existing_cuboid_tracks = CuboidTracks.Ops.subset_from_mask(
-            edited_cuboid_tracks,
-            torch.tensor([track_id in owner_index_by_id for track_id in edited_track_ids], dtype=torch.bool),
+        selected_indices = [i for i, track_id in enumerate(edited_track_ids) if track_id in owner_index_by_id]
+        if scope_track_ids is None:
+            if not selected_indices:
+                return None  # A legacy edit with no matches leaves this owner unchanged.
+            affected = []
+        else:
+            affected = [owner_index_by_id[track_id] for track_id in scope_track_ids if track_id in owner_index_by_id]
+            if not selected_indices and not affected:
+                return None  # Neither the hide scope nor a pose override affects this owner.
+        scope_mapping = (
+            torch.tensor(affected, dtype=torch.long, device=motion_tracks.device)
+            if scope_track_ids is not None
+            else None
         )
+        existing_cuboid_tracks = CuboidTracks.Ops.subset_from_indices(edited_cuboid_tracks, selected_indices)
 
         # Preserve edited-track order while mapping each entry to the owner's
         # original index, which both body and light Gaussian IDs still address.
         edited_mapping = torch.tensor(
-            [owner_index_by_id[t] for t in existing_cuboid_tracks.tracks_id],
+            [owner_index_by_id[edited_track_ids[i]] for i in selected_indices],
             dtype=torch.long,
-            device=existing_cuboid_tracks.device,
+            device=motion_tracks.device,
         )
 
-        return LayerTrackIds.Edit(cuboid_tracks=existing_cuboid_tracks, mapping=edited_mapping)
+        return LayerTrackIds.Edit(
+            cuboid_tracks=existing_cuboid_tracks, mapping=edited_mapping, scope_mapping=scope_mapping
+        )
 
     def configure_sharded_params_and_buffers(self) -> list[str]:
         ret = super().configure_sharded_params_and_buffers()
@@ -1913,10 +2121,11 @@ class RigidGaussianModel(SHGaussianModel):
         self, context: BaseGaussianModel.CollectionContext, gathered_parameters: dict[str, torch.Tensor]
     ) -> collect.LayerDataRigid:
         context.kept_rows = None
-        if context.tracks_edit is not None and context.tracks_edit.mapping.shape[0] > 0:
+        if context.tracks_edit is not None:
             # Both layers use the same edited track motion, but only keep their
             # own Gaussians for the selected tracks. An inserted owner track may
-            # have body Gaussians and no light Gaussians.
+            # have body Gaussians and no light Gaussians. An empty owner mapping
+            # retains the legacy unedited fallback, including other-owner edits.
             self._filter_edited_gaussians(context, gathered_parameters)
         tracks_ids = gathered_parameters["gaussian_cuboid_ids"]
         prepared_motion = context.prepared_motion
@@ -1976,24 +2185,63 @@ class RigidGaussianModel(SHGaussianModel):
         """Prepare fresh motion using the owner's tracks, backend and interpolation policy.
 
         The composite passes this result to every dependent for one sensor
-        collection, including edits. Supplied edited poses already describe the
-        requested motion and must not receive learned calibration again. An empty
-        edit mapping retains the existing unedited behavior. Standalone collection
-        prepares a fresh result in the caller's grad/inference context.
+        collection, including edits. Supplied edited poses are authoritative and
+        do not receive learned calibration again. A legacy empty edit retains
+        default motion; a scoped edit hides omitted IDs only within that scope.
         """
         source = self.get_motion_source()
-        edited = tracks_edit is not None and tracks_edit.mapping.shape[0] > 0
-        if edited:
-            assert tracks_edit is not None
-            motion_data = source._get_edited_motion_data(tracks_edit)
+        if tracks_edit is not None and tracks_edit.scope_mapping is None and tracks_edit.mapping.numel() == 0:
+            tracks_edit = None
+        if tracks_edit is not None and tracks_edit.scope_mapping is not None:
+            # Unscoped, unlisted actors retain calibrated motion; every listed
+            # pose is authoritative, whether or not its ID is in the hide scope.
+            default_motion = source.prepare_motion(rendering_data, frustum_cull, is_training_batch)
+            keep_mask = default_motion.keep_mask.clone()
+            keep_mask[tracks_edit.scope_mapping] = False
+            if tracks_edit.mapping.numel() == 0:
+                return PreparedRigidMotion(
+                    poses=default_motion.poses,
+                    keep_mask=keep_mask,
+                    timestamps_us=default_motion.timestamps_us,
+                    track_time_data=default_motion.track_time_data,
+                )
+            full_edit = LayerTrackIds.Edit(cuboid_tracks=tracks_edit.cuboid_tracks, mapping=tracks_edit.mapping)
+            selected_motion = source.prepare_motion(rendering_data, frustum_cull, is_training_batch, full_edit)
+            poses = default_motion.poses.clone()
+            timestamps_us = default_motion.timestamps_us.clone()
+            poses[tracks_edit.mapping] = selected_motion.poses[tracks_edit.mapping]
+            keep_mask[tracks_edit.mapping] = selected_motion.keep_mask[tracks_edit.mapping]
+            timestamps_us[tracks_edit.mapping] = selected_motion.timestamps_us[tracks_edit.mapping]
+            # Sparse planning must include every retained row: a mixed default/edit
+            # timeline cannot be represented by the owner's original single table.
+            return PreparedRigidMotion(poses=poses, keep_mask=keep_mask, timestamps_us=timestamps_us)
+        edited = tracks_edit is not None
+        if not edited and source.cuboid_tracks.n_tracks == 0:
+            # Bypass calibration and SE3 conversion when there is no owner motion.
+            motion_tracks = source.cuboid_tracks
+            motion_data = (
+                motion_tracks.tracks_poses.data,
+                motion_tracks.tracks_timestamps_us,
+                motion_tracks.tracks_packinfo,
+                motion_tracks.cuboids_dims,
+                motion_tracks.max_positive_timestamp_gap_us,
+            )
+            poses = motion_data[0]
+            keep_mask = torch.zeros(0, dtype=torch.bool, device=poses.device)
+            timestamps_us = motion_data[1]
         else:
-            motion_data = source._get_calibrated_motion_data()
-        poses, keep_mask, timestamps_us = source._get_interpolated_poses(
-            rendering_data,
-            frustum_cull,
-            *motion_data,
-            is_training_batch,
-        )
+            motion_data = (
+                source._get_edited_motion_data(tracks_edit)
+                if tracks_edit is not None
+                else source._get_calibrated_motion_data()
+            )
+            poses, keep_mask, timestamps_us = source._get_interpolated_poses(
+                rendering_data,
+                frustum_cull,
+                *motion_data,
+                is_training_batch,
+                interpolate_static=edited and source.is_static,
+            )
         track_time_data = None
         if not source.is_static:
             track_time_data = source._segment_track_time_data(edited, motion_data[1], motion_data[2], motion_data[4])
@@ -2073,8 +2321,10 @@ class RigidGaussianModel(SHGaussianModel):
         new_cuboid_dims[tracks_edit.mapping] = tracks_edit.cuboid_tracks.cuboids_dims
         new_max_positive_timestamp_gap_us = torch.zeros_like(motion_tracks.max_positive_timestamp_gap_us)
         new_max_positive_timestamp_gap_us[tracks_edit.mapping] = tracks_edit.cuboid_tracks.max_positive_timestamp_gap_us
+        edited_poses = tracks_edit.cuboid_tracks.tracks_poses
+        # Empty SE3 batches have no vectors to transform; lietorch cannot reshape them.
         return (
-            tracks_edit.cuboid_tracks.tracks_poses.vec(),
+            edited_poses.data if edited_poses.data.numel() == 0 else edited_poses.vec(),
             tracks_edit.cuboid_tracks.tracks_timestamps_us,
             new_pack_info,
             new_cuboid_dims,
@@ -2086,7 +2336,16 @@ class RigidGaussianModel(SHGaussianModel):
     ) -> None:
         """Keep this layer's selected Gaussian rows independently of shared motion."""
         tracks_edit = unpack_optional(context.tracks_edit)
-        if tracks_edit.mapping.shape[0] == self.get_motion_source().cuboid_tracks.n_tracks:
+        # A legacy empty mapping leaves the whole owner untouched. An empty
+        # hide scope can still carry pose overrides, but needs no row filtering.
+        if tracks_edit.scope_mapping is None and tracks_edit.mapping.numel() == 0:
+            return
+        if tracks_edit.scope_mapping is not None and tracks_edit.scope_mapping.numel() == 0:
+            return
+        if (
+            tracks_edit.scope_mapping is None
+            and tracks_edit.mapping.shape[0] == self.get_motion_source().cuboid_tracks.n_tracks
+        ):
             return
         with ScopedTimer("RigidGaussianModel/edit_mapping"):
             gaussian_cuboid_ids = gaussian_nodes_parameters["gaussian_cuboid_ids"]
@@ -2095,6 +2354,9 @@ class RigidGaussianModel(SHGaussianModel):
                 dtype=torch.bool,
                 device=gaussian_cuboid_ids.device,
             )
+            if tracks_edit.scope_mapping is not None:
+                tracks_keep_mask.fill_(True)
+                tracks_keep_mask[tracks_edit.scope_mapping] = False
             tracks_keep_mask[tracks_edit.mapping] = True
             keep_mask = tracks_keep_mask[gaussian_cuboid_ids]
             all_indices = torch.arange(gaussian_cuboid_ids.shape[0], device=gaussian_cuboid_ids.device)
@@ -2130,12 +2392,14 @@ class RigidGaussianModel(SHGaussianModel):
         cuboid_dims: torch.Tensor,
         max_positive_timestamp_gap_us: torch.Tensor,
         is_training_batch: bool,
+        *,
+        interpolate_static: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         n_tracks = tracks_packinfo.shape[0]
 
-        # Static interpolation takes the first of two consecutive samples per
-        # owner track. Calibration or actor edits must preserve that track order.
-        if self.is_static:
+        # Static default interpolation takes the first of two samples per
+        # owner track; edited motion uses normal timestamp interpolation.
+        if self.is_static and not interpolate_static:
             expected_pose_count = 2 * n_tracks
             if tracks_poses.shape[0] != expected_pose_count:
                 raise ValueError(
@@ -2520,6 +2784,7 @@ class RigidGaussianModel(SHGaussianModel):
                 ]
             )
         )
+        self._edit_anchor_id_rows(mask, loaded_ply.features_albedo.shape[0])
         log.info(f"Completed replacement of track {track_id}")
         return True
 
@@ -2782,6 +3047,12 @@ class RigidGaussianModel(SHGaussianModel):
         if save_training_parameters:
             self.save_training_parameters()
 
+        # Insertion appends the asset's rows after every existing row.
+        n_existing = self.positions.shape[0]
+        self._edit_anchor_id_rows(
+            torch.ones(n_existing, dtype=torch.bool, device=self.positions.device),
+            prepared.positions.shape[0] - n_existing,
+        )
         self.cuboid_tracks = prepared.cuboid_tracks
         self.tracks_calib = prepared.tracks_calib
         self.time_embed = prepared.time_embed
@@ -2851,8 +3122,9 @@ class RigidGaussianModel(SHGaussianModel):
         first_save = len(self.overriden_parameters) == 0
         super().save_training_parameters()
         if first_save:
-            assert len(self.overriden_buffers) == 0, (
-                "overriden_buffers should be empty if overriden_parameters was empty"
+            # The base save has just stored its own per-Gaussian buffers (the anchor and unique ids).
+            assert "gaussian_cuboid_ids" not in self.overriden_buffers, (
+                "overriden_buffers should not hold the cuboid ids if overriden_parameters was empty"
             )
             self.overriden_buffers["gaussian_cuboid_ids"] = self.gaussian_cuboid_ids
             self.overriden_state["cuboid_tracks"] = self.cuboid_tracks

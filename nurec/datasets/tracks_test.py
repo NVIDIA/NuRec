@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2023-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-import contextlib
+import json
 
-from collections.abc import Iterator
+from unittest.mock import Mock, patch
 
 import lietorch as lt
 import numpy as np
@@ -14,9 +14,10 @@ from scipy.spatial.transform import Rotation
 
 from nurec.datasets.summary import DataSourceSummary
 from nurec.datasets.track_split import TrackSplitMetadata, TrackSplitResolver
-from nurec.datasets.tracks import CuboidTracks, TrackFlags, Tracks
-from nurec.utils.tests import CommonTestCase
-from nurec.utils.types import FrameConversion
+from nurec.datasets.tracks import CuboidTracks, TrackFlags, Tracks, _float32_matmul_input_dtype
+from nurec.utils.geometry import tquat_to_se3_matrix
+from nurec.utils.tests import CommonTestCase, float32_matmul_precision
+from nurec.utils.types import FrameConversion, PointCloud, TrackPointCloud
 
 
 def _make_cadence_test_tracks(device: torch.device) -> CuboidTracks:
@@ -155,14 +156,211 @@ def test_subset_from_mask_normalizes_tensor_indices_for_metadata() -> None:
     )
 
 
-@contextlib.contextmanager
-def _float32_matmul_precision(precision: str) -> Iterator[None]:
-    previous = torch.get_float32_matmul_precision()
-    torch.set_float32_matmul_precision(precision)
-    try:
-        yield
-    finally:
-        torch.set_float32_matmul_precision(previous)
+def test_datasource_summary_runtime_cache_is_not_serialized():
+    summary = DataSourceSummary(
+        datasource=None,
+        state=DataSourceSummary.State(
+            n_frames_per_camera=np.array([1], dtype=np.int32),
+            n_training_frames_per_camera=np.array([1], dtype=np.int32),
+            n_frames_per_lidar=np.array([1], dtype=np.int32),
+            sequence_tracks_all=None,
+            sequence_tracks_dynamic=None,
+            rig_trajectories=None,
+            xform_matrices=np.empty((0, 4), dtype=np.float32),
+            aabb_blb=np.zeros((1, 3), dtype=np.float32),
+            aabb_trf=np.ones((1, 3), dtype=np.float32),
+        ),
+    )
+    summary._track_point_cloud_cache[(None, None, 1.0, True, False, 1, "cuda")] = (
+        frozenset({"track"}),
+        [],
+    )
+
+    serialized = json.loads(summary.to_json())
+
+    assert "_track_point_cloud_cache" not in serialized
+
+
+def _make_cache_test_summary(datasource) -> DataSourceSummary:
+    return DataSourceSummary(
+        datasource=datasource,
+        state=DataSourceSummary.State(
+            n_frames_per_camera=np.array([1], dtype=np.int32),
+            n_training_frames_per_camera=np.array([1], dtype=np.int32),
+            n_frames_per_lidar=np.array([1], dtype=np.int32),
+            sequence_tracks_all=None,
+            sequence_tracks_dynamic=None,
+            rig_trajectories=None,
+            xform_matrices=np.empty((0, 4), dtype=np.float32),
+            aabb_blb=np.zeros((1, 3), dtype=np.float32),
+            aabb_trf=np.ones((1, 3), dtype=np.float32),
+        ),
+    )
+
+
+def _make_cache_test_tracks() -> CuboidTracks:
+    timestamps = np.array([10, 12], dtype=np.int64)
+    return CuboidTracks.Factory.from_numpy(
+        tracks_id=["mixed"],
+        tracks_poses=[np.repeat(np.eye(4, dtype=np.float32)[None], len(timestamps), axis=0)],
+        tracks_timestamps_us=[timestamps],
+        tracks_label_class=["mixed_label"],
+        tracks_flags=[TrackFlags.NONE],
+        cuboids_dims=[np.ones(3, dtype=np.float32)],
+        device=torch.device("cpu"),
+    )
+
+
+def _track_point_cloud(track_id: str, value: float) -> TrackPointCloud:
+    points = torch.full((1, 3), value, dtype=torch.float32)
+    return TrackPointCloud(
+        track_id=track_id,
+        point_cloud=PointCloud(xyz_start=points.clone(), xyz_end=points.clone()),
+    )
+
+
+def test_datasource_summary_track_cache_misses_after_geometry_change():
+    tracks = _make_cache_test_tracks()
+    datasource = Mock()
+    datasource.get_track_point_clouds.side_effect = lambda cuboid_tracks, **_kwargs: iter(
+        [
+            _track_point_cloud(track_id, float(datasource.get_track_point_clouds.call_count))
+            for track_id in cuboid_tracks.tracks_id
+        ]
+    )
+    summary = _make_cache_test_summary(datasource)
+
+    summary.cache_track_point_clouds(tracks, device=torch.device("cpu"))
+    assert datasource.get_track_point_clouds.call_count == 1
+    assert list(summary.get_track_point_clouds(tracks, device=torch.device("cpu")))[0].point_cloud.xyz_end[0, 0] == 1
+
+    tracks.cuboids_dims[0, 0] += 1
+    refreshed = list(summary.get_track_point_clouds(tracks, device=torch.device("cpu")))
+
+    assert datasource.get_track_point_clouds.call_count == 2
+    assert refreshed[0].point_cloud.xyz_end[0, 0] == 2
+
+
+def test_datasource_summary_track_cache_hits_for_reordered_subset():
+    timestamps = [
+        np.array([10, 11], dtype=np.int64),
+        np.array([12, 13], dtype=np.int64),
+        np.array([14, 15], dtype=np.int64),
+    ]
+    tracks = CuboidTracks.Factory.from_numpy(
+        tracks_id=["a", "b", "c"],
+        tracks_poses=[
+            np.repeat(np.eye(4, dtype=np.float32)[None], len(track_timestamps), axis=0)
+            for track_timestamps in timestamps
+        ],
+        tracks_timestamps_us=timestamps,
+        tracks_label_class=["a", "b", "c"],
+        tracks_flags=[TrackFlags.NONE, TrackFlags.NONE, TrackFlags.NONE],
+        cuboids_dims=[np.full(3, float(index + 1), dtype=np.float32) for index in range(len(timestamps))],
+        device=torch.device("cpu"),
+    )
+    datasource = Mock()
+    datasource.get_track_point_clouds.side_effect = lambda cuboid_tracks, **_kwargs: iter(
+        [_track_point_cloud(track_id, float(index)) for index, track_id in enumerate(cuboid_tracks.tracks_id)]
+    )
+    summary = _make_cache_test_summary(datasource)
+    summary.cache_track_point_clouds(tracks, device=torch.device("cpu"))
+
+    # Rebuild rather than subset: subsetting CPU tracks goes through a CUDA kernel.
+    reordered = CuboidTracks.Factory.from_numpy(
+        tracks_id=["c", "a"],
+        tracks_poses=[
+            np.repeat(np.eye(4, dtype=np.float32)[None], 2, axis=0),
+            np.repeat(np.eye(4, dtype=np.float32)[None], 2, axis=0),
+        ],
+        tracks_timestamps_us=[timestamps[2], timestamps[0]],
+        tracks_label_class=["c", "a"],
+        tracks_flags=[TrackFlags.NONE, TrackFlags.NONE],
+        cuboids_dims=[np.full(3, 3.0, dtype=np.float32), np.full(3, 1.0, dtype=np.float32)],
+        device=torch.device("cpu"),
+    )
+    loaded = list(summary.get_track_point_clouds(reordered, device=torch.device("cpu")))
+
+    assert datasource.get_track_point_clouds.call_count == 1
+    assert [cloud.track_id for cloud in loaded] == ["a", "c"]
+    assert loaded[0].point_cloud.xyz_end[0, 0] == 0
+    assert loaded[1].point_cloud.xyz_end[0, 0] == 2
+
+
+def test_track_point_cloud_cache_is_not_part_of_summary_equality():
+    assert DataSourceSummary.__dataclass_fields__["_track_point_cloud_cache"].compare is False
+
+
+def test_datasource_summary_track_cache_returns_mutation_isolated_clones():
+    tracks = _make_cache_test_tracks()
+    datasource = Mock()
+    datasource.get_track_point_clouds.return_value = iter([_track_point_cloud("mixed", 1.0)])
+    summary = _make_cache_test_summary(datasource)
+    summary.cache_track_point_clouds(tracks, device=torch.device("cpu"))
+
+    first = list(summary.get_track_point_clouds(tracks, device=torch.device("cpu")))
+    first[0].point_cloud.xyz_end.fill_(99)
+    second = list(summary.get_track_point_clouds(tracks, device=torch.device("cpu")))
+
+    torch.testing.assert_close(second[0].point_cloud.xyz_end, torch.ones((1, 3)))
+    assert first[0].point_cloud.xyz_end.data_ptr() != second[0].point_cloud.xyz_end.data_ptr()
+
+
+def test_datasource_summary_track_cache_miss_avoids_fingerprinting():
+    tracks = _make_cache_test_tracks()
+    datasource = Mock()
+    datasource.get_track_point_clouds.return_value = iter([_track_point_cloud("mixed", 1.0)])
+    summary = _make_cache_test_summary(datasource)
+
+    with patch.object(summary, "_track_fingerprints", side_effect=AssertionError("unexpected fingerprint")):
+        result = list(summary.get_track_point_clouds(tracks, device=torch.device("cpu")))
+
+    assert len(result) == 1
+    datasource.get_track_point_clouds.assert_called_once()
+
+
+def test_deserialized_datasource_summary_does_not_resolve_default_cuda_device():
+    tracks = _make_cache_test_tracks()
+    summary = _make_cache_test_summary(datasource=None)
+
+    with patch("torch.cuda.current_device", side_effect=AssertionError("unexpected CUDA access")):
+        result = summary.get_track_point_clouds(tracks)
+
+    assert result is None
+
+
+def test_datasource_summary_track_cache_supports_scoped_read_only_borrow():
+    tracks = _make_cache_test_tracks()
+    datasource = Mock()
+    datasource.get_track_point_clouds.return_value = iter([_track_point_cloud("mixed", 1.0)])
+    summary = _make_cache_test_summary(datasource)
+    summary.cache_track_point_clouds(tracks, device=torch.device("cpu"))
+
+    cache_entry = next(iter(summary._track_point_cloud_cache.values()))
+    borrowed = list(
+        summary.get_track_point_clouds(
+            tracks,
+            device=torch.device("cpu"),
+            borrow_cached=True,
+        )
+    )
+
+    assert borrowed[0].point_cloud.xyz_end.data_ptr() == cache_entry.point_clouds[0].point_cloud.xyz_end.data_ptr()
+
+
+def test_datasource_summary_track_cache_canonicalizes_unindexed_cuda_device():
+    tracks = _make_cache_test_tracks()
+    datasource = Mock()
+    datasource.get_track_point_clouds.side_effect = lambda *_args, **_kwargs: iter([_track_point_cloud("mixed", 1.0)])
+    summary = _make_cache_test_summary(datasource)
+
+    with patch("torch.cuda.current_device", side_effect=[2, 3]):
+        summary.cache_track_point_clouds(tracks, device=torch.device("cuda"))
+        list(summary.get_track_point_clouds(tracks, device=torch.device("cuda")))
+
+    assert datasource.get_track_point_clouds.call_count == 2
+    assert datasource.get_track_point_clouds.call_args_list[0].kwargs["device"] == torch.device("cuda:2")
+    assert datasource.get_track_point_clouds.call_args_list[1].kwargs["device"] == torch.device("cuda:3")
 
 
 def _make_world_scale_tracks(device: torch.device) -> tuple[CuboidTracks, np.ndarray]:
@@ -214,7 +412,7 @@ def test_frame_conversion_keeps_pose_precision_under_tf32() -> None:
         target_axis=[1, 2, 0],
     )
 
-    with _float32_matmul_precision("medium"):
+    with float32_matmul_precision("medium"):
         transformed = CuboidTracks.Ops.transform_with_frame_conversion(tracks, conversion, None)
 
     T, S = conversion.get_transformation_matrices()
@@ -234,11 +432,156 @@ def test_local_to_common_transform_keeps_pose_precision_under_tf32() -> None:
     T_local_np[:3, :3] = Rotation.from_euler("xyz", [20.0, -35.0, 50.0], degrees=True).as_matrix()
     T_local_np[:3, 3] = np.array([250.0, -180.0, 30.0], dtype=np.float32)
 
-    with _float32_matmul_precision("medium"):
+    with float32_matmul_precision("medium"):
         transformed = CuboidTracks.Ops.transform_with_frame_conversion(tracks, None, T_local_np)
 
     reference = T_local_np.astype(np.float64) @ matrices.astype(np.float64)
     _assert_poses_match(transformed, reference)
+
+
+def _random_cuboid_tracks(
+    n_tracks: int, poses_per_track: int, center_range: float, rng: np.random.Generator, device: torch.device
+) -> CuboidTracks:
+    n_poses = n_tracks * poses_per_track
+    matrices = np.repeat(np.eye(4, dtype=np.float32)[None], n_poses, axis=0)
+    matrices[:, :3, :3] = Rotation.random(n_poses, rng=rng).as_matrix()
+    matrices[:, :3, 3] = rng.uniform(-center_range, center_range, size=(n_poses, 3))
+    return CuboidTracks.Factory.from_numpy(
+        tracks_id=[f"track_{track_idx}" for track_idx in range(n_tracks)],
+        tracks_poses=list(matrices.reshape(n_tracks, poses_per_track, 4, 4)),
+        tracks_timestamps_us=[np.arange(poses_per_track, dtype=np.int64)] * n_tracks,
+        tracks_label_class=["vehicle"] * n_tracks,
+        tracks_flags=[TrackFlags.NONE] * n_tracks,
+        cuboids_dims=list(rng.uniform(0.05, 3.05, size=(n_tracks, 3)).astype(np.float32)),
+        device=device,
+    )
+
+
+def _keeps_points(points: torch.Tensor, poses: torch.Tensor, dims: torch.Tensor) -> list[bool]:
+    # The exact inside test of the track point cloud loaders, one pose at a time.
+    return [
+        bool(CuboidTracks.local_points_inside_cuboid(CuboidTracks.points_to_cuboid_frame(points, pose), dim).any())
+        for pose, dim in zip(poses, dims)
+    ]
+
+
+def _truncate_to_tf32(values: torch.Tensor) -> torch.Tensor:
+    # TF32 keeps 10 of float32's 23 mantissa bits, and truncating them is the worst case of its rounding.
+    return (values.contiguous().view(torch.int32) & ~0x1FFF).view(torch.float32)
+
+
+@pytest.mark.parametrize("precision", ["highest", "medium"])
+@pytest.mark.parametrize("device", [torch.device("cpu"), torch.device("cuda")])
+def test_poses_with_points_flags_every_pose_that_keeps_a_corner_point(device: torch.device, precision: str) -> None:
+    rng = np.random.default_rng(11)
+    count, dims_scale = 512, 1.25
+    # Centers near the origin keep float32 steps small next to the cuboid, so rounding decides some points.
+    # Tracks need two poses, the test uses the first one of each.
+    tracks = _random_cuboid_tracks(count, 2, 1.0, rng, device)
+    pose_idxs = torch.arange(0, 2 * count, 2, device=device)
+    poses = tquat_to_se3_matrix(tracks.tracks_poses.data[pose_idxs], unbatch=False)
+    rotations, centers = poses[:, :3, :3].double().cpu(), poses[:, :3, 3].double().cpu()
+    dims = tracks.cuboids_dims * dims_scale
+    half_extents = dims.double().cpu() / 2
+    # Each cuboid gets the corner that reaches farthest along a random world axis, which lies on its unpadded box.
+    axis = torch.from_numpy(rng.integers(0, 3, count))
+    side = torch.from_numpy(rng.choice([-1.0, 1.0], size=(count, 1)))
+    corner = side * rotations[torch.arange(count), axis].sign() * half_extents
+    points = (centers + (rotations @ corner[..., None]).squeeze(-1)).float()
+    # Each coordinate then moves by up to two float32 steps, so some kept points end up just past the unpadded box.
+    steps = torch.from_numpy(rng.integers(-2, 3, points.shape))
+    for _ in range(2):
+        points = torch.where(steps > 0, torch.nextafter(points, torch.full_like(points, torch.inf)), points)
+        points = torch.where(steps < 0, torch.nextafter(points, torch.full_like(points, -torch.inf)), points)
+        steps = steps - steps.sign()
+    unpadded = (rotations.abs() * half_extents[:, None, :]).sum(-1)
+    past_unpadded = ((points.double() - centers).abs() > unpadded).any(-1).tolist()
+    points = points.to(device)
+
+    # Far points pad each cloud to 4096, a size at which an H100 runs the exact test's matmul in TF32 under "medium".
+    far_points = torch.full((4095, 3), 1e3, device=device)
+
+    with float32_matmul_precision(precision):
+        clouds = [torch.cat([points[i : i + 1], far_points]) for i in range(count)]
+        kept = [_keeps_points(clouds[i], poses[i : i + 1], dims[i : i + 1])[0] for i in range(count)]
+        flagged = [
+            bool(tracks.poses_with_points(clouds[i], pose_idxs[i : i + 1], dims_scale=dims_scale)[0])
+            for i in range(count)
+        ]
+
+    # Some kept points lie past the unpadded box, so only the padding keeps their poses flagged.
+    assert any(k and past for k, past in zip(kept, past_unpadded))
+    missed = [i for i in range(count) if kept[i] and not flagged[i]]
+    assert not missed, f"poses {missed} keep their corner point but were not flagged"
+
+
+def test_rounding_padding_covers_the_exact_test_with_tf32_inputs() -> None:
+    rng = np.random.default_rng(5)
+    count = 4096
+    # Tracks need two poses, the test uses the first one of each.
+    tracks = _random_cuboid_tracks(count, 2, 50.0, rng, torch.device("cpu"))
+    pose_idxs = torch.arange(0, 2 * count, 2)
+    poses = tquat_to_se3_matrix(tracks.tracks_poses.data[pose_idxs], unbatch=False)
+    rotations, centers = poses[:, :3, :3], poses[:, :3, 3]
+    half_extents = tracks.cuboids_dims / 2
+    # Corners pushed out by up to 0.3% along each local axis, about as far as TF32 inputs move the exact test.
+    signs = torch.from_numpy(rng.choice([-1.0, 1.0], size=(count, 3)))
+    push = 1 + torch.from_numpy(rng.uniform(0.0, 3e-3, size=(count, 3)))
+    local = signs * half_extents.double() * push
+    points = (centers.double() + (rotations.double() @ local[..., None]).squeeze(-1)).float()
+    # The exact test with both matmul inputs truncated to TF32, which the GPU may do under "high" or "medium".
+    deltas = _truncate_to_tf32(points - centers).double()
+    local_tf32 = (_truncate_to_tf32(rotations).double().transpose(1, 2) @ deltas[..., None]).squeeze(-1)
+    kept = (local_tf32.abs() < half_extents.double()).all(-1)
+
+    def missed(matmul_input_dtype: torch.dtype) -> int:
+        padding_m = CuboidTracks.rounding_padding_m(half_extents, matmul_input_dtype)
+        aabbs = tracks.pose_aabbs(pose_idxs, padding_m=padding_m)
+        inside = ((points >= aabbs.blb) & (points <= aabbs.trf)).all(-1)
+        return int((kept & ~inside).sum())
+
+    with float32_matmul_precision("medium"):
+        cuda_matmul_input_dtype = _float32_matmul_input_dtype(torch.device("cuda"))
+    # Padding sized for float32 inputs misses points the TF32 exact test keeps, padding sized for TF32 misses none.
+    assert missed(torch.float32) > 0
+    assert missed(cuda_matmul_input_dtype) == 0
+
+    # poses_with_points must pick that wider padding itself. Only the poses float32 padding would drop decide this.
+    float32_aabbs = tracks.pose_aabbs(pose_idxs, padding_m=CuboidTracks.rounding_padding_m(half_extents))
+    float32_inside = ((points >= float32_aabbs.blb) & (points <= float32_aabbs.trf)).all(-1)
+    deciding = (kept & ~float32_inside).nonzero().squeeze(-1).tolist()
+    assert deciding
+    with float32_matmul_precision("medium"):
+        flagged = [bool(tracks.poses_with_points(points[i : i + 1], pose_idxs[i : i + 1])[0]) for i in deciding]
+    assert all(flagged), f"{flagged.count(False)} of {len(deciding)} kept poses were not flagged under medium"
+
+
+@pytest.mark.parametrize("device", [torch.device("cpu"), torch.device("cuda")])
+def test_poses_with_points_flags_exactly_the_poses_holding_points(device: torch.device) -> None:
+    rng = np.random.default_rng(7)
+    n_tracks, poses_per_track, dims_scale = 20, 4, 1.2
+    n_poses = n_tracks * poses_per_track
+    tracks = _random_cuboid_tracks(n_tracks, poses_per_track, 200.0, rng, device)
+    poses = tquat_to_se3_matrix(tracks.tracks_poses.data, unbatch=False)
+    dims = tracks.cuboids_dims.repeat_interleave(poses_per_track, 0) * dims_scale
+    # Every other pose holds points well inside, the far scatter and a NaN point touch no cuboid.
+    holding = torch.arange(0, n_poses, 2, device=device)
+    local = torch.from_numpy(rng.uniform(-0.8, 0.8, size=(len(holding), 4, 3))).float().to(device)
+    inside = (poses[holding, None, :3, :3] @ (local * dims[holding, None] / 2)[..., None]).squeeze(-1)
+    inside = inside + poses[holding, None, :3, 3]
+    scatter = torch.from_numpy(rng.uniform(1000.0, 3000.0, size=(400, 3))).float().to(device)
+    nan_point = torch.tensor([[float("nan"), 0.0, 0.0]], device=device)
+    # Scatter comes before and after the inside points, so chunked passes must keep hits from earlier chunks.
+    points = torch.cat([scatter[:200], inside.reshape(-1, 3), nan_point, scatter[200:]])
+    # A shuffled subset of the poses, spanning several poses per track, so flags follow pose_idxs order.
+    pose_idxs = torch.from_numpy(rng.permutation(n_poses)[: n_poses - 7]).to(device)
+    expected = [pose_idx % 2 == 0 for pose_idx in pose_idxs.tolist()]
+
+    assert _keeps_points(points, poses[pose_idxs], dims[pose_idxs]) == expected
+    assert tracks.poses_with_points(points, pose_idxs, dims_scale=dims_scale).tolist() == expected
+    assert tracks.poses_with_points(points, pose_idxs, dims_scale=dims_scale, chunk_size=1).tolist() == expected
+    assert tracks.poses_with_points(points[:0], pose_idxs, dims_scale=dims_scale).tolist() == [False] * len(pose_idxs)
+    assert tracks.poses_with_points(points, pose_idxs[:0], dims_scale=dims_scale).tolist() == []
 
 
 def test_clone_override_replaces_poses_and_clones_every_other_field() -> None:

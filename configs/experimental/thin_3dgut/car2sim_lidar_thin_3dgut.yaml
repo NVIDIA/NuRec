@@ -1,0 +1,39 @@
+# @package _global_
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Development: bazel run --override_module=gsplat=/path/to/gsplat //:run -- ...
+# Thin 3DGUT + self-consistency of expected ray distance and canonical-z normals.
+# No GT normal labels required. Distortion is deliberately not included.
+defaults:
+  - /apps/prod/Hyperion-8.1/car2sim_lidar
+  - _self_
+
+resume: null
+
+model:
+  renderer:
+    thin_3dgut:
+      enabled: true
+      thickness_ratio: 0.01
+      min_thickness: 1.0e-6
+      layer_names: [dynamic_rigids]
+    distance_mode_camera: expected  # DN needs opacity-normalized camera distance only.
+    distance_mode_lidar: auto  # Preserve the base LiDAR estimator independently of DN.
+    use_rays: true
+    outputs:
+      camera:
+        enable_distance: true
+        enable_normals: true
+
+loss:
+  depth_normal_consistency:
+    fn: normal_cosine
+    reduce:
+      name: mean
+    lambda_: 0.01
+    start_step: 7000
+    depth_normal_min_opacity: 0.5
+    depth_normal_max_relative_depth_jump: 0.1
+    depth_normal_detach_depth: false
+    semantic_classes: [car, truck]

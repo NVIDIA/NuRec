@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import unittest
+import warnings
 
 from collections.abc import Mapping
 from types import SimpleNamespace
@@ -17,6 +18,7 @@ from omegaconf import DictConfig
 from pydantic import TypeAdapter
 
 from nurec.config.model import MCMCStrategyConfig, TamingGSMCMCStrategyConfig
+from nurec.models.gaussians.construction_barriers_model import ConstructionBarriersGaussianModel
 from nurec.models.gaussians.gaussians_model import BaseGaussianModel, RigidGaussianModel
 from nurec.models.gaussians.strategies.base import BaseGaussianStrategy
 from nurec.models.gaussians.strategies.gsplat_mcmc_adapter import add_gaussians as gsplat_add_gaussians
@@ -170,6 +172,40 @@ class TestMCMCStrategy(unittest.TestCase):
             init_from_datasource=False,
             gaussians_nodes=nodes or TypedModuleDict(),
         )
+
+    def test_gsplat_history_rebinds_after_publication_and_checkpoint(self) -> None:
+        from gsplat.strategy import MCMCStrategy as GsplatMCMCStrategy
+        from gsplat.strategy import update
+
+        config = make_gaussian_cfg()
+        config.relocate.max_invisible_steps = 2
+        node = _StrategyNode(torch.ones(3))
+        nodes: TypedModuleDict = TypedModuleDict(cast(Any, {"layer": node}))
+        with patch("gsplat.has_reloc", return_value=True):
+            host = self._make_strategy(config, nodes)
+            restored = self._make_strategy(config, nodes)
+        algorithm = GsplatMCMCStrategy(max_invisible_steps=2)
+        state = host._gsplat_state("layer", node)
+        update(algorithm, {"means": node.positions}, state, {"prepared_visibility": torch.tensor([False, True, False])})
+        torch.testing.assert_close(host.invisible_steps["layer"], torch.tensor([1, 0, 1], dtype=torch.int32))
+        # Publish the history produced by a row update, then reload through the
+        # existing lazy checkpoint registry, retaining its historical key.
+        state["invisible_steps"] = state["invisible_steps"][torch.tensor([2, 0, 1])]
+        host._publish_gsplat_history("layer", state)
+        self.assertTrue(BaseGaussianModel.is_sharded(host.invisible_steps["layer"]))
+        checkpoint = host.state_dict()
+        self.assertIn("invisible_steps.layer", checkpoint)
+        restored.load_state_dict(checkpoint, strict=True)
+        resumed_state = restored._gsplat_state("layer", node)
+        update(
+            algorithm,
+            {"means": node.positions},
+            resumed_state,
+            {"prepared_visibility": torch.tensor([False, True, False])},
+        )
+        torch.testing.assert_close(restored.invisible_steps["layer"], torch.tensor([2, 0, 1], dtype=torch.int32))
+        torch.testing.assert_close(host.invisible_steps["layer"], torch.tensor([1, 1, 0], dtype=torch.int32))
+        self.assertIs(resumed_state["binoms"], restored.binoms)
 
     def test_concrete_strategy_registration_uses_sibling_classes(self) -> None:
         self.assertIs(BaseGaussianStrategy.GAUSSIAN_STRATEGY_VARIANTS["mcmc"], MCMCStrategy)
@@ -508,7 +544,7 @@ class TestMCMCStrategy(unittest.TestCase):
             patch.object(strategy, "_taminggs_source_weights", return_value={"background": before}) as scores,
             patch.object(strategy, "_relocate_pool", side_effect=relocate) as relocation,
             patch.object(strategy, "_add_to_pool") as addition,
-            patch.object(strategy, "perturb_gaussians"),
+            patch.object(strategy, "perturb_layers"),
         ):
             strategy._update_step_train_batch_end_impl(0, 2, cast(Any, None), None, nodes)
         self.assertEqual(relocation.call_count, 2)
@@ -1550,7 +1586,7 @@ class TestMCMCStrategy(unittest.TestCase):
         with (
             patch.object(strategy, "relocate_gaussians", side_effect=replace_parameters) as relocate,
             patch.object(strategy, "add_new_gaussians", side_effect=inspect_addition) as add,
-            patch.object(strategy, "perturb_gaussians"),
+            patch.object(strategy, "perturb_layers"),
         ):
             strategy._update_step_train_batch_end_impl(0, 2, cast(Any, None), None, nodes)
 
@@ -1578,15 +1614,24 @@ class TestMCMCStrategy(unittest.TestCase):
 
         torch.testing.assert_close(protected, dead_mask)
 
-    def test_position_anchor_clamp_limits_absolute_displacement(self) -> None:
+    def test_position_anchor_clamp_binds_model_buffers_and_offset(self) -> None:
+        from gsplat.strategy.ops import clamp_position_offset
+
         node = SimpleNamespace(
             positions=torch.nn.Parameter(torch.tensor([[2.0, 0.0, 0.0], [0.1, 0.0, 0.0]])),
             mcmc_position_anchor=torch.zeros((2, 3)),
         )
-
-        MCMCStrategy._clamp_position_offset(cast(Any, node), max_offset_m=0.5)
-
-        torch.testing.assert_close(node.positions, torch.tensor([[0.5, 0.0, 0.0], [0.1, 0.0, 0.0]]))
+        parameter = node.positions
+        with patch(
+            "nurec.models.gaussians.strategies.mcmc.clamp_position_offset",
+            wraps=clamp_position_offset,
+        ) as clamp:
+            MCMCStrategy._clamp_position_offset(cast(Any, node), max_offset_m=0.5)
+        clamp.assert_called_once()
+        self.assertIs(clamp.call_args.args[0], parameter)
+        self.assertIs(clamp.call_args.args[1], node.mcmc_position_anchor)
+        self.assertAlmostEqual(clamp.call_args.args[2], 0.5)
+        self.assertIs(node.positions, parameter)
 
     def test_lazy_position_anchor_survives_setup_and_materializes_from_checkpoint(self) -> None:
         config = make_gaussian_cfg()
@@ -1659,6 +1704,27 @@ class TestMCMCStrategy(unittest.TestCase):
         clamp.assert_not_called()
         torch.testing.assert_close(node.positions, positions_before)
 
+    def test_batch_end_perturbs_only_layers_outside_the_exclusion_list(self) -> None:
+        config = make_gaussian_cfg()
+        config.exclude_layer_ids = ["road"]
+        config.relocate.update({"start_iteration": 100, "end_iteration": 200, "frequency": 100})
+        config.add.update({"start_iteration": 100, "end_iteration": 200, "frequency": 100})
+        config.perturb.update({"start_iteration": 0, "end_iteration": 12, "frequency": 1})
+        nodes: TypedModuleDict = TypedModuleDict(
+            cast(Any, {name: _StrategyNode(torch.ones(1)) for name in ("background", "road", "dynamic")})
+        )
+        with patch("gsplat.has_reloc", return_value=True):
+            strategy = self._make_strategy(config, nodes)
+
+        with patch.object(strategy, "perturb_layers") as perturb:
+            strategy.update_step_train_batch_end(0, 1, cast(Any, None), None, nodes)
+
+        perturb.assert_called_once()
+        layers = perturb.call_args.args[0]
+        self.assertEqual([layer_id for layer_id, _ in layers], ["background", "dynamic"])
+        self.assertIs(layers[0][1], nodes["background"])
+        self.assertIs(layers[1][1], nodes["dynamic"])
+
     def test_topology_mutation_schedule_matches_batch_end_gates(self) -> None:
         config = make_gaussian_cfg()
         config.relocate.update({"start_iteration": 2, "end_iteration": 12, "frequency": 2})
@@ -1691,7 +1757,7 @@ class TestMCMCStrategy(unittest.TestCase):
                 "add_new_gaussians",
                 side_effect=lambda *_args, **_kwargs: operation_order.append("add"),
             ) as add,
-            patch.object(strategy, "perturb_gaussians") as perturb,
+            patch.object(strategy, "perturb_layers") as perturb,
         ):
             for step, expected in expected_operations.items():
                 with self.subTest(step=step):
@@ -1946,13 +2012,14 @@ class TestMCMCStrategy(unittest.TestCase):
         with (
             patch("nurec.models.gaussians.strategies.mcmc.gsplat_relocate_gaussians", side_effect=relocate),
             patch("nurec.models.gaussians.strategies.mcmc.gsplat_add_gaussians", side_effect=add),
-            patch.object(strategy, "perturb_gaussians") as perturb,
+            patch.object(strategy, "perturb_layers") as perturb,
         ):
             strategy.update_step_train_batch_end(1, 1, cast(Any, None), None, nodes)
 
         self.assertEqual(len(selected_calls), 2)
         self.assertIsNot(selected_calls[0], selected_calls[1])
-        self.assertEqual([call.args[0] for call in perturb.call_args_list], ["first", "second"])
+        perturb.assert_called_once()
+        self.assertEqual([layer_id for layer_id, _ in perturb.call_args.args[0]], ["first", "second"])
 
     def test_enabled_visibility_materializes_on_load(self):
         config = make_gaussian_cfg()
@@ -1977,7 +2044,9 @@ class TestMCMCStrategy(unittest.TestCase):
         )
         torch.testing.assert_close(strategy.invisible_steps["background"], expected)
 
-    def _make_visibility_strategy(self, counts, device):
+    def _make_visibility_strategy(
+        self, counts: dict[str, int | None], device: str = "cpu", *, initialize_buffers: bool = True
+    ):
         class _VisibilityNode(torch.nn.Module):
             def __init__(self, count):
                 super().__init__()
@@ -1991,8 +2060,8 @@ class TestMCMCStrategy(unittest.TestCase):
                 return self.positions.shape[0]
 
         config = make_gaussian_cfg()
-        config.relocate.max_invisible_steps = 3
-        nodes = TypedModuleDict(
+        config.relocate.max_invisible_steps = 10
+        nodes: TypedModuleDict = TypedModuleDict(
             cast(
                 Any, {name: _LazyNode() if count is None else _VisibilityNode(count) for name, count in counts.items()}
             )
@@ -2003,26 +2072,29 @@ class TestMCMCStrategy(unittest.TestCase):
             init_from_datasource=False,
             gaussians_nodes=nodes,
         )
+        if initialize_buffers:
+            strategy.maybe_initialize_buffers(nodes)
         return strategy, nodes
+
+    @staticmethod
+    def _run_visibility_step(strategy: MCMCStrategy, nodes: TypedModuleDict, *samples: torch.Tensor) -> None:
+        strategy.on_train_step_start()
+        for visibility in samples:
+            strategy.on_train_sample_start()
+            strategy.mark_visible(visibility=visibility, gaussians_nodes=nodes)
+        strategy.update_visibility_counters(nodes)
 
     def test_visibility_transition_preserves_nurec_layer_order_and_deduplication(self):
         devices = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
         for device in devices:
             with self.subTest(device=device):
                 strategy, nodes = self._make_visibility_strategy({"first": 2, "second": 1}, device)
-                strategy.maybe_initialize_buffers(nodes)
-                first_results = object()
-                strategy.update_visibility_counters(
-                    results=first_results,
-                    visibility=torch.tensor([1.0, 0.0, 0.0], device=device),
-                    gaussians_nodes=nodes,
-                )
-                strategy.update_visibility_counters(
-                    results=first_results, visibility=torch.zeros(3, device=device), gaussians_nodes=nodes
-                )
-                strategy.update_visibility_counters(
-                    results=object(), visibility=torch.tensor([0.0, 1.0, 1.0], device=device), gaussians_nodes=nodes
-                )
+                strategy.on_train_step_start()
+                strategy.on_train_sample_start()
+                strategy.mark_visible(visibility=torch.tensor([1.0, 0.0, 0.0], device=device), gaussians_nodes=nodes)
+                strategy.mark_visible(visibility=torch.zeros(3, device=device), gaussians_nodes=nodes)
+                strategy.update_visibility_counters(nodes)
+                self._run_visibility_step(strategy, nodes, torch.tensor([0.0, 1.0, 1.0], device=device))
                 torch.testing.assert_close(
                     strategy.invisible_steps["first"], torch.tensor([1, 0], dtype=torch.int32, device=device)
                 )
@@ -2036,11 +2108,9 @@ class TestMCMCStrategy(unittest.TestCase):
             for skipped in (0, None):
                 with self.subTest(device=device, skipped=skipped):
                     strategy, nodes = self._make_visibility_strategy(
-                        {"first": 2, "skipped": skipped, "second": 1}, device
+                        {"first": 2, "skipped": skipped, "second": 1}, device, initialize_buffers=False
                     )
-                    strategy.update_visibility_counters(
-                        results=object(), visibility=torch.tensor([0.0, 1.0, 0.0], device=device), gaussians_nodes=nodes
-                    )
+                    self._run_visibility_step(strategy, nodes, torch.tensor([0.0, 1.0, 0.0], device=device))
                     torch.testing.assert_close(
                         strategy.invisible_steps["first"], torch.tensor([1, 0], dtype=torch.int32, device=device)
                     )
@@ -2054,12 +2124,9 @@ class TestMCMCStrategy(unittest.TestCase):
         for device in devices:
             with self.subTest(device=device):
                 strategy, nodes = self._make_visibility_strategy({"first": 2, "second": 1}, device)
-                strategy.maybe_initialize_buffers(nodes)
                 strategy.invisible_steps["second"].fill_(2)
                 with self.assertLogs("nurec.models.gaussians.strategies.mcmc", level="WARNING"):
-                    strategy.update_visibility_counters(
-                        results=object(), visibility=torch.tensor([0.0, 1.0], device=device), gaussians_nodes=nodes
-                    )
+                    self._run_visibility_step(strategy, nodes, torch.tensor([0.0, 1.0], device=device))
                 torch.testing.assert_close(
                     strategy.invisible_steps["first"], torch.tensor([1, 0], dtype=torch.int32, device=device)
                 )
@@ -2098,11 +2165,13 @@ class TestMCMCStrategy(unittest.TestCase):
             visibility=torch.tensor([1.0, 0.0, 0.0]),
             gaussians_nodes=nodes,
         )
+        strategy.update_visibility_counters(nodes)
         strategy.on_train_step_start()
         strategy.update_prepared_visibility(
             visibility=torch.tensor([0.0, 1.0, 0.0]),
             gaussians_nodes=nodes,
         )
+        strategy.update_visibility_counters(nodes)
 
         torch.testing.assert_close(
             strategy.invisible_steps["background"],
@@ -2126,6 +2195,7 @@ class TestMCMCStrategy(unittest.TestCase):
                 visibility=torch.tensor([1.0, 0.0, 1.0]),
                 gaussians_nodes=nodes,
             )
+        strategy.update_visibility_counters(nodes)
 
         torch.testing.assert_close(
             strategy.invisible_steps["background"],
@@ -2153,6 +2223,7 @@ class TestMCMCStrategy(unittest.TestCase):
                 strategy.update_prepared_visibility(visibility=torch.zeros(size), gaussians_nodes=nodes)
             torch.testing.assert_close(strategy.invisible_steps["first"], torch.zeros(2, dtype=torch.int32))
             torch.testing.assert_close(strategy.invisible_steps["second"], torch.zeros(1, dtype=torch.int32))
+        self.assertEqual(strategy._seen_this_step, {})
 
     def test_taminggs_prepared_visibility_survives_permutation_and_checkpoint_round_trip(self) -> None:
         config = make_gaussian_cfg("taminggs_mcmc")
@@ -2164,9 +2235,13 @@ class TestMCMCStrategy(unittest.TestCase):
         strategy.frozen = True
         strategy.on_train_step_start()
         strategy.update_prepared_visibility(visibility=torch.tensor([1.0, 0.0, 0.0]), gaussians_nodes=nodes)
+        # Pending until batch end: the counters have not moved yet.
+        torch.testing.assert_close(strategy.invisible_steps["background"], torch.tensor([4, 5, 6], dtype=torch.int32))
         order = torch.tensor([2, 0, 1])
         strategy.permute_gaussian_rows({"background": order})
+        # The pending mask followed the rows; the frozen strategy's batch end still applies it, once.
         expected = torch.tensor([7, 0, 6], dtype=torch.int32)
+        strategy.update_step_train_batch_end(0, 0, cast(Any, None), None, nodes)
         torch.testing.assert_close(strategy.invisible_steps["background"], expected)
         strategy.update_step_train_batch_end(0, 0, cast(Any, None), None, nodes)
         torch.testing.assert_close(strategy.invisible_steps["background"], expected)
@@ -2174,7 +2249,9 @@ class TestMCMCStrategy(unittest.TestCase):
         restored.maybe_initialize_buffers(nodes)
         restored.load_state_dict(strategy.state_dict())
         torch.testing.assert_close(restored.invisible_steps["background"], expected)
+        restored.on_train_step_start()
         restored.update_prepared_visibility(visibility=torch.tensor([0.0, 1.0, 0.0]), gaussians_nodes=nodes)
+        restored.update_visibility_counters(nodes)
         torch.testing.assert_close(restored.invisible_steps["background"], torch.tensor([8, 0, 7], dtype=torch.int32))
 
     def test_strict_checkpoint_requires_enabled_visibility_counters(self):
@@ -2208,41 +2285,306 @@ class TestMCMCStrategy(unittest.TestCase):
         self.assertTrue(strategy._should_track_visibility())
         self.assertEqual(strategy._visibility_counter_cap(), 2**30)
 
-    def test_visibility_guard_advances_on_a_reused_id_in_the_next_step(self):
-        """A render result whose Python id equals the previous step's (CPython reuses a freed object's address) is a
-        new render once the next training step has started: the counters advance. This holds while the strategy is
-        frozen too (controller distillation freezes it), whose batch end returns early. A repeated call within one step
-        (the scale and the density loss both update the counters) stays deduplicated, and a new id within the step
-        advances, as before."""
-        for frozen in (False, True):
-            with self.subTest(frozen=frozen):
-                strategy, nodes = self._make_visibility_strategy({"first": 2, "second": 1}, "cpu")
-                strategy.maybe_initialize_buffers(nodes)
-                strategy.frozen = frozen
-                results = object()  # the same object stands in for a new result that got the freed object's address
-                invisible = torch.zeros(3)
+    def test_visibility_counters_advance_once_per_step_while_frozen(self):
+        """A frozen strategy (its batch end skips topology) still applies the step's visibility at batch end, once per
+        step: a repeated mark within one sample (the scale and the density loss both mark the same render) stays
+        deduplicated, and nothing ages before the batch end."""
+        strategy, nodes = self._make_visibility_strategy({"first": 2, "second": 1}, "cpu")
+        strategy.frozen = True
+        invisible = torch.zeros(3)
 
-                def counters() -> list[int]:
-                    return strategy.invisible_steps["first"].tolist() + strategy.invisible_steps["second"].tolist()
+        def counters() -> list[int]:
+            return strategy.invisible_steps["first"].tolist() + strategy.invisible_steps["second"].tolist()
 
-                def end_batch() -> None:  # step 0: nothing scheduled
-                    strategy.update_step_train_batch_end(
-                        epoch=0, global_step=0, batch=cast(Any, None), system=None, gaussians_nodes=TypedModuleDict()
-                    )
+        def end_batch() -> None:
+            strategy.update_step_train_batch_end(
+                epoch=0, global_step=0, batch=cast(Any, None), system=None, gaussians_nodes=nodes
+            )
 
+        for step in (1, 2):
+            strategy.on_train_step_start()
+            strategy.on_train_sample_start()
+            strategy.mark_visible(visibility=invisible, gaussians_nodes=nodes)
+            strategy.mark_visible(visibility=torch.ones(3), gaussians_nodes=nodes)  # same render: deduplicated
+            self.assertEqual(counters(), [step - 1] * 3)  # pending until batch end
+            end_batch()
+            self.assertEqual(counters(), [step] * 3)
+
+    def test_visibility_counters_advance_once_per_step_and_union_across_samples(self):
+        strategy, nodes = self._make_visibility_strategy({"first": 2, "second": 1})
+
+        def run_step(samples: list[list[float]]) -> None:
+            strategy.on_train_step_start()
+            for visibility in samples:
+                strategy.on_train_sample_start()
+                strategy.mark_visible(visibility=torch.tensor(visibility), gaussians_nodes=nodes)
+            strategy.update_visibility_counters(nodes)
+
+        run_step([[1.0, 0.0, 0.0], [0.0, 0.0, 0.0]])  # two samples age unseen rows once
+        torch.testing.assert_close(strategy.invisible_steps["first"], torch.tensor([0, 1], dtype=torch.int32))
+        torch.testing.assert_close(strategy.invisible_steps["second"], torch.tensor([1], dtype=torch.int32))
+
+        run_step([[0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])  # seen by any sample resets the counter
+        torch.testing.assert_close(strategy.invisible_steps["first"], torch.tensor([1, 0], dtype=torch.int32))
+        torch.testing.assert_close(strategy.invisible_steps["second"], torch.tensor([0], dtype=torch.int32))
+
+    def test_visibility_counters_keep_first_regularizer_mask_within_a_sample(self):
+        # Occlusion-aware and frustum-only regularizers of one render disagree on an occluded row.
+        strategy, nodes = self._make_visibility_strategy({"background": 1})
+        strategy.invisible_steps["background"].fill_(3)
+
+        strategy.on_train_step_start()
+        strategy.on_train_sample_start()
+        strategy.mark_visible(visibility=torch.tensor([0.0]), gaussians_nodes=nodes)
+        # Simulates a second regularizer call on the same render; it is deduplicated.
+        strategy.mark_visible(visibility=torch.tensor([1.0]), gaussians_nodes=nodes)
+        strategy.update_visibility_counters(nodes)
+        torch.testing.assert_close(strategy.invisible_steps["background"], torch.tensor([4], dtype=torch.int32))
+
+        strategy.on_train_step_start()
+        strategy.on_train_sample_start()
+        strategy.mark_visible(visibility=torch.tensor([0.0]), gaussians_nodes=nodes)
+        # Simulates a second accumulated sample; it is not deduplicated.
+        strategy.on_train_sample_start()
+        strategy.mark_visible(visibility=torch.tensor([1.0]), gaussians_nodes=nodes)
+        strategy.update_visibility_counters(nodes)
+        torch.testing.assert_close(strategy.invisible_steps["background"], torch.tensor([0], dtype=torch.int32))
+
+    def test_visibility_counters_follow_permutation_of_pending_masks(self):
+        # A checkpoint Morton sort reorders rows between the forward and the batch-end counter update.
+        strategy, nodes = self._make_visibility_strategy({"background": 2})
+        strategy.invisible_steps["background"].copy_(torch.tensor([3, 8], dtype=torch.int32))
+
+        strategy.on_train_step_start()
+        strategy.on_train_sample_start()
+        strategy.mark_visible(visibility=torch.tensor([1.0, 0.0]), gaussians_nodes=nodes)
+        strategy.permute_gaussian_rows({"background": torch.tensor([1, 0])})
+        strategy.update_visibility_counters(nodes)
+
+        torch.testing.assert_close(strategy.invisible_steps["background"], torch.tensor([9, 0], dtype=torch.int32))
+
+    def test_checkpoint_round_trip_matches_uninterrupted_visibility_counters(self):
+        # Checkpoint callbacks capture before the module's batch-end update, and a preemption save exits before it.
+        start = torch.tensor([9, 2], dtype=torch.int32)
+        step_1 = torch.tensor([1.0, 0.0])
+        step_2 = torch.tensor([0.0, 1.0])
+
+        def mark_step(strategy: MCMCStrategy, nodes: TypedModuleDict, visibility: torch.Tensor) -> None:
+            strategy.on_train_step_start()
+            strategy.on_train_sample_start()
+            strategy.mark_visible(visibility=visibility, gaussians_nodes=nodes)
+
+        uninterrupted, nodes = self._make_visibility_strategy({"background": 2})
+        uninterrupted.invisible_steps["background"].copy_(start)
+        for visibility in (step_1, step_2):
+            mark_step(uninterrupted, nodes, visibility)
+            uninterrupted.update_visibility_counters(nodes)
+        expected = uninterrupted.invisible_steps["background"].clone()
+        torch.testing.assert_close(expected, torch.tensor([1, 0], dtype=torch.int32))
+
+        for order in (None, torch.tensor([1, 0])):
+            with self.subTest(morton_sort=order is not None):
+                rows = torch.arange(2) if order is None else order
+                live, live_nodes = self._make_visibility_strategy({"background": 2})
+                live.invisible_steps["background"].copy_(start)
+                mark_step(live, live_nodes, step_1)
+                live.on_before_checkpoint_capture(live_nodes)
+                if order is not None:
+                    live.permute_gaussian_rows({"background": order})
+                saved = {key: value.clone() for key, value in live.state_dict().items()}
+
+                # The live run still reaches its batch-end update after the save, which must not age rows again.
+                live.update_visibility_counters(live_nodes)
+                torch.testing.assert_close(
+                    live.invisible_steps["background"], torch.tensor([0, 3], dtype=torch.int32)[rows]
+                )
+
+                resumed, resumed_nodes = self._make_visibility_strategy({"background": 2})
+                resumed.load_state_dict(saved)
+                mark_step(resumed, resumed_nodes, step_2[rows])
+                resumed.update_visibility_counters(resumed_nodes)
+                torch.testing.assert_close(resumed.invisible_steps["background"], expected[rows])
+
+    def test_visibility_counters_do_not_age_without_recorded_visibility(self):
+        strategy, nodes = self._make_visibility_strategy({"background": 2})
+
+        strategy.on_train_step_start()
+        strategy.update_visibility_counters(nodes)
+
+        torch.testing.assert_close(strategy.invisible_steps["background"], torch.tensor([0, 0], dtype=torch.int32))
+
+
+class _PerturbNode(torch.nn.Module):
+    def __init__(self, count: int) -> None:
+        super().__init__()
+        self.positions = torch.nn.Parameter(torch.zeros(count, 3))
+        self.rotations = torch.nn.Parameter(torch.ones(count, 4))
+        self.scales = torch.nn.Parameter(torch.zeros(count, 3))
+        self.densities = torch.nn.Parameter(torch.zeros(count, 1))
+        optimizer = torch.optim.SGD([{"params": [self.positions], "name": "model.positions", "lr": 0.2}])
+        self.optimizers = [{"optimizer": optimizer}]
+
+    @property
+    def device(self) -> torch.device:
+        return self.positions.device
+
+    def get_num_gaussians(self) -> int:
+        return self.positions.shape[0]
+
+    def raise_if_publication_failed(self) -> None:
+        pass
+
+
+class TestMCMCVisibilityMaskedLayers(unittest.TestCase):
+    @staticmethod
+    def _make(counts: dict[str, int], *, max_invisible_steps: int | None = 10) -> tuple[Any, TypedModuleDict]:
+        config = make_gaussian_cfg()
+        config.relocate.max_invisible_steps = max_invisible_steps
+        config.relocate.opacity_only_layer_ids = ["masked"]
+        config.perturb.visible_only_layer_ids = ["masked"]
+        nodes: TypedModuleDict = TypedModuleDict(cast(Any, {name: _PerturbNode(n) for name, n in counts.items()}))
+        strategy = _make_concrete_mcmc_strategy(
+            config=TypeAdapter(MCMCStrategyConfig | TamingGSMCMCStrategyConfig).validate_python(config),
+            trainer_config=make_trainer_cfg(),
+            init_from_datasource=False,
+            gaussians_nodes=nodes,
+        )
+        strategy.maybe_initialize_buffers(nodes)
+        strategy.perturb_noise_lr = {name: 1.0 for name in counts}
+        return strategy, nodes
+
+    @staticmethod
+    def _step(strategy: Any, nodes: TypedModuleDict, visibility: list[float]) -> None:
+        strategy.on_train_step_start()
+        strategy.on_train_sample_start()
+        visibility_tensor = torch.tensor(visibility)
+        strategy.mark_visible(visibility=visibility_tensor, gaussians_nodes=nodes)
+        offset = 0
+        for layer_id, node in nodes.items():
+            count = node.get_num_gaussians()
+            strategy.record_perturb_visibility(layer_id, visibility_tensor[offset : offset + count] > 0)
+            offset += count
+        strategy.update_visibility_counters(nodes)
+
+    @staticmethod
+    def _perturb(
+        strategy: Any,
+        layer_id: str,
+        node: _PerturbNode,
+        entry_point: Literal["perturb_gaussians", "perturb_layers"],
+    ) -> MagicMock:
+        def add_noise(*, positions: torch.Tensor, **_: Any) -> None:
+            positions += 1.0
+
+        def add_noise_layers(*, positions: list[torch.Tensor], **_: Any) -> None:
+            for layer_positions in positions:
+                layer_positions += 1.0
+
+        with (
+            patch("nurec.models.gaussians.strategies.mcmc.get_cuda_generator", return_value=object()),
+            patch("nurec.models.gaussians.strategies.mcmc.perturb_positions", side_effect=add_noise) as operation,
+            patch(
+                "nurec.models.gaussians.strategies.mcmc.perturb_positions_layers",
+                side_effect=add_noise_layers,
+            ) as layers_operation,
+        ):
+            if entry_point == "perturb_gaussians":
+                strategy.perturb_gaussians(layer_id, node)
+                return operation
+            strategy.perturb_layers([(layer_id, node)])
+            return layers_operation
+
+    def test_visible_only_perturbation_moves_only_rows_seen_this_step(self) -> None:
+        for entry_point in ("perturb_gaussians", "perturb_layers"):
+            with self.subTest(entry_point=entry_point):
+                strategy, nodes = self._make({"masked": 3, "other": 2})
+                self._step(strategy, nodes, [1.0, 0.0, 1.0, 0.0, 0.0])
+                self._perturb(strategy, "masked", nodes["masked"], entry_point)
+                self._perturb(strategy, "other", nodes["other"], entry_point)
+                torch.testing.assert_close(nodes["masked"].positions[:, 0], torch.tensor([1.0, 0.0, 1.0]))
+                torch.testing.assert_close(nodes["other"].positions[:, 0], torch.tensor([1.0, 1.0]))
+
+    def test_visible_only_perturbation_uses_recorded_visibility_not_counter_visibility(self) -> None:
+        for entry_point in ("perturb_gaussians", "perturb_layers"):
+            with self.subTest(entry_point=entry_point):
+                strategy, nodes = self._make({"masked": 3})
                 strategy.on_train_step_start()
-                strategy.update_visibility_counters(results=results, visibility=invisible, gaussians_nodes=nodes)
-                self.assertEqual(counters(), [1, 1, 1])
-                strategy.update_visibility_counters(results=results, visibility=invisible, gaussians_nodes=nodes)
-                self.assertEqual(counters(), [1, 1, 1])  # the same render within the step: deduplicated
-                end_batch()
+                strategy.on_train_sample_start()
+                strategy.mark_visible(visibility=torch.ones(3), gaussians_nodes=nodes)
+                strategy.record_perturb_visibility("masked", torch.tensor([True, False, False]))
+                strategy.update_visibility_counters(nodes)
+                self._perturb(strategy, "masked", nodes["masked"], entry_point)
+                torch.testing.assert_close(nodes["masked"].positions[:, 0], torch.tensor([1.0, 0.0, 0.0]))
+
+    def test_recorded_perturb_visibility_ors_samples_without_mutating_input(self) -> None:
+        for entry_point in ("perturb_gaussians", "perturb_layers"):
+            with self.subTest(entry_point=entry_point):
+                strategy, nodes = self._make({"masked": 3})
                 strategy.on_train_step_start()
-                strategy.update_visibility_counters(results=results, visibility=invisible, gaussians_nodes=nodes)
-                self.assertEqual(counters(), [2, 2, 2])  # the reused id in the next step: a new render
-                strategy.update_visibility_counters(results=results, visibility=invisible, gaussians_nodes=nodes)
-                self.assertEqual(counters(), [2, 2, 2])  # its second call in the step: deduplicated
-                strategy.update_visibility_counters(results=object(), visibility=invisible, gaussians_nodes=nodes)
-                self.assertEqual(counters(), [3, 3, 3])  # another result within the step: advances
+                strategy.on_train_sample_start()
+                a = torch.tensor([True, False, False])
+                strategy.record_perturb_visibility("masked", a)
+                strategy.on_train_sample_start()
+                strategy.record_perturb_visibility("masked", torch.tensor([False, False, True]))
+                torch.testing.assert_close(a, torch.tensor([True, False, False]))
+                self._perturb(strategy, "masked", nodes["masked"], entry_point)
+                torch.testing.assert_close(nodes["masked"].positions[:, 0], torch.tensor([1.0, 0.0, 1.0]))
+
+    def test_visible_only_perturbation_follows_row_permutation(self) -> None:
+        for entry_point in ("perturb_gaussians", "perturb_layers"):
+            with self.subTest(entry_point=entry_point):
+                strategy, nodes = self._make({"masked": 3})
+                self._step(strategy, nodes, [1.0, 0.0, 0.0])
+                strategy.permute_gaussian_rows({"masked": torch.tensor([2, 1, 0])})
+                self._perturb(strategy, "masked", nodes["masked"], entry_point)
+                torch.testing.assert_close(nodes["masked"].positions[:, 0], torch.tensor([0.0, 0.0, 1.0]))
+
+    def test_visible_only_perturbation_skips_without_current_visibility(self) -> None:
+        for entry_point in ("perturb_gaussians", "perturb_layers"):
+            with self.subTest(entry_point=entry_point):
+                strategy, nodes = self._make({"masked": 3})
+                self._step(strategy, nodes, [1.0, 1.0, 1.0])
+                strategy.on_train_step_start()  # next step records no visibility
+                self.assertFalse(self._perturb(strategy, "masked", nodes["masked"], entry_point).called)
+                torch.testing.assert_close(nodes["masked"].positions, torch.zeros(3, 3))
+
+    def test_perturb_layers_preserves_visible_only_rows_and_perturbs_normal_layers(self) -> None:
+        strategy, nodes = self._make({"masked": 3, "other": 2})
+        self._step(strategy, nodes, [1.0, 0.0, 1.0, 0.0, 0.0])
+
+        def add_noise(*, positions: list[torch.Tensor], **_: Any) -> None:
+            for layer_positions in positions:
+                layer_positions += 1.0
+
+        with (
+            patch("nurec.models.gaussians.strategies.mcmc.get_cuda_generator", return_value=object()),
+            patch(
+                "nurec.models.gaussians.strategies.mcmc.perturb_positions_layers",
+                side_effect=add_noise,
+            ) as operation,
+        ):
+            strategy.perturb_layers([("masked", nodes["masked"]), ("other", nodes["other"])])
+
+        operation.assert_called_once()
+        torch.testing.assert_close(nodes["masked"].positions[:, 0], torch.tensor([1.0, 0.0, 1.0]))
+        torch.testing.assert_close(nodes["other"].positions[:, 0], torch.tensor([1.0, 1.0]))
+
+    def test_opacity_only_layer_counters_do_not_age(self) -> None:
+        strategy, nodes = self._make({"masked": 2, "other": 2})
+        for _ in range(3):
+            self._step(strategy, nodes, [0.0, 0.0, 1.0, 0.0])
+        torch.testing.assert_close(strategy.invisible_steps["masked"], torch.tensor([0, 0], dtype=torch.int32))
+        torch.testing.assert_close(strategy.invisible_steps["other"], torch.tensor([0, 3], dtype=torch.int32))
+
+    def test_visible_only_perturbation_does_not_require_visibility_tracking(self) -> None:
+        for entry_point in ("perturb_gaussians", "perturb_layers"):
+            with self.subTest(entry_point=entry_point):
+                strategy, nodes = self._make({"masked": 3}, max_invisible_steps=None)
+                strategy.on_train_step_start()
+                strategy.record_perturb_visibility("masked", torch.tensor([True, False, True]))
+                strategy.update_visibility_counters(nodes)
+                self._perturb(strategy, "masked", nodes["masked"], entry_point)
+                torch.testing.assert_close(nodes["masked"].positions[:, 0], torch.tensor([1.0, 0.0, 1.0]))
 
 
 class TestMCMCPermuteGaussianRows(unittest.TestCase):
@@ -2443,7 +2785,7 @@ def test_taminggs_coscheduled_cuda_mutations_preserve_scores_and_optimizer_progr
             "nurec.models.gaussians.strategies.mcmc.gsplat_add_gaussians",
             wraps=gsplat_add_gaussians,
         ) as adapter_addition,
-        patch.object(strategy, "perturb_gaussians"),
+        patch.object(strategy, "perturb_layers"),
     ):
         strategy._update_step_train_batch_end_impl(0, 900, cast(Any, None), None, nodes)
 
@@ -2533,34 +2875,46 @@ class TestMCMCMaxScaleGuard(unittest.TestCase):
 
         torch.testing.assert_close(node.get_scales(), torch.tensor([[4.0, 2.0, 1.0]]))
 
-    def test_guard_maps_positive_infinity_to_upper_bound_and_other_invalid_values_to_minimum(self) -> None:
-        node = _ScaleOnlyNode(
-            torch.tensor(
-                [
-                    [1.0, 2.0, 3.0],
-                    [4.0, float("inf"), float("nan")],
-                    [0.0, float("-inf"), 2.0],
-                ]
-            )
+    def test_guard_delegates_bounds_and_installs_without_replacing_parameter(self) -> None:
+        from gsplat.strategy.ops import bounded_scale_preactivation
+
+        node = _ScaleOnlyNode(torch.tensor([[4.0, 2.0, 1.0]]))
+        parameter = node.scales
+        nodes: TypedModuleDict = TypedModuleDict(cast(Any, {"background": node}))
+        config = make_gaussian_cfg()
+        config["max_scale_guard"] = {"enabled": True, "absolute_max_scale_m": 2.75}
+        strategy = self._strategy(config, nodes)
+
+        with patch(
+            "nurec.models.gaussians.strategies.mcmc.bounded_scale_preactivation",
+            wraps=bounded_scale_preactivation,
+        ) as bound:
+            strategy.enforce_max_scale_guard(nodes)
+
+        bound.assert_called_once()
+        self.assertIs(bound.call_args.args[0], parameter)
+        self.assertIs(bound.call_args.args[2], node.scale_activation_inv)
+        self.assertAlmostEqual(
+            bound.call_args.kwargs["absolute_max_scale"], config.max_scale_guard.absolute_max_scale_m
         )
-        valid_raw_scale = node.scales[0, 1].detach().clone()
+        self.assertIs(node.scales, parameter)
+        torch.testing.assert_close(node.get_scales(), torch.tensor([[2.75, 2.0, 1.0]]))
+
+    def test_guard_preserves_model_activation_contract(self) -> None:
+        node = _ScaleOnlyNode(torch.ones((1, 3)))
+        node.scales = torch.nn.Parameter(torch.tensor([[4.0, 2.0, 1.0]]))
+        node.scale_activation = cast(Any, torch.nn.Identity())
+        node.scale_activation_inv = cast(Any, torch.nn.Identity())
         nodes: TypedModuleDict = TypedModuleDict(cast(Any, {"background": node}))
         config = make_gaussian_cfg()
         config["max_scale_guard"] = {"enabled": True}
         strategy = self._strategy(config, nodes)
 
+        overrides = strategy.serialization_state_dict_overrides(nodes)
+        torch.testing.assert_close(overrides["background.scales"], torch.tensor([[3.0, 2.0, 1.0]]))
+        torch.testing.assert_close(node.scales, torch.tensor([[4.0, 2.0, 1.0]]))
         strategy.enforce_max_scale_guard(nodes)
-
-        guarded_scales = node.get_scales()
-        self.assertEqual(guarded_scales.shape[0], 3)
-        self.assertTrue(bool(torch.isfinite(guarded_scales).all()))
-        self.assertTrue(bool((guarded_scales <= 3.0).all()))
-        self.assertTrue(bool((guarded_scales > 0.0).all()))
-        torch.testing.assert_close(guarded_scales[1, 1], torch.tensor(3.0))
-        torch.testing.assert_close(guarded_scales[1, 2], torch.tensor(1.0e-8))
-        torch.testing.assert_close(guarded_scales[2, 0], torch.tensor(1.0e-8))
-        torch.testing.assert_close(guarded_scales[2, 1], torch.tensor(1.0e-8))
-        self.assertTrue(torch.equal(node.scales[0, 1], valid_raw_scale))
+        torch.testing.assert_close(node.scales, overrides["background.scales"])
 
     def test_guard_schedule_uses_exclusive_window_and_exact_training_end_flush(self) -> None:
         nodes: TypedModuleDict = TypedModuleDict(cast(Any, {"background": _ScaleOnlyNode(torch.ones((1, 3)))}))
@@ -2742,6 +3096,124 @@ class TestGsplatPerturbationDelegation(unittest.TestCase):
         self.assertEqual(call["noise_scale"], 0.5)
         self.assertIs(call["generator"], generator)
         torch.testing.assert_close(call["cuboid_dimensions"], cuboid_dimensions[node.gaussian_cuboid_ids])
+
+    @staticmethod
+    def _perturbation_nodes(device: torch.device, strided: bool = False) -> dict[str, Any]:
+        torch.manual_seed(3)
+        nodes: dict[str, Any] = {}
+        for name, rows, node_type in (
+            ("dynamic", 257, RigidGaussianModel),
+            ("background", 1031, _StrategyNode),
+            ("barriers", 64, ConstructionBarriersGaussianModel),
+            ("empty", 0, _StrategyNode),
+        ):
+            node: Any = object.__new__(node_type)
+            torch.nn.Module.__init__(node)
+            positions = torch.randn(rows, 3, device=device)
+            if strided and name == "background":
+                # Rank 0's shard of a two-rank checkpoint, as loaded on resume: every other row, in place.
+                positions = torch.randn(2 * rows, 3, device=device)[::2]
+            node.positions = torch.nn.Parameter(positions)
+            node.rotations = torch.nn.Parameter(torch.randn(rows, 4, device=device))
+            node.scales = torch.nn.Parameter(torch.randn(rows, 3, device=device) - 2.0)
+            node.densities = torch.nn.Parameter(torch.randn(rows, 1, device=device))
+            node.publication_failed = False
+            optimizer = torch.optim.SGD([{"params": [node.positions], "name": f"{name}.positions", "lr": 0.2}])
+            node.optimizers = [{"optimizer": optimizer}]
+            nodes[name] = node
+        dynamic = nodes["dynamic"]
+        dynamic.gaussian_cuboid_ids = torch.nn.Buffer(torch.arange(257, device=device) % 2)
+        # Sides of 1.5 and 2.5 around positions of unit spread: rows on both sides of the faces.
+        dynamic.cuboid_tracks = SimpleNamespace(cuboids_dims=torch.tensor([[1.5] * 3, [2.5] * 3], device=device))
+        barriers = nodes["barriers"]
+        unperturbed = barriers.positions.detach().clone()
+
+        def accept(proposal: torch.Tensor) -> None:
+            # Acceptance compares the proposal with the live positions, so the noise must not be in them yet.
+            assert torch.equal(barriers.positions, unperturbed)
+            # Publishes the whole proposal, so the barrier layer's noise shows in its positions.
+            barriers.positions.copy_(proposal)
+
+        barriers.accept_cuboid_perturbation = accept
+        return nodes
+
+    def _check_layers_get_their_rows_of_one_noise_draw(self, *, strided: bool) -> list[str]:
+        """Perturb the layers through the strategy, compare with the policy applied by hand, return the warnings."""
+        device = torch.device("cuda")
+        noise_lr = {"dynamic": 2.5, "background": 0.5, "barriers": 1.5, "empty": 1.0}
+        strategy = self._make_strategy()
+        strategy.perturb_noise_lr = noise_lr
+        strategy.config.perturb.move_outside_of_cuboid = False
+
+        nodes = self._perturbation_nodes(device, strided)
+        generator = torch.Generator(device=device).manual_seed(11)
+        with (
+            patch("nurec.models.gaussians.strategies.mcmc.get_cuda_generator", return_value=generator),
+            warnings.catch_warnings(record=True) as caught,
+        ):
+            warnings.simplefilter("always")
+            strategy.perturb_layers(list(nodes.items()))
+        next_draw = torch.randn(4, device=device, generator=generator)
+
+        # The same policy applied by hand: one draw of all rows, split in layer order, the learning rate of 0.2
+        # times each layer's multiplier, cuboid bounds for the rigid layer only.
+        expected = self._perturbation_nodes(device, strided)
+        generator = torch.Generator(device=device).manual_seed(11)
+        rows = sum(node.positions.shape[0] for node in expected.values())
+        noise = torch.randn((rows, 3), device=device, generator=generator)
+        first_row = 0
+        with torch.no_grad():
+            for name, node in expected.items():
+                layer_rows = node.positions.shape[0]
+                gsplat.strategy.perturb_positions(
+                    node.positions,
+                    node.rotations,
+                    node.scales,
+                    node.densities.squeeze(-1),
+                    0.2 * noise_lr[name],
+                    noise=noise[first_row : first_row + layer_rows],
+                    cuboid_dimensions=(
+                        node.cuboid_tracks.cuboids_dims[node.gaussian_cuboid_ids] if name == "dynamic" else None
+                    ),
+                )
+                first_row += layer_rows
+
+        before = self._perturbation_nodes(device, strided)
+        for name in ("dynamic", "background", "barriers"):
+            self.assertFalse(torch.equal(nodes[name].positions, before[name].positions), name)
+        for name in nodes:
+            self.assertTrue(torch.equal(nodes[name].positions, expected[name].positions), name)
+        self.assertTrue(torch.equal(next_draw, torch.randn(4, device=device, generator=generator)))
+        return [str(warning.message) for warning in caught]
+
+    @unittest.skipUnless(
+        torch.cuda.is_available() and gsplat.has_3dgs(), "position perturbation runs gsplat's CUDA kernel"
+    )
+    def test_layers_call_gives_each_layer_its_rows_of_one_noise_draw(self):
+        from gsplat.cuda._wrapper import _load_csrc
+
+        _load_csrc()
+        native = torch.ops.gsplat.mcmc_perturb_positions_layers
+        for strided in (False, True):
+            with (
+                self.subTest(strided=strided),
+                patch.object(torch.ops.gsplat, "mcmc_perturb_positions_layers", wraps=native) as native_call,
+            ):
+                caught = self._check_layers_get_their_rows_of_one_noise_draw(strided=strided)
+
+                native_call.assert_called_once()
+                # The strided layer is the second one.
+                skipped = [message for message in caught if "is perturbed on its own" in message]
+                self.assertEqual(len(skipped), int(strided))
+                self.assertTrue(all("layer 1 " in message for message in skipped))
+
+    @unittest.skipUnless(
+        torch.cuda.is_available() and gsplat.has_3dgs(), "position perturbation runs gsplat's CUDA kernel"
+    )
+    def test_gsplat_without_the_layers_call_gives_each_layer_its_rows_of_one_noise_draw(self):
+        for strided in (False, True):
+            with self.subTest(strided=strided), patch.object(gsplat.strategy, "perturb_positions_layers", None):
+                self._check_layers_get_their_rows_of_one_noise_draw(strided=strided)
 
 
 @pytest.mark.parametrize("name", ["mcmc", "taminggs_mcmc"])

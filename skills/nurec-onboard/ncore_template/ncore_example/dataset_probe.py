@@ -24,7 +24,7 @@ Design rules
 ------------
 
 1. **Execution mode follows ``dependency_strategy``** (see
-   ``nurec-onboard/steps/build-ncore-converter/SKILL.md`` for the per-strategy
+   ``skills/build-ncore-converter/SKILL.md`` for the per-strategy
    probe invocations). Keep each invocation path working:
 
    * **Bazel-resident**: the template ships a ``probe`` ``py_binary``

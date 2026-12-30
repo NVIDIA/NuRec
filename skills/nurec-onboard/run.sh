@@ -8,13 +8,15 @@ set -euo pipefail
 NUREC_ONBOARD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export NUREC_ONBOARD_DIR
 # Root workspace that builds `//skills/nurec-onboard/...`.
-NRE_ROOT="$NUREC_ONBOARD_DIR"
-while [[ "$NRE_ROOT" != / && ! -f "$NRE_ROOT/MODULE.bazel" ]]; do
-    NRE_ROOT="$(dirname "$NRE_ROOT")"
+NUREC_ROOT="$NUREC_ONBOARD_DIR"
+while [[ "$NUREC_ROOT" != / && ! -f "$NUREC_ROOT/MODULE.bazel" ]]; do
+    NUREC_ROOT="$(dirname "$NUREC_ROOT")"
 done
-# The workflow lives at the bundle root, its steps under steps/.
-BUNDLE_DIR="$NUREC_ONBOARD_DIR/nurec-onboard"
-STEPS_DIR="$BUNDLE_DIR/steps"
+# Resolved so the Docker mounts, image tag and Bazel wrapper see one path for the checkout.
+NUREC_ROOT="$(cd "$NUREC_ROOT" && pwd -P)"
+# The workflow skill and its step skills are siblings under skills/.
+SKILLS_DIR="$NUREC_ONBOARD_DIR/skills"
+WORKFLOW_NAME="nurec-onboard"
 
 # Runs a NuRec Onboard module (e.g. `lib.parse_input`); modules import as packages
 # rooted at $NUREC_ONBOARD_DIR.
@@ -50,7 +52,7 @@ usage() {
     echo ""
     echo "Options:"
     echo "  --step <name>        Run a single step instead of the full workflow"
-    echo "                       (one of the steps under steps/; see --list)"
+    echo "                       (one of the step skills; see --list)"
     echo "  --agent <name>       Agent to use: claude or codex (required)"
     echo "  --model <name>       Model passed through to the selected agent"
     echo "                       (default: opus for Claude; configured default for Codex)"
@@ -74,79 +76,52 @@ usage() {
 }
 
 # ── List steps ──
+runnable_step_names() {
+    local name skill
+    for skill in "$SKILLS_DIR"/*/SKILL.md; do
+        [[ -f "$skill" ]] || continue
+        name="$(basename "$(dirname "$skill")")"
+        # The workflow skill runs when --step is omitted.
+        [[ "$name" != "$WORKFLOW_NAME" ]] || continue
+        printf '%s\n' "$name"
+    done
+}
+
 list_steps() {
     echo ""
     echo "Runnable steps (pass via --step <name>):"
     echo ""
-    printf "  %-25s %-30s %s\n" "STEP" "AGENTS" "DESCRIPTION"
-    printf "  %-25s %-30s %s\n" "--------" "------------------------------" "-----------"
-    for manifest in "$STEPS_DIR"/*/manifest.yaml; do
-        [[ -f "$manifest" ]] || continue
-        dir=$(dirname "$manifest")
-        name=$(basename "$dir")
-        desc=""
-        agents=""
-        in_agents=false
-        while IFS= read -r line; do
-            if [[ "$line" =~ ^description:\ *(.*) ]]; then
-                desc="${BASH_REMATCH[1]}"
-            fi
-            # Collect block-list agents (`agents:` then indented `- item` lines)
-            # until the next top-level key; also handles the inline `agents: x` form.
-            if [[ "$in_agents" == true ]]; then
-                if [[ "$line" =~ ^[[:space:]]+-\ *(.+) ]]; then
-                    agents="${agents:+$agents, }${BASH_REMATCH[1]}"
-                    continue
-                fi
-                in_agents=false
-            fi
-            if [[ "$line" =~ ^agents:\ *(.*) ]]; then
-                if [[ -n "${BASH_REMATCH[1]}" ]]; then
-                    agents="${BASH_REMATCH[1]}"
-                else
-                    in_agents=true
-                fi
-            fi
-        done < "$manifest"
-        agents="${agents:-unspecified}"
-        printf "  %-25s %-30s %s\n" "$name" "$agents" "$desc"
-    done
+    printf "  %-25s %s\n" "STEP" "DESCRIPTION"
+    printf "  %-25s %s\n" "--------" "-----------"
+    local step
+    while IFS= read -r step; do
+        printf "  %-25s %s\n" "$step" "$(skill_description "$SKILLS_DIR/$step/SKILL.md")"
+    done < <(runnable_step_names)
     echo ""
-    echo "With no --step, the full nurec-onboard workflow runs."
+    echo "With no --step, the full $WORKFLOW_NAME workflow runs."
     echo ""
     exit 0
 }
 
-# ── Parse manifest ──
-parse_manifest() {
-    local manifest="$1"
-    local field="$2"
+# ── Read skill front matter ──
+# Prints a SKILL.md front matter description, joining a folded (`>-`) block
+# into one line.
+skill_description() {
+    local skill="$1" line desc="" in_desc=false folded='^>-?$'
     while IFS= read -r line; do
-        if [[ "$line" =~ ^${field}:\ *(.*) ]]; then
-            echo "${BASH_REMATCH[1]}"
-            return
-        fi
-    done < "$manifest"
-}
-
-parse_manifest_prompt() {
-    local manifest="$1"
-    local in_prompt=false
-    local prompt=""
-    while IFS= read -r line; do
-        if [[ "$in_prompt" == true ]]; then
-            # End at the next unindented key; prompt lines may contain colons.
-            if [[ ! "$line" =~ ^[[:space:]] && "$line" =~ ^[a-zA-Z0-9_-]+: ]]; then
-                break
+        [[ "$line" == "---" ]] && break
+        if [[ "$in_desc" == true ]]; then
+            [[ "$line" =~ ^[[:space:]]+(.+) ]] || break
+            desc+="${desc:+ }${BASH_REMATCH[1]}"
+        elif [[ "$line" =~ ^description:\ *(.*) ]]; then
+            desc="${BASH_REMATCH[1]}"
+            if [[ "$desc" =~ $folded ]]; then
+                desc=""
+                in_desc=true
             fi
-            local stripped="${line#  }"
-            prompt+="${stripped}"$'\n'
         fi
-        if [[ "$line" =~ ^prompt:\ *\| ]]; then
-            in_prompt=true
-        fi
-    done < "$manifest"
-    echo "$prompt"
+    done < <(tail -n +2 "$skill")
+    echo "$desc"
 }
 
 # ── Handle --list and --help before positional args ──
@@ -177,7 +152,7 @@ fi
 # STEP_NAME defaults to the whole workflow; --step selects one step. AGENT has
 # no default: both agents run the workflow.
 AGENT=""
-STEP_NAME="nurec-onboard"
+STEP_NAME="$WORKFLOW_NAME"
 MODEL_OVERRIDE=""
 PREFLIGHT_ONLY=false
 AGENT_EXTRA_ARGS=()
@@ -197,8 +172,8 @@ while [[ $# -gt 0 ]]; do
                 echo "Error: --step requires a value"
                 usage
             fi
-            if [[ "$2" == "nurec-onboard" ]]; then
-                echo "Error: 'nurec-onboard' is the default workflow, not a step. Omit --step to run the full workflow."
+            if [[ "$2" == "$WORKFLOW_NAME" ]]; then
+                echo "Error: '$WORKFLOW_NAME' is the default workflow, not a step. Omit --step to run the full workflow."
                 usage
             fi
             STEP_NAME="$2"
@@ -246,30 +221,19 @@ case "$AGENT" in
 esac
 
 # ── Resolve target ──
-if [[ "$STEP_NAME" == "nurec-onboard" ]]; then
-    STEP_DIR="$BUNDLE_DIR"
-else
-    STEP_DIR="$STEPS_DIR/$STEP_NAME"
-fi
+SKILL_DIR="$SKILLS_DIR/$STEP_NAME"
 
-if [[ ! -d "$STEP_DIR" ]]; then
+if [[ ! -d "$SKILL_DIR" ]]; then
     echo "Error: Step '$STEP_NAME' not found"
     echo ""
     echo "Available steps (for --step):"
-    for d in "$STEPS_DIR"/*/; do
-        [[ -f "$d/manifest.yaml" ]] && echo "  $(basename "$d")"
-    done
+    while IFS= read -r step; do
+        echo "  $step"
+    done < <(runnable_step_names)
     exit 1
 fi
 
-MANIFEST="$STEP_DIR/manifest.yaml"
-
-if [[ ! -f "$MANIFEST" ]]; then
-    echo "Error: Step '$STEP_NAME' has no manifest.yaml"
-    exit 1
-fi
-
-SKILL="$STEP_DIR/SKILL.md"
+SKILL="$SKILL_DIR/SKILL.md"
 
 if [[ ! -f "$SKILL" ]]; then
     echo "Error: Step '$STEP_NAME' has no SKILL.md"
@@ -280,9 +244,6 @@ if [[ ! -f "$INPUT_YAML" ]]; then
     echo "Error: Input file not found: $INPUT_YAML"
     exit 1
 fi
-
-# ── Read manifest ──
-DESCRIPTION=$(parse_manifest "$MANIFEST" "description")
 
 # ── Pre-flight checks ──
 PREFLIGHT_FAIL=0
@@ -300,7 +261,6 @@ DATA_PATH=""             # check_input_yaml; feeds the path checks and, at launc
                          # the generated permission overrides
 NUREC_IMAGE=""           # check_input_yaml; the pull (or local build) and the container GPU probe
 NUREC_DEV_DEPS_IMAGE=""  # resolve_nurec_images; dev dependencies image the checkout's Dockerfile-dev.build copies from
-NUREC_SOURCE_DIR=""      # resolve_nurec_images; selected source checkout
 NUREC_GIT_COMMON_DIR=""  # Linked worktree metadata may live outside the source mount
 NUREC_BUILD_NETRC=""     # Only a development checkout uses host build credentials
 NUREC_IMAGES_READY=false # check_nurec_images; the GPU probe runs the pulled image
@@ -359,16 +319,15 @@ check_docker() {
 
 resolve_nurec_images() {
     local resolved
-    if ! resolved=$(nurec_onboard_python lib.runtime "$INPUT_YAML" "$NRE_ROOT" 2>&1); then
+    if ! resolved=$(nurec_onboard_python lib.runtime "$INPUT_YAML" "$NUREC_ROOT" 2>&1); then
         preflight_fail "$resolved"
         return
     fi
     local fields
     mapfile -t fields <<< "$resolved"
-    NUREC_SOURCE_DIR="${fields[0]}"
-    NUREC_IMAGE="${fields[1]}"
-    NUREC_BUILD_NETRC="${fields[2]:-}"
-    NUREC_GIT_COMMON_DIR="${fields[3]:-}"
+    NUREC_IMAGE="${fields[0]}"
+    NUREC_BUILD_NETRC="${fields[1]:-}"
+    NUREC_GIT_COMMON_DIR="${fields[2]:-}"
     # A development checkout runs in the development image it pins. A released checkout runs in a
     # development image built on the dev dependencies image selected by the skill.
     if [[ -z "$NUREC_BUILD_NETRC" ]]; then
@@ -377,10 +336,10 @@ resolve_nurec_images() {
     if [[ -n "$NUREC_BUILD_NETRC" ]]; then
         preflight_pass "Build authentication: read-only $NUREC_BUILD_NETRC mount in the checkout-pinned development image"
     fi
-    if [[ "$NUREC_SOURCE_DIR" == "${NUREC_WORKDIR:-}" ]]; then
+    if [[ "$NUREC_ROOT" == "${NUREC_WORKDIR:-}" ]]; then
         preflight_fail "NUREC_WORKDIR must differ from the source checkout (writable workdir, read-only source)"
     fi
-    preflight_pass "NuRec source/image pair: $NUREC_SOURCE_DIR / $NUREC_IMAGE"
+    preflight_pass "NuRec source/image pair: $NUREC_ROOT / $NUREC_IMAGE"
 }
 
 pull_nurec_image() {
@@ -413,11 +372,11 @@ build_nurec_dev_image() {
         preflight_fail "Docker Buildx is required to build the NuRec development image (docker buildx version failed)"
         return 1
     fi
-    tag="nurec_dev:onboard-$(printf '%s' "$NUREC_SOURCE_DIR" | sha256sum | cut -c1-12)"
+    tag="nurec_dev:onboard-$(printf '%s' "$NUREC_ROOT" | sha256sum | cut -c1-12)"
     echo "  ! Building the NuRec development image $tag with dependencies from $NUREC_DEV_DEPS_IMAGE; can take several minutes on a cold cache"
     build_log="$(mktemp)"
     if docker buildx build --network=host --build-arg "NUREC_DEV_DEPS_IMAGE=$NUREC_DEV_DEPS_IMAGE" -t "$tag" \
-        -f "$NUREC_SOURCE_DIR/deps/docker/Dockerfile-dev.build" --load "$NUREC_SOURCE_DIR/deps/docker" >"$build_log" 2>&1; then
+        -f "$NUREC_ROOT/deps/docker/Dockerfile-dev.build" --load "$NUREC_ROOT/deps/docker" >"$build_log" 2>&1; then
         NUREC_IMAGE="$tag"
         preflight_pass "NuRec development image is built: $tag"
         rm -f "$build_log"
@@ -430,7 +389,7 @@ build_nurec_dev_image() {
 }
 
 check_nurec_images() {
-    [[ -n "$NUREC_IMAGE" && -n "$NUREC_SOURCE_DIR" ]] || return
+    [[ -n "$NUREC_IMAGE" ]] || return
     if [[ "$DOCKER_AVAILABLE" != true ]]; then
         echo "  ! Skipping NuRec image pull until Docker is available"
         return
@@ -452,7 +411,7 @@ check_gpu() {
         echo "  ! Host nvidia-smi diagnostic: unavailable (Docker GPU probe is authoritative)"
     fi
 
-    # This only runs for requires_gpu, so a probe that cannot run fails.
+    # This only runs for GPU targets, so a probe that cannot run fails.
     if [[ "$DOCKER_AVAILABLE" != true || "$NUREC_IMAGES_READY" != true ]]; then
         preflight_fail "Docker-scoped NVIDIA GPU probe could not run: it needs a running Docker daemon and a pulled NuRec image (see the Docker / NuRec image checks above)"
         return
@@ -469,14 +428,35 @@ check_gpu() {
     preflight_fail "Docker-scoped NVIDIA GPU probe failed (docker run --rm --gpus all --entrypoint nvidia-smi $NUREC_IMAGE -L)"
 }
 
+# Use NuRec's LPIPS weight host to check DNS and outbound HTTPS from containers
+# on Docker's default bridge network.
+EGRESS_PROBE_HOST=download.pytorch.org
+check_container_egress() {
+    if [[ "$DOCKER_AVAILABLE" != true || "$NUREC_IMAGES_READY" != true ]]; then
+        preflight_fail "Container network egress probe could not run: it needs a running Docker daemon and a pulled NuRec image (see the Docker / NuRec image checks above)"
+        return
+    fi
+
+    local attempt out
+    for attempt in 1 2; do
+        if out="$(docker run --rm --entrypoint curl "$NUREC_IMAGE" \
+            -sS --max-time 10 -o /dev/null "https://$EGRESS_PROBE_HOST/" 2>&1)"; then
+            preflight_pass "Containers on Docker's default bridge network reach $EGRESS_PROBE_HOST:443"
+            return
+        fi
+        echo "  ! Container network egress probe attempt $attempt failed: ${out##*$'\n'}"
+    done
+    preflight_fail "Containers on Docker's default bridge network cannot reach $EGRESS_PROBE_HOST:443; fix Docker's proxy or DNS settings"
+}
+
 check_bazel() {
     if command -v bazel &>/dev/null; then
         preflight_pass "Bazel is installed"
     else
         preflight_fail "Bazel is not installed (required to build and run the NCore converter)"
     fi
-    if [[ -f "$NRE_ROOT/MODULE.bazel" ]]; then
-        preflight_pass "Root Bazel workspace found at $NRE_ROOT"
+    if [[ -f "$NUREC_ROOT/MODULE.bazel" ]]; then
+        preflight_pass "Root Bazel workspace found at $NUREC_ROOT"
     else
         preflight_fail "No MODULE.bazel found above $NUREC_ONBOARD_DIR (run.sh must stay inside the repository whose root workspace builds the validators)"
     fi
@@ -1081,13 +1061,11 @@ check_input_paths() {
 
 }
 
-REQUIRES_DOCKER=$(parse_manifest "$MANIFEST" "requires_docker")
-REQUIRES_GPU=$(parse_manifest "$MANIFEST" "requires_gpu")
-REQUIRES_BAZEL=$(parse_manifest "$MANIFEST" "requires_bazel")
-
-# check_gpu probes inside the pulled development image.
-NEED_NUREC_IMAGES=false
-[[ "$REQUIRES_DOCKER" == "true" ]] && NEED_NUREC_IMAGES=true
+# Every target runs Docker and Bazel; only reconstruction needs a GPU.
+REQUIRES_GPU=false
+case "$STEP_NAME" in
+    "$WORKFLOW_NAME" | run-nurec) REQUIRES_GPU=true ;;
+esac
 
 echo ""
 echo "Pre-flight checks:"
@@ -1104,16 +1082,16 @@ fi
 check_input_yaml
 check_input_paths
 check_input_docs
-if [[ "$REQUIRES_DOCKER" == "true" ]]; then
-    check_docker
-    if [[ "$AGENT" == "codex" ]]; then check_codex_docker; fi
+check_docker
+if [[ "$AGENT" == "codex" ]]; then check_codex_docker; fi
+resolve_nurec_images
+check_nurec_images
+# check_gpu and check_container_egress probe inside the pulled development image.
+if [[ "$REQUIRES_GPU" == true ]]; then
+    check_gpu
+    check_container_egress
 fi
-if [[ "$NEED_NUREC_IMAGES" == true ]]; then
-    resolve_nurec_images
-    check_nurec_images
-fi
-if [[ "$REQUIRES_GPU" == "true" ]]; then check_gpu; fi
-if [[ "$REQUIRES_BAZEL" == "true" ]]; then check_bazel; fi
+check_bazel
 
 echo ""
 
@@ -1143,7 +1121,7 @@ prepare_nurec_cache() {
     } > "$cache/nurec.bazelrc"
 }
 
-if [[ "$NEED_NUREC_IMAGES" == true ]]; then prepare_nurec_cache; fi
+prepare_nurec_cache
 
 # ── Generate per-run Claude settings ──
 #
@@ -1252,14 +1230,11 @@ setup_nurec_commands() {
     NUREC_DOCKER=(docker run --rm --name "nurec-onboard-validate-$$"
         --user "$(id -u):$(id -g)"
         -e "HOME=$cache/build-home" -e "USER=$(id -un)" -e "CCACHE_DIR=$cache/ccache"
-        -v "$NUREC_SOURCE_DIR:$NUREC_SOURCE_DIR:ro"
+        -v "$NUREC_ROOT:$NUREC_ROOT:ro"
         -v "$NUREC_WORKDIR:$NUREC_WORKDIR"
-        -w "$NUREC_SOURCE_DIR")
-    if [[ "$DATA_PATH" != "$NUREC_SOURCE_DIR" ]]; then
+        -w "$NUREC_ROOT")
+    if [[ "$DATA_PATH" != "$NUREC_ROOT" ]]; then
         NUREC_DOCKER+=(-v "$DATA_PATH:$DATA_PATH:ro")
-    fi
-    if [[ "$NUREC_ONBOARD_DIR" != "$NUREC_SOURCE_DIR/skills/nurec-onboard" ]]; then
-        NUREC_DOCKER+=(-v "$NUREC_ONBOARD_DIR:$NUREC_SOURCE_DIR/skills/nurec-onboard:ro")
     fi
     local build_mounts=()
     if [[ -n "$NUREC_BUILD_NETRC" ]]; then
@@ -1276,7 +1251,7 @@ setup_nurec_commands() {
     RUNTIME_COMMANDS="$NUREC_WORKDIR/nurec-runtime.md"
     {
         echo '# NuRec source commands for this run'
-        echo "Source: $NUREC_SOURCE_DIR"
+        echo "Source: $NUREC_ROOT"
         echo "Development image: $NUREC_IMAGE"
         if (( ${#build_mounts[@]} )); then
             printf 'Additional build mounts (include in auxiliary-generation and reconstruction commands): '
@@ -1302,7 +1277,6 @@ setup_nurec_commands
 
 setup_bazel_wrapper() {
     local workdir="${NUREC_WORKDIR:-}"
-    [[ "$REQUIRES_BAZEL" == "true" ]] || return 0
     [[ -n "$workdir" ]] || return 0
 
     local rc_flag=""
@@ -1323,9 +1297,8 @@ EOF
     fi
 
     BAZEL_WRAPPER_DIR="$workdir/.nurec-bin"
-    local real_bazel root
+    local real_bazel
     real_bazel=$(realpath "$(command -v bazel)")
-    root=$(cd "$NRE_ROOT" && pwd -P)
     mkdir -p "$BAZEL_WRAPPER_DIR"
     cat > "$BAZEL_WRAPPER_DIR/bazel" <<EOF
 #!/usr/bin/env bash
@@ -1335,7 +1308,7 @@ workspace=\$(pwd -P)
 while [[ "\$workspace" != / && ! -e "\$workspace/MODULE.bazel" ]]; do
     workspace=\$(dirname "\$workspace")
 done
-if [[ "\$workspace" == $(printf '%q' "$root") || "\$workspace" == $(printf '%q' "$NUREC_SOURCE_DIR") ]]; then
+if [[ "\$workspace" == $(printf '%q' "$NUREC_ROOT") ]]; then
     echo "Root-workspace Bazel runs in the selected build image. Use the literal Docker prefix in $(printf '%q' "$RUNTIME_COMMANDS")." >&2
     exit 1
 fi
@@ -1351,7 +1324,6 @@ setup_bazel_wrapper
 # Resolve source dependencies in the image before agent launch. Converter
 # dependencies remain in the standalone host workspace and its existing cache.
 warm_bazel_cache() {
-    [[ "$REQUIRES_BAZEL" == "true" ]] || return 0
     local template_dir="$NUREC_ONBOARD_DIR/ncore_template"
     echo ""
     echo "Warming source Bazel dependencies in the matching image..."
@@ -1403,16 +1375,13 @@ build_codex_config_args() {
         --read-path "$bazelisk_cache"
         # The root workspace's MODULE.bazel, .bazelrc and Starlark, which
         # every sandboxed Bazel call on the NuRec Onboard targets loads.
-        --read-path "$NRE_ROOT"
-        --read-path "$NUREC_SOURCE_DIR"
+        --read-path "$NUREC_ROOT"
     )
     local path
     for path in "${codex_runtime_paths[@]}"; do
         command+=(--read-path "$path")
     done
-    if [[ "$REQUIRES_DOCKER" == "true" ]]; then
-        command+=(--requires-docker)
-    fi
+    command+=(--requires-docker)
     for path in "${SANDBOX_DEFAULT_WRITABLE_PATHS[@]}"; do
         command+=(--write-path "$path")
     done
@@ -1445,11 +1414,13 @@ else
 fi
 
 # ── Build prompt ──
-PROMPT_TEMPLATE=$(parse_manifest_prompt "$MANIFEST")
 INPUT_CONTENT=$(cat "$INPUT_YAML")
 
-PROMPT="${PROMPT_TEMPLATE//\{\{skill\}\}/$SKILL}"
-PROMPT="${PROMPT//\{\{input\}\}/$INPUT_CONTENT}"
+PROMPT="Read the skill file at $SKILL and follow its instructions completely.
+Do not ask the user for input -- operate autonomously on the provided paths.
+
+Input:
+$INPUT_CONTENT"
 PROMPT+=$'\n\n'"Before running commands, read $RUNTIME_COMMANDS. Its root-workspace execution instructions replace the host Bazel prefixes in all referenced skill files."
 
 # ── Launch ──
@@ -1459,8 +1430,6 @@ echo ""
 echo "=========================================="
 echo "  $STEP_NAME"
 echo "=========================================="
-echo "  $DESCRIPTION"
-echo "------------------------------------------"
 echo "  Started:  $TIMESTAMP"
 echo "  Agent:    $AGENT"
 echo "  Model:    ${MODEL:-configured default}"

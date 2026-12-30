@@ -32,10 +32,7 @@ from ncore.data import (
     CuboidTrackObservation,
     RowOffsetStructuredSpinningLidarModelParameters,
 )
-from ncore.impl.common.transformations import (
-    is_within_3d_bboxes,
-    transform_point_cloud,
-)
+from ncore.geometry import is_within_3d_bboxes, transform_point_cloud
 from ncore.sensors import RowOffsetStructuredSpinningLidarModel
 from ncore_validation.utils import (
     NcoreV4Context,
@@ -729,7 +726,10 @@ def compute_lidar_metrics(ctx: NcoreV4Context, store: MetricsStore) -> None:
                 # Cast to int64: elements_to_sensor_rays internally converts to
                 # torch.long but its uint16→int16 guard rejects values > 32767.
                 model_dir = (
-                    lidar_model.elements_to_sensor_rays(model_element.astype(np.int64)).cpu().numpy().astype(np.float64)
+                    lidar_model.elements_to_sensor_rays(model_element.astype(np.int64))
+                    .sensor_rays.cpu()
+                    .numpy()
+                    .astype(np.float64)
                 )
                 dot = np.clip(np.einsum("ij,ij->i", dir_f64, model_dir), -1.0, 1.0)
                 errors_deg = np.degrees(np.arccos(dot))

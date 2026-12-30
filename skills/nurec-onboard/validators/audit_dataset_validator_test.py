@@ -9,8 +9,6 @@ import json
 import tempfile
 import unittest
 
-from contextlib import redirect_stdout
-from io import StringIO
 from pathlib import Path
 from typing import Any
 
@@ -20,9 +18,7 @@ from lib.parse_input import load_defaults
 
 from validators._validation_base import ValidationError
 from validators.audit_dataset_validator import (
-    NUREC_ONBOARD_VERSION,
     _extract_unresolved_keys,
-    main,
     validate_audit_artifacts,
 )
 from validators.validator_test_helpers import ValidatorTestCase
@@ -191,7 +187,6 @@ Resolve critical gaps, then run nurec-onboard.
 def _base_profile() -> dict[str, Any]:
     """Return a valid audit profile matching ``_base_input``."""
     return {
-        "nurec_onboard_version": NUREC_ONBOARD_VERSION,
         "dataset": {"name": "demo_dataset", "path": "/tmp/demo_dataset"},
         "minimum_facts": {
             "confirmed": ["data.profile.cameras[0].id", "data.profile.lidars[0].id"],
@@ -261,15 +256,6 @@ class AuditValidatorTest(ValidatorTestCase):
         """Base audit artifacts pass validation."""
         self.assertEqual(self._diagnostics_for(), [])
 
-    def test_cli_prints_nurec_onboard_version(self) -> None:
-        """Print the release stamp used by generated audit profiles."""
-        output = StringIO()
-        with redirect_stdout(output):
-            exit_code = main(["audit_dataset_validator", "--print-nurec-onboard-version"])
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(output.getvalue(), f"{NUREC_ONBOARD_VERSION}\n")
-
     def test_public_examples_match_audit_schema(self) -> None:
         """Waymo and PandaSet example inputs validate as audit outputs."""
         repo_root = Path(__file__).parents[1]
@@ -280,7 +266,6 @@ class AuditValidatorTest(ValidatorTestCase):
             with self.subTest(example=example_path.name):
                 doc = yaml.safe_load(example_path.read_text())
                 profile: dict[str, Any] = {
-                    "nurec_onboard_version": NUREC_ONBOARD_VERSION,
                     "dataset": {
                         "name": doc["data"]["name"],
                         "path": doc["data"]["path"],
@@ -315,7 +300,7 @@ class AuditValidatorTest(ValidatorTestCase):
     def test_input_skeleton_matches_audit_schema(self) -> None:
         """Audit input skeleton validates when unresolved gaps are reported."""
         repo_root = Path(__file__).parents[1]
-        skeleton_path = repo_root / "nurec-onboard/steps/audit-dataset/input-skeleton.yaml"
+        skeleton_path = repo_root / "skills/audit-dataset/assets/input-skeleton.yaml"
         doc = yaml.safe_load(skeleton_path.read_text())
         unresolved = (
             _extract_unresolved_keys(doc["data"]["profile"])
@@ -327,7 +312,6 @@ class AuditValidatorTest(ValidatorTestCase):
             "\n".join(f"- {key}: unresolved skeleton field." for key in unresolved),
         )
         profile = {
-            "nurec_onboard_version": NUREC_ONBOARD_VERSION,
             "dataset": {
                 "name": doc["data"]["name"],
                 "path": doc["data"]["path"],
@@ -490,15 +474,15 @@ class AuditValidatorTest(ValidatorTestCase):
             "ncore.lidar_ids",
         )
 
-    def test_nurec_lidar_ids_are_single_item_list_for_now(self) -> None:
-        """NuRec LiDAR scope is a one-item list until multi-LiDAR runs land."""
+    def test_nurec_lidar_ids_must_not_be_empty(self) -> None:
+        """Generated NuRec LiDAR scope must name at least one LiDAR."""
         doc = _base_input()
-        doc["nurec"]["lidar_ids"] = ["top", "rear"]
+        doc["nurec"]["lidar_ids"] = []
         self.assertOneDiagnosticMatching(
             self._diagnostics_for(input_doc=doc),
             "generated input YAML failed parse_input validation",
             "nurec.lidar_ids",
-            "exactly 1 element",
+            "at least 1 sensor ID",
         )
 
     def test_critical_gaps_header_must_be_exact(self) -> None:

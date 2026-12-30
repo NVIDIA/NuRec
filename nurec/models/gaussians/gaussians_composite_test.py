@@ -6,10 +6,11 @@ import copy
 import gc
 import pickle
 import threading
+import time
 import unittest
 import weakref
 
-from contextlib import nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import fields, replace
 from types import SimpleNamespace
 from typing import Any, Mapping, cast
@@ -25,9 +26,22 @@ from omegaconf import OmegaConf
 
 import nurec.models.gaussians.collect as collect
 
-from nurec.config.model import ActiveTileMaskConfig, ActiveTileMaskStrategy, GSplatRendererConfig, MCMCStrategyConfig
+from nurec.config.model import (
+    ActiveTileMaskConfig,
+    ActiveTileMaskStrategy,
+    CameraTilingMode,
+    DINOv2PEPostProcessingConfig,
+    GSplatRendererConfig,
+    MCMCStrategyConfig,
+    PPISPPostProcessingConfig,
+    SensorOutputConfig,
+    SkyEnvMapBackgroundConfig,
+)
+from nurec.config.trainer import TrainerConfig
 from nurec.datasets.tracks import CuboidTracks, TrackFlags
 from nurec.libs.gaussian_collective_payload_ops.interface import gaussian_collective_payload_ops
+from nurec.models.background import SkyEnvMapBackground
+from nurec.models.base import BaseModel
 from nurec.models.calib import FreePoseCalib
 from nurec.models.composite import LayerTrackIds
 from nurec.models.gaussians import gaussians_composite as gaussians_composite_module
@@ -46,6 +60,7 @@ from nurec.models.gaussians.collect import (
     RotationActivation,
     ScaleActivation,
 )
+from nurec.models.gaussians.construction_barriers_model import ConstructionBarriersGaussianModel
 from nurec.models.gaussians.fused_parameter_gather import (
     _COMMUNICATION_SCHEMA_HASH_WORD_COUNT,
     _FusedGatherResult,
@@ -54,11 +69,12 @@ from nurec.models.gaussians.fused_parameter_gather import (
 )
 from nurec.models.gaussians.gaussians_composite import GaussiansComposite
 from nurec.models.gaussians.gaussians_model import BaseGaussianModel, RigidGaussianModel, SHGaussianModel
-from nurec.models.gaussians.renderers import BaseGaussianRenderer
+from nurec.models.gaussians.renderers import EVERY_OUTPUT, BaseGaussianRenderer, GSplatRenderer, RequestedOutputs
 from nurec.models.gaussians.strategies.mcmc import MCMCStrategy, _LazyParameterDict
 from nurec.models.gaussians.utils import RGBPostProcessing
 from nurec.models.gaussians.vehicle_light import VehicleLightRigidGaussianModel
-from nurec.models.nn_extensions import TypedModuleDict, module_call_type
+from nurec.models.nn_extensions import TypedModuleDict, TypedModuleList, module_call_type
+from nurec.models.post_processing import DinoV2PEPostProcessing, PPISPPostProcessing
 from nurec.models.tracks_calib import BaseTracksCalib
 from nurec.utils.batch import (
     CameraFrameLabels,
@@ -68,6 +84,7 @@ from nurec.utils.batch import (
     RenderingBatch,
     RenderingData,
 )
+from nurec.utils.component_only_mask import ComponentOnlyMaskSpec
 from nurec.utils.morton import VOXEL_SIZE, morton_sort_order
 from nurec.utils.tile_mask import CameraToLidarTileMapping
 from nurec.utils.types import GaussiansCompositeReturn, GaussiansRenderReturn
@@ -132,6 +149,8 @@ class _FakeGatherNode:
 
 
 class _FilteringFakeGatherNode(_FakeGatherNode):
+    is_static = False
+
     def get_motion_source(self) -> "_FilteringFakeGatherNode":
         return self
 
@@ -155,7 +174,7 @@ def _make_gather_composite() -> tuple[GaussiansComposite, _FakeGatherNode, _Fake
     composite.config = cast(
         Any,
         SimpleNamespace(
-            renderer=SimpleNamespace(active_tile_mask=ActiveTileMaskConfig(enabled=False)),
+            renderer=GSplatRendererConfig(name="3dgut-gsplat"),
             layers={"first": SimpleNamespace(), "second": SimpleNamespace()},
         ),
     )
@@ -287,7 +306,8 @@ class TestLidarLayerVisibility(unittest.TestCase):
         torch.testing.assert_close(densities.grad, torch.tensor([[1.0], [1.0], [0.0], [0.0], [1.0]]))
 
 
-def test_to_device_moves_aliased_cuboid_tracks_once() -> None:
+@pytest.mark.parametrize("move_method", ["to_device", "to_staged_checkpoint_module"])
+def test_to_device_moves_aliased_cuboid_tracks_once(move_method: str) -> None:
     composite = GaussiansComposite.__new__(GaussiansComposite)
     torch.nn.Module.__init__(composite)
     source = mock.MagicMock(device=torch.device("cuda"))
@@ -300,7 +320,7 @@ def test_to_device_moves_aliased_cuboid_tracks_once() -> None:
     composite.collector = cast(Any, SimpleNamespace(layers_config=SimpleNamespace(layers=[SimpleNamespace()])))
 
     with mock.patch.object(GaussiansComposite, "to", return_value=composite) as module_to:
-        assert composite.to_device("cpu") is composite
+        assert getattr(composite, move_method)("cpu") is composite
 
     module_to.assert_called_once_with(torch.device("cpu"))
     source.to_device.assert_called_once_with(torch.device("cpu"))
@@ -543,6 +563,7 @@ def _make_real_sort_composite(n: int = 32) -> GaussiansComposite:
             for layer in ("background", "dynamic_rigids")
         }
     )
+    strategy._seen_this_step = {}
     composite = GaussiansComposite.__new__(GaussiansComposite)
     torch.nn.Module.__init__(composite)
     composite.gaussian_process_group = cast(Any, object())
@@ -594,6 +615,21 @@ class TestGaussiansCompositeMortonSortIntegration(unittest.TestCase):
         # RigidGaussianModel nodes are skipped unless asked for.
         torch.testing.assert_close(dynamic.densities.detach().flatten(), identity)
         torch.testing.assert_close(_invisible_steps(composite, "dynamic_rigids").detach(), identity)
+
+    def test_pending_visibility_follows_the_sort(self) -> None:
+        # The checkpoint sort runs before the batch-end counter update consumes this step's visibility.
+        composite = _make_real_sort_composite()
+        strategy = cast(MCMCStrategy, composite.gaussians_strategy)
+        static = cast(SHGaussianModel, composite.gaussians_nodes["background"])
+        pending = torch.arange(32) % 3 == 0
+        strategy._seen_this_step = {"background": pending.clone(), "dynamic_rigids": pending.clone()}
+
+        composite.morton_sort_gaussians()
+
+        order = static.densities.detach().flatten().long()
+        self.assertFalse(torch.equal(order, torch.arange(32)))
+        torch.testing.assert_close(strategy._seen_this_step["background"], pending[order])
+        torch.testing.assert_close(strategy._seen_this_step["dynamic_rigids"], pending)
 
     def test_mcmc_scenes_rebind_to_the_parameters_the_sort_left_behind(self) -> None:
         # MCMC scenes adopt the row Parameters themselves rather than the node, so the reorder strands them on
@@ -787,6 +823,7 @@ def _make_grouped_gather_composite(
     composite.gaussians_nodes = nodes  # type: ignore[assignment]
     composite._fused_gather_generation_plan = None
     composite._pending_fused_gather_generation_plan_refresh = None
+    composite._dynamic_track_initializations = []
     return composite, nodes
 
 
@@ -829,7 +866,9 @@ class TestGaussiansCompositeGather(unittest.TestCase):
         composite._distillation_active = False
         composite.gaussians_nodes = {}  # type: ignore[assignment]
         composite.trainer_config = cast(Any, SimpleNamespace(world_size=2))
-        composite.config = cast(Any, SimpleNamespace(log_to_prog_bar=False))
+        composite.config = cast(
+            Any, SimpleNamespace(log_to_prog_bar=False, renderer=GSplatRendererConfig(name="3dgut-gsplat"))
+        )
         events: list[str] = []
         strategy = Mock()
         strategy.may_mutate_topology_at.return_value = True
@@ -890,6 +929,7 @@ class TestGaussiansCompositeGather(unittest.TestCase):
                     )
                     strategy.frozen = False
                     strategy._empty_cache_after_parameter_update = False
+                    strategy._seen_this_step = {}
                     composite.gaussians_strategy = strategy
                     count_token = object()
                     composite._fused_gather_generation_plan = cast(Any, _make_generation_plan(("barriers",)))
@@ -2058,7 +2098,7 @@ class TestGaussiansCompositeGather(unittest.TestCase):
             patch.object(composite, "_render_collected", return_value=rendered),
         ):
             result = composite.forward_gaussians(
-                rendering_data_cam=cast(Any, object()),
+                rendering_data_cam=cast(Any, SimpleNamespace(rays_in_camera_space=False)),
                 frame_meta_cam=cast(Any, [object()]),
                 is_training_batch=True,
                 prefetched_parameter_gather=pending,
@@ -2068,6 +2108,54 @@ class TestGaussiansCompositeGather(unittest.TestCase):
         self.assertIs(collect_sensor.call_args.kwargs["gathered_parameters"], gathered)
         self.assertIs(result.rendered_cam, rendered)
         self.assertIsNone(result.rendered_lidar)
+
+    def test_split_validation_forward_gathers_every_node_whatever_the_modality(self) -> None:
+        # Under DDP validation one rank may hold a camera frame while another holds a LiDAR frame. With the
+        # `lidar_layers` split both must still issue the same full-topology gather, or the collectives desync.
+        selected_nodes = list(_GENERATION_PLAN_TEST_NODES)
+        for sensor in ("cam", "lidar"):
+            with self.subTest(sensor=sensor):
+                composite, nodes = _make_grouped_gather_composite()
+                composite.config.lidar_layers = ["road"]
+                for node in nodes.values():
+                    node.record_stream = Mock()  # type: ignore[attr-defined]
+                gathered = {node_id: SimpleNamespace(parameters={}) for node_id in selected_nodes}
+                rendered = SimpleNamespace(visibility=None, cumulated_weights=None)
+                composite._visibility_local_ranges = None
+                composite.camera_extra_ray_signal_infos = cast(Any, ())
+                composite.lidar_extra_ray_signal_infos = cast(Any, ())
+                composite._camera_renderer = cast(Any, object())
+                composite._lidar_renderer = cast(Any, object())
+                stream = SimpleNamespace(wait_stream=Mock())
+                rendering = SimpleNamespace(record_stream=Mock(), rays_in_camera_space=False)
+                frame_meta = SimpleNamespace(record_stream=Mock())
+                sensor_inputs = (
+                    {"rendering_data_cam": rendering, "frame_meta_cam": [frame_meta]}
+                    if sensor == "cam"
+                    else {"rendering_data_lidar": rendering, "frame_meta_lidar": [frame_meta]}
+                )
+
+                with (
+                    patch.object(composite, "_build_frustum_cull", return_value=None),
+                    patch.object(composite, "get_gaussians_node_ids", return_value=selected_nodes),
+                    patch.object(torch.distributed, "is_initialized", return_value=True),
+                    patch.object(torch.distributed, "get_world_size", return_value=2),
+                    patch.object(composite, "_resolve_lidar_stream", return_value=stream),
+                    patch.object(composite, "_record_gathered_parameters_stream"),
+                    patch.object(composite, "_gather_gaussian_parameters_once", return_value=gathered) as gather,
+                    patch.object(composite, "_collect_sensor", return_value=({}, None)) as collect_sensor,
+                    patch.object(composite, "_render_collected", return_value=rendered),
+                    patch.object(composite, "_localize_split_scene_data"),
+                    patch.object(torch.cuda, "current_stream", return_value=stream),
+                    patch.object(torch.cuda, "stream", return_value=nullcontext()),
+                ):
+                    composite.forward_gaussians(**cast(Any, sensor_inputs), is_training_batch=False)
+
+                gather.assert_called_once_with(selected_nodes, prefetched=None)
+                collect_sensor.assert_called_once()
+                self.assertIs(collect_sensor.call_args.kwargs["gathered_parameters"], gathered)
+                expected_nodes = ["road"] if sensor == "lidar" else [n for n in selected_nodes if n != "road"]
+                self.assertEqual(collect_sensor.call_args.args[2], expected_nodes)
 
     def test_unconditional_gaussian_mutators_invalidate_before_mutation(self) -> None:
         composite, _nodes = _make_grouped_gather_composite()
@@ -2192,7 +2280,7 @@ class TestGaussiansCompositeGather(unittest.TestCase):
             patch.object(
                 gaussians_composite_module,
                 "mark_inactive_lidar_tile_rays_inplace",
-                side_effect=lambda *_args: events.append("stamp_labels"),
+                side_effect=lambda *_args, **_kwargs: events.append("stamp_labels"),
             ) as stamp,
         ):
             composite.forward(
@@ -2234,10 +2322,12 @@ class TestGaussiansCompositeGather(unittest.TestCase):
                 side_effect=lambda: events.append("freeze"),
             ) as freeze,
         ):
-            additional = composite.update_step_train_batch_start(epoch=0, global_step=5, system=object())
+            system = Mock()
+            system._apply_training_constraints.side_effect = lambda: events.append("project")
+            additional = composite.update_step_train_batch_start(epoch=0, global_step=5, system=system)
 
         self.assertEqual(additional, {})
-        self.assertEqual(events, ["drain", "freeze"])
+        self.assertEqual(events, ["project", "drain", "freeze"])
         discard.assert_called_once_with(count_token)
         freeze.assert_called_once_with()
         self.assertTrue(composite._distillation_active)
@@ -2678,6 +2768,8 @@ class TestGaussiansCompositeGather(unittest.TestCase):
 
     def test_visibility_ranges_reuse_fused_counts_without_a_collective(self) -> None:
         composite, _first, _second = _make_gather_composite()
+        composite.config.renderer.thin_3dgut.enabled = True
+        composite.config.renderer.thin_3dgut.layer_names = ["first"]
         empty = _FakeGatherNode(0)
         composite.gaussians_nodes["empty"] = cast(BaseGaussianModel, empty)
         gaussian_nodes = ["first", "second", "empty"]
@@ -2792,6 +2884,12 @@ class TestGaussiansCompositeGather(unittest.TestCase):
         unchanged = _FakeGatherNode(1)
         composite = GaussiansComposite.__new__(GaussiansComposite)
         torch.nn.Module.__init__(composite)
+        composite.config = cast(
+            Any,
+            SimpleNamespace(
+                renderer=SimpleNamespace(thin_3dgut=SimpleNamespace(enabled=True, layer_names=["unchanged"]))
+            ),
+        )
         composite.gaussian_process_group = cast(Any, object())
         composite.gaussians_nodes = {"filtering": filtering, "unchanged": unchanged}  # type: ignore[assignment]
         gaussian_nodes = ["filtering", "unchanged"]
@@ -2922,8 +3020,10 @@ class TestGaussiansCompositeGather(unittest.TestCase):
         out = GaussiansRenderReturn(
             opacity=torch.zeros((2, 1)),
             visibility=torch.tensor([False, True, False, True]),
+            visibility_count=torch.tensor([0, 1, 0, 2], dtype=torch.int32),
             frustum_visibility=torch.tensor([True, True, False, True]),
             cumulated_weights=torch.arange(4, dtype=torch.float32),
+            projected_pixel_radius_max=torch.arange(4, dtype=torch.float32),
         )
 
         composite._compact_scene_data_to_local(out)
@@ -2931,8 +3031,10 @@ class TestGaussiansCompositeGather(unittest.TestCase):
         for name in GaussiansRenderReturn._SCENE_LEVEL_FIELDS:
             self.assertEqual(getattr(out, name).shape, (2,), msg=name)
         torch.testing.assert_close(out.visibility, torch.tensor([True, True]))
+        torch.testing.assert_close(out.visibility_count, torch.tensor([1, 2], dtype=torch.int32))
         torch.testing.assert_close(out.frustum_visibility, torch.tensor([True, True]))
         torch.testing.assert_close(out.cumulated_weights, torch.tensor([1.0, 3.0]))
+        torch.testing.assert_close(out.projected_pixel_radius_max, torch.tensor([1.0, 3.0]))
 
     def test_unset_scene_level_fields_stay_none(self) -> None:
         composite, _first, _second = _make_gather_composite()
@@ -2947,6 +3049,87 @@ class TestGaussiansCompositeGather(unittest.TestCase):
         torch.testing.assert_close(out.visibility, torch.tensor([True, True]))
         self.assertIsNone(out.frustum_visibility)
         self.assertIsNone(out.cumulated_weights)
+
+    def test_lidar_layers_split_builds_a_separate_per_sensor_visibility_mapping(self) -> None:
+        # Simuli `lidar_layers` split: the camera and lidar collections render different node subsets,
+        # so each must populate its OWN DDP local ranges -- camera/shared in
+        # `_visibility_local_ranges`, lidar (visibility_slice_key="lidar") in
+        # `_visibility_local_ranges_lidar`. A single shared mapping (the pre-fix behavior) would
+        # mis-compact whichever sensor did not compute it.
+        composite = GaussiansComposite.__new__(GaussiansComposite)
+        torch.nn.Module.__init__(composite)
+        composite.gaussians_nodes = {  # type: ignore[assignment]
+            "cam0": _FakeGatherNode(2),
+            "cam1": _FakeGatherNode(1),
+            "lid0": _FakeGatherNode(2),
+            "lid1": _FakeGatherNode(1),
+        }
+        composite.debug_viz = False
+        composite._visibility_local_ranges = None
+        composite._visibility_local_ranges_lidar = None
+        # The gather borrows the DDP-owned communicator; under the patched world_size=2 below
+        # _get_gaussian_process_group() requires it to be installed.
+        composite.gaussian_process_group = cast(Any, object())
+        composite.collector = MagicMock()
+        rendering_data = cast(
+            RenderingData,
+            SimpleNamespace(timestamps_startend_us_cpu=torch.zeros((1, 2), dtype=torch.int64)),
+        )
+
+        def _collect(nodes: list[str], counts_by_node: dict[str, tuple[int, ...]], slice_key: str | None) -> None:
+            # counts_by_node[node][world_rank=1] must equal the node's local count (_FakeGatherNode size),
+            # else _resolve_visibility_counts fails closed.
+            gathered_total = sum(sum(c) for c in counts_by_node.values())
+            collector = cast(MagicMock, composite.collector)
+            collector.collect.return_value = collect.CollectorResult(
+                positions=torch.empty((gathered_total, 3)),
+                rotations=torch.empty((gathered_total, 4)),
+                scales=torch.empty((gathered_total, 3)),
+                densities=torch.empty((gathered_total, 1)),
+                extra_signal=torch.empty((gathered_total, 0)),
+                camera_extra_signal=torch.empty((gathered_total, 0)),
+                lidar_extra_signal=torch.empty((gathered_total, 0)),
+                features=torch.empty((gathered_total, 0)),
+            )
+            fused_result = _FusedGatherResult(
+                parameters_by_node={n: {"positions": torch.empty((sum(c), 3))} for n, c in counts_by_node.items()},
+                counts_by_node=counts_by_node,
+            )
+            with (
+                patch.object(torch.distributed, "is_initialized", return_value=True),
+                patch.object(torch.distributed, "get_world_size", return_value=2),
+                patch.object(torch.distributed, "get_rank", return_value=1),
+                patch.object(composite, "get_gaussians_node_ids", return_value=nodes),
+                patch.object(
+                    gaussians_composite_module,
+                    "_fused_all_gather_gaussian_parameters",
+                    return_value=fused_result,
+                ),
+                patch.object(gaussians_composite_module, "all_gather_int32") as gather_counts,
+            ):
+                gathered = composite._gather_gaussian_parameters_once(nodes)
+                # Target the private helper, not the public dict-only wrapper: the render path
+                # (_collect_sensor) is what carries `visibility_slice_key`, and the wrapper's callers
+                # (gsplat strategy, ppisp export) are one-off collections outside the split.
+                composite._collect_gaussian_parameters_with_segment_plan(
+                    rendering_data=rendering_data,
+                    is_training_batch=True,
+                    gaussian_nodes=nodes,
+                    gathered_parameters=gathered,
+                    visibility_slice_key=slice_key,
+                )
+            gather_counts.assert_not_called()
+
+        # Lidar subset {lid0, lid1}: gathered 3 and 2, rank 1 -> range (1, 2) at offset 0 and (3+1, 1)=(4, 1)
+        # at offset 3.
+        _collect(["lid0", "lid1"], {"lid0": (1, 2), "lid1": (1, 1)}, slice_key="lidar")
+        # Camera subset {cam0, cam1}: gathered 4 and 4, rank 1 -> range (2, 2) at offset 0 and (4+3, 1)=(7, 1)
+        # at offset 4.
+        _collect(["cam0", "cam1"], {"cam0": (2, 2), "cam1": (3, 1)}, slice_key=None)
+
+        # Each sensor got its own ranges in its own slot; a shared mapping would mis-compact one of them.
+        self.assertEqual(composite._visibility_local_ranges_lidar, ((1, 2), (4, 1)))
+        self.assertEqual(composite._visibility_local_ranges, ((2, 2), (7, 1)))
 
 
 class _IdentityTracksCalib(BaseTracksCalib):
@@ -3070,6 +3253,120 @@ class _FakeRigidGaussianModel(RigidGaussianModel):
 
 @unittest.skipUnless(torch.cuda.is_available(), "CuboidTracks subset operations require CUDA packed ops")
 class TestGaussiansCompositeInsertAsset(unittest.TestCase):
+    def test_actor_edit_registry_skips_calibration_but_queries_still_calibrate(self):
+        composite, rigid, deformable = self._make_composite()
+        calibrated_rigid = CuboidTracks.Ops.clone(rigid.cuboid_tracks)
+        calibrated_deformable = CuboidTracks.Ops.clone(deformable.cuboid_tracks)
+        calibrated_rigid.tracks_poses.vec()[:, 0].add_(7)
+        calibrated_deformable.tracks_poses.vec()[:, 0].sub_(3)
+        barrier = Mock(spec=ConstructionBarriersGaussianModel)
+        barrier.get_actor_cuboid_tracks.return_value = _make_cuboid_tracks(["46", "81"], ["cone", "pole"])
+        del composite.gaussians_nodes
+        composite.gaussians_nodes = {  # type: ignore[assignment]
+            "dynamic_rigids": rigid,
+            "dynamic_deformables": deformable,
+            "barriers": barrier,
+        }
+        with (
+            patch.object(rigid, "get_calibrated_cuboid_tracks", return_value=calibrated_rigid) as rigid_calib,
+            patch.object(
+                deformable, "get_calibrated_cuboid_tracks", return_value=calibrated_deformable
+            ) as deformable_calib,
+        ):
+            metadata = composite.get_actor_edit_cuboid_tracks()
+            rigid_calib.assert_not_called()
+            deformable_calib.assert_not_called()
+            advertised = composite.get_updated_cuboid_tracks()
+            rigid_calib.assert_called_once_with()
+            deformable_calib.assert_called_once_with()
+        self.assertEqual(metadata.tracks_id, ["car-1", "person-1", "46", "81"])
+        self.assertEqual(metadata.tracks_id, advertised.tracks_id)
+        self.assertEqual(metadata.tracks_label_class, advertised.tracks_label_class)
+        torch.testing.assert_close(metadata.tracks_flags, advertised.tracks_flags)
+        torch.testing.assert_close(metadata.cuboids_dims, advertised.cuboids_dims)
+        torch.testing.assert_close(metadata.tracks_poses.vec()[:, 0], torch.zeros(8, device=TEST_DEVICE))
+        torch.testing.assert_close(
+            advertised.tracks_poses.vec()[:, 0], torch.tensor([7, 7, -3, -3, 0, 0, 0, 0], device=TEST_DEVICE).float()
+        )
+        barrier.get_actor_cuboid_tracks.assert_called_once()
+        metadata.cuboids_dims.add_(1)
+        torch.testing.assert_close(rigid.cuboid_tracks.cuboids_dims, torch.ones(1, 3, device=TEST_DEVICE))
+        torch.testing.assert_close(
+            barrier.get_actor_cuboid_tracks.return_value.cuboids_dims, torch.ones(2, 3, device=TEST_DEVICE)
+        )
+
+    def test_actor_registry_includes_model_only_barriers_without_datasource_tracks(self):
+        composite, dynamic_rigids, dynamic_deformables = self._make_composite()
+        barrier_tracks = _make_cuboid_tracks(["46", "81"], ["cone", "pole"])
+        barrier = Mock(spec=ConstructionBarriersGaussianModel)
+        barrier.get_actor_cuboid_tracks.return_value = barrier_tracks
+        # Keep real ordinary nodes, but isolate the module inventory for this
+        # registry-only check (the mock is not a torch Module).
+        del composite.gaussians_nodes
+        composite.gaussians_nodes = {  # type: ignore[assignment]
+            "dynamic_rigids": dynamic_rigids,
+            "dynamic_deformables": dynamic_deformables,
+            "barriers": barrier,
+        }
+        exported = composite.get_updated_cuboid_tracks()
+        self.assertEqual(exported.tracks_id, ["car-1", "person-1", "46", "81"])
+        self.assertEqual(exported.tracks_label_class, ["automobile", "pedestrian", "cone", "pole"])
+        self.assertEqual(composite.cuboid_tracks.tracks_id, ["car-1", "person-1"])
+
+    def test_actor_registry_skips_ambiguous_construction_layer_and_caches_validation(self):
+        composite, dynamic_rigids, _ = self._make_composite()
+        dynamic_rigids.cuboid_tracks.tracks_data.tracks_id[:] = ["000046"]
+        barrier = Mock(spec=ConstructionBarriersGaussianModel)
+        barrier.get_actor_cuboid_tracks.return_value = _make_cuboid_tracks(["46"], ["cone"])
+        del composite.gaussians_nodes
+        composite.gaussians_nodes = {"dynamic_rigids": dynamic_rigids, "barriers": barrier}  # type: ignore[assignment]
+        with self.assertLogs("nurec.models.gaussians.gaussians_composite", level="WARNING") as warnings:
+            self.assertEqual(composite.get_updated_cuboid_tracks().tracks_id, ["000046"])
+        self.assertIn("retaining original rendering", warnings.output[0])
+        self.assertEqual(composite.get_updated_cuboid_tracks().tracks_id, ["000046"])
+        self.assertEqual(composite.get_actor_edit_cuboid_tracks().tracks_id, ["000046"])
+        barrier.get_actor_cuboid_tracks.assert_called_once()
+        # A topology change invalidates the policy; the repaired layer becomes
+        # editable again rather than being permanently disabled in the model.
+        dynamic_rigids.cuboid_tracks.tracks_data.tracks_id[:] = ["car-1"]
+        self.assertEqual(composite.get_updated_cuboid_tracks().tracks_id, ["car-1", "46"])
+        self.assertEqual(barrier.get_actor_cuboid_tracks.call_count, 2)
+
+    def test_actor_registry_preserves_legacy_dynamic_source_variants(self):
+        composite, dynamic_rigids, _ = self._make_composite()
+        variants = ["46@camera", "46@lidar"]
+        dynamic_rigids.cuboid_tracks = _make_cuboid_tracks(variants, ["automobile"] * 2)
+        del composite.gaussians_nodes
+        composite.gaussians_nodes = {"dynamic_rigids": dynamic_rigids}  # type: ignore[assignment]
+        self.assertEqual(composite.get_updated_cuboid_tracks().tracks_id, variants)
+
+    def test_actor_registry_skips_invalid_barrier_metadata_once_without_losing_vehicles(self):
+        composite, dynamic_rigids, _ = self._make_composite()
+        barrier = Mock(spec=ConstructionBarriersGaussianModel)
+        barrier.get_actor_cuboid_tracks.side_effect = ValueError("Invalid barrier actor geometry")
+        del composite.gaussians_nodes
+        composite.gaussians_nodes = {"dynamic_rigids": dynamic_rigids, "barriers": barrier}  # type: ignore[assignment]
+        with self.assertLogs("nurec.models.gaussians.gaussians_composite", level="WARNING"):
+            self.assertEqual(composite.get_updated_cuboid_tracks().tracks_id, ["car-1"])
+        self.assertEqual(composite.get_updated_cuboid_tracks().tracks_id, ["car-1"])
+        self.assertEqual(composite.get_actor_edit_cuboid_tracks().tracks_id, ["car-1"])
+        barrier.get_actor_cuboid_tracks.assert_called_once()
+
+    def test_actor_registry_disables_both_ambiguous_construction_owners(self):
+        composite, dynamic_rigids, _ = self._make_composite()
+        barriers = [Mock(spec=ConstructionBarriersGaussianModel) for _ in range(2)]
+        for barrier, track_id in zip(barriers, ["46", "000046@source"]):
+            barrier.get_actor_cuboid_tracks.return_value = _make_cuboid_tracks([track_id], ["cone"])
+        del composite.gaussians_nodes
+        composite.gaussians_nodes = {  # type: ignore[assignment]
+            "dynamic_rigids": dynamic_rigids,
+            "barriers-a": barriers[0],
+            "barriers-b": barriers[1],
+        }
+        with self.assertLogs("nurec.models.gaussians.gaussians_composite", level="WARNING") as warnings:
+            self.assertEqual(composite.get_updated_cuboid_tracks().tracks_id, ["car-1"])
+        self.assertEqual(len(warnings.output), 2)
+
     def _make_composite(self) -> tuple[GaussiansComposite, _FakeRigidGaussianModel, _FakeRigidGaussianModel]:
         existing_tracks = _make_cuboid_tracks(["car-1", "person-1"], ["automobile", "pedestrian"])
         dynamic_rigids_config = OmegaConf.create({"is_dynamic": True, "label_classes": ["automobile"]})
@@ -3121,6 +3418,7 @@ class TestGaussiansCompositeInsertAsset(unittest.TestCase):
         self.assertEqual(dynamic_rigids.cuboid_tracks.tracks_label_class, ["automobile", "other"])
         self.assertEqual(composite.cuboid_tracks.tracks_id, ["car-1", "person-1", "cone-1"])
         self.assertIn("cone-1", composite.get_updated_cuboid_tracks().tracks_id)
+        self.assertIn("cone-1", composite.get_actor_edit_cuboid_tracks().tracks_id)
 
     def test_repeated_unrecognized_insert_label_uses_dynamic_rigids_fallback(self):
         composite, dynamic_rigids, dynamic_deformables = self._make_composite()
@@ -3134,6 +3432,17 @@ class TestGaussiansCompositeInsertAsset(unittest.TestCase):
         self.assertEqual([call[0] for call in dynamic_rigids.insert_calls], ["cone-1", "cone-2"])
         self.assertEqual(dynamic_deformables.insert_calls, [])
         self.assertEqual(dynamic_rigids.cuboid_tracks.tracks_id, ["car-1", "cone-1", "cone-2"])
+        mapping = composite.obj_track_ids["dynamic_rigids"]
+        self.assertEqual(mapping.track_ids, ["car-1", "cone-1", "cone-2"])
+        self.assertEqual(mapping.global_unique_track_idx.tolist(), [0, 2, 3])
+
+        # Adding an ordinary vehicle must retain earlier fallback construction actors.
+        composite.insert_asset(
+            object(), _make_cuboid_tracks(["car-2"], ["automobile"]), torch.zeros(3, device=TEST_DEVICE)
+        )
+        mapping = composite.obj_track_ids["dynamic_rigids"]
+        self.assertEqual(mapping.track_ids, ["car-1", "cone-1", "cone-2", "car-2"])
+        self.assertEqual(mapping.global_unique_track_idx.tolist(), [0, 2, 3, 4])
 
     def test_recognized_insert_label_does_not_use_dynamic_rigids_fallback(self):
         composite, dynamic_rigids, dynamic_deformables = self._make_composite()
@@ -3439,13 +3748,16 @@ class _StubRenderer:
         self._fourier_fold_ref = "SENTINEL"
         self.queries: list[dict] = []
 
-    def band0_fold_supported(self, *, is_camera, features_dim, extra_signal_dim, sensor_extra_signal_dim):
+    def band0_fold_supported(
+        self, *, is_camera, features_dim, extra_signal_dim, sensor_extra_signal_dim, requested_outputs=EVERY_OUTPUT
+    ):
         self.queries.append(
             {
                 "is_camera": is_camera,
                 "features_dim": features_dim,
                 "extra_signal_dim": extra_signal_dim,
                 "sensor_extra_signal_dim": sensor_extra_signal_dim,
+                "requested_outputs": requested_outputs,
             }
         )
         return self.fold_supported
@@ -3566,6 +3878,18 @@ class TestSparseSegmentPlanning(unittest.TestCase):
             composite._layers_config.camera_extra_signal_dim = 4
             with self.assertRaisesRegex(ValueError, "extra signals"):
                 composite._sparse_segment_plan_enabled(is_training_batch=False)
+            self.assertTrue(
+                composite._sparse_segment_plan_enabled(
+                    is_training_batch=False,
+                    requested_outputs=RequestedOutputs(distance=True, extra_signals=False),
+                ),
+                "a frame that reads no extra signals renders none, whatever the gates allow",
+            )
+            with self.assertRaisesRegex(ValueError, "extra signals"):
+                composite._sparse_segment_plan_enabled(
+                    is_training_batch=False,
+                    requested_outputs=RequestedOutputs(distance=False, extra_signals=True),
+                )
             self.assertTrue(
                 composite._sparse_segment_plan_enabled(is_training_batch=False, sensor_name="lidar"),
                 "camera-only signals do not affect LiDAR",
@@ -3716,6 +4040,62 @@ class TestGaussiansCompositeStaticCollectCache(unittest.TestCase):
                     )
 
     # ---- invariant 1: camera parity across frame timestamps (copy-back correctness) ----
+    def test_actor_edited_sh_layers_bypass_cache_without_poisoning_unedited_frames(self):
+        collector = CreateGaussianParameterCollector(self._layers_config([self._sh_config()]))
+        composite = self._make_cache_composite(enabled=True, collector=collector)
+        original = self._sh_layer_data(12)
+        frame = LayersData(layers=[original], frame_timestamp_us=100000)
+        with torch.no_grad():
+            baseline, _, _ = composite._collect_maybe_static_cached(frame, None, is_camera=True)
+            baseline = collect.CollectorResult(**{f.name: getattr(baseline, f.name).clone() for f in fields(baseline)})
+            for translation in (1.0, 2.0, -1.0):
+                edited = replace(original, positions=original.positions + translation)
+                edited_frame = LayersData(layers=[edited], frame_timestamp_us=100000)
+                result, _, _ = composite._collect_maybe_static_cached(
+                    edited_frame, None, is_camera=True, construction_edits=True
+                )
+                self._assert_results_equal(result, collector.collect(edited_frame))
+            restored, _, _ = composite._collect_maybe_static_cached(frame, None, is_camera=True)
+            self._assert_results_equal(restored, baseline)
+
+    def test_vehicle_only_static_collect_timing_and_warm_cache_parity(self):
+        """Report native-collector cost, not a full camera/RPC or PaCSim benchmark.
+
+        Force the old MR's global bypass for the reference measurement. Timing
+        is diagnostic only; correctness/cache routing, not a hardware-dependent
+        speed threshold, is the regression gate.
+        """
+        collector = CreateGaussianParameterCollector(self._layers_config([self._sh_config(), self._rigid_config()]))
+        composite = self._make_cache_composite(enabled=True, collector=collector)
+        static_rows, vehicle_rows = 262144, 64
+        frame = LayersData(
+            layers=[self._sh_layer_data(static_rows), self._rigid_layer_data(vehicle_rows, [1.0, 0.0, 0.0])],
+            frame_timestamp_us=100000,
+        )
+        timings = {}
+        with torch.no_grad():
+            expected = collector.collect(frame)
+            for label, bypass in (("legacy_global_bypass", True), ("scoped_vehicle_only_cache", False)):
+                for _ in range(3):
+                    composite._collect_maybe_static_cached(frame, None, is_camera=True, construction_edits=bypass)
+                torch.cuda.synchronize()
+                samples = []
+                for _ in range(20):
+                    start = time.perf_counter()
+                    actual, _, _ = composite._collect_maybe_static_cached(
+                        frame, None, is_camera=True, construction_edits=bypass
+                    )
+                    torch.cuda.synchronize()
+                    samples.append((time.perf_counter() - start) * 1000)
+                self._assert_results_equal(actual, expected)
+                if not bypass:
+                    self.assertEqual(actual.positions.data_ptr(), composite._static_collect_cache.positions.data_ptr())
+                timings[label] = float(np.median(samples))
+        print(
+            f"VEHICLE_ONLY_NATIVE_COLLECT_TIMING static_rows={static_rows} vehicle_rows={vehicle_rows} "
+            f"samples=20 median_ms={timings}; not full-camera/RPC latency"
+        )
+
     def test_camera_sparse_matches_dense_across_timestamps(self):
         collector = CreateGaussianParameterCollector(self._layers_config([self._sh_config(), self._rigid_config()]))
         composite = self._make_cache_composite(enabled=True, collector=collector)
@@ -4068,6 +4448,20 @@ class TestGaussiansCompositeStaticCollectCache(unittest.TestCase):
         self.assertEqual(query["features_dim"], self.ALBEDO_DIM + self.SPECULAR_DIM)
         self.assertEqual(query["sensor_extra_signal_dim"], self.CAMERA_EXTRA_DIM)
 
+    def test_fold_query_carries_the_outputs_the_render_will_be_asked_for(self):
+        # The fold is decided per frame, for the outputs that frame renders: the collect hands
+        # the renderer's predicate the request the matching render call receives.
+        collector, fold_layer = self._fold_scene()
+        composite = self._make_cache_composite(enabled=True, collector=collector)
+        frame = LayersData(layers=[fold_layer, self._rigid_layer_data(16, [1.0, 0.0, 0.0])], frame_timestamp_us=5000)
+        color_only = RequestedOutputs(distance=False, extra_signals=False)
+        with torch.no_grad():
+            composite._collect_maybe_static_cached(frame, None, is_camera=True)
+            composite._collect_maybe_static_cached(frame, None, is_camera=True, requested_outputs=color_only)
+        self.assertEqual(
+            [query["requested_outputs"] for query in composite._camera_renderer.queries], [EVERY_OUTPUT, color_only]
+        )
+
     def test_dynamic_suffix_is_collected_into_the_cache_without_a_second_buffer(self):
         # The dynamic layers are a contiguous suffix, so they are collected straight
         # into the cached buffer's tail. Allocating a second full result to copy back
@@ -4402,6 +4796,15 @@ class TestGaussiansCompositeStaticCollectCache(unittest.TestCase):
             "shrinking must reuse the buffer, not reallocate it",
         )
 
+        # A complete empty snapshot removes every tracked row while preserving
+        # the background cache; a following default frame must restore the tail.
+        empty = LayersData(layers=[static_sh, self._rigid_layer_data(0, [0.0, 0.0, 0.0])], frame_timestamp_us=250000)
+        with torch.no_grad():
+            empty_result, _, _ = composite._collect_maybe_static_cached(empty, None, is_camera=True)
+            dense_empty = collector.collect(empty, layer_indices=None)
+        self.assertEqual(empty_result.positions.shape[0], 64)
+        self._assert_results_equal(empty_result, dense_empty, msg="explicit zero actors")
+
         # Back up to the original size: still correct, and still the same buffer.
         with torch.no_grad():
             regrown, _, _ = composite._collect_maybe_static_cached(big, None, is_camera=True)
@@ -4662,6 +5065,65 @@ def _make_tileless_rendering_data(h: int, w: int) -> RenderingData:
 
 
 class TestSharedCameraPostProcessing(unittest.TestCase):
+    def test_tile_local_rays_require_supported_components(self) -> None:
+        trainer = TrainerConfig(
+            max_epochs=1,
+            check_val_every_n_epoch=1,
+            precision="32",
+            log_every_n_steps=1,
+            enable_progress_bar=False,
+            num_sanity_val_steps=0,
+        )
+        composite = GaussiansComposite.__new__(GaussiansComposite)
+        BaseModel.__init__(composite, OmegaConf.create({}))
+        composite._camera_renderer = GSplatRenderer(GSplatRendererConfig(name="3dgut-gsplat"), composite)
+        composite.background = SkyEnvMapBackground(
+            SkyEnvMapBackgroundConfig(
+                name="sky-env-map",
+                envmap_type="cubemap",
+                width=8,
+                height=8,
+                min_grad_updates=0,
+                should_inpaint=False,
+                inpaint_threshold=0.05,
+                inpaint_kernel_size=1,
+            ),
+            trainer,
+        )
+        composite.post_processings = TypedModuleList(
+            [PPISPPostProcessing(PPISPPostProcessingConfig(name="ppisp-post-processing"), trainer, [1], [])]
+        )
+        composite._component_only_mask_spec = None
+        composite.eval()
+        self.assertTrue(composite.supports_tile_local_camera_rays())
+
+        composite._component_only_mask_spec = ComponentOnlyMaskSpec(
+            supervised_layers={},
+            carved_layers={},
+            disabled_track_regions={},
+            include_residual=False,
+            include_sky=False,
+            sky_class_id=None,
+            ego_class_id=None,
+        )
+        self.assertFalse(composite.supports_tile_local_camera_rays())
+
+        composite._component_only_mask_spec = None
+        composite.post_processings = TypedModuleList(
+            [
+                DinoV2PEPostProcessing(
+                    DINOv2PEPostProcessingConfig(
+                        name="dinov2-pe-post-processing", test_no_pe_map=False, pe_height=2, pe_width=2, n_dims=4
+                    ),
+                    trainer,
+                    [1],
+                    [],
+                )
+            ]
+        )
+        composite.eval()
+        self.assertFalse(composite.supports_tile_local_camera_rays())
+
     def test_shared_scene_requires_one_frame_interval_and_inference(self) -> None:
         rendering = RenderingData.collate_fn(
             [_make_tileless_rendering_data(2, 3), _make_tileless_rendering_data(2, 3)],
@@ -4789,6 +5251,98 @@ class TestSharedCameraPostProcessing(unittest.TestCase):
         rgb = cast(torch.Tensor, cast(GaussiansRenderReturn, out.rendered_cam).rgb).reshape(2, h, w, 3)
         torch.testing.assert_close(rgb[0], rendering.rays[0, ..., 3:] + 2)
         torch.testing.assert_close(rgb[1], rendering.rays[1, ..., 3:] + 5)
+        # The RGB before post-processing is copied only for a forward that asks for it.
+        self.assertIsNone(cast(GaussiansRenderReturn, out.rendered_cam).extra_ray_signals)
+        out = composite.forward(
+            batch,
+            enable_pp=True,
+            render_background=True,
+            clamp_output=False,
+            shared_camera_scene=True,
+            keep_rgb_before_post_processing=True,
+        )
+        extras = cast(GaussiansRenderReturn, out.rendered_cam).extra_ray_signals
+        assert extras is not None
+        torch.testing.assert_close(
+            cast(torch.Tensor, extras.rgb_before_post_processing), rendering.rays[..., 3:].reshape(-1, 3)
+        )
+
+
+class TestSkyEnvMapDistributedParticipation(unittest.TestCase):
+    def test_training_forward_tracks_sky_once_with_or_without_camera_render(self) -> None:
+        cases = (
+            ("camera-render", True, True, True, False),
+            ("camera-background-disabled", True, False, False, False),
+            ("lidar-only", False, True, False, True),
+            ("lidar-background-disabled", False, False, False, False),
+        )
+
+        for name, has_camera, render_background, expect_regular_tracking, expect_empty_tracking in cases:
+            with self.subTest(name=name):
+                rendering_camera = _make_tileless_rendering_data(2, 2) if has_camera else None
+                rendered_camera = (
+                    GaussiansRenderReturn(
+                        rgb=torch.zeros(4, 3, device=TEST_DEVICE),
+                        opacity=torch.ones(4, 1, device=TEST_DEVICE),
+                    )
+                    if has_camera
+                    else None
+                )
+                composite = GaussiansComposite.__new__(GaussiansComposite)
+                torch.nn.Module.__init__(composite)
+                composite.config = cast(
+                    Any,
+                    SimpleNamespace(renderer=SimpleNamespace(active_tile_mask=ActiveTileMaskConfig(enabled=False))),
+                )
+                composite.post_processings = []  # type: ignore[assignment]
+                composite.saturate_radiance = False
+                composite._fused_gather_generation_plan = None
+                composite._pending_fused_gather_generation_plan_refresh = None
+                background = gaussians_composite_module.SkyEnvMapBackground.__new__(
+                    gaussians_composite_module.SkyEnvMapBackground
+                )
+                torch.nn.Module.__init__(background)
+                background.config = cast(Any, SimpleNamespace(filter_texture_updates_by_sky=False))
+                composite.background = background
+
+                batch = DataAndRenderingBatch(
+                    data=DataBatch(idx=0, worker_id=None, sequence_id=["dummy"], lidar=None, camera=None),
+                    rendering=RenderingBatch(camera=rendering_camera, lidar=None),
+                )
+
+                with (
+                    patch.object(composite, "_maybe_prefetch_gaussian_parameter_gather", return_value=None),
+                    patch.object(
+                        composite,
+                        "forward_gaussians",
+                        return_value=GaussiansCompositeReturn(rendered_cam=rendered_camera),
+                    ),
+                    patch.object(
+                        gaussians_composite_module.SkyEnvMapBackground,
+                        "forward",
+                        return_value=None,
+                    ) as regular_tracking,
+                    patch.object(
+                        background,
+                        "participate_in_empty_training_gradient_tracking",
+                    ) as empty_tracking,
+                ):
+                    composite.forward(
+                        batch,
+                        is_training_batch=True,
+                        render_background=render_background,
+                        enable_pp=False,
+                        clamp_output=False,
+                    )
+
+                if expect_empty_tracking:
+                    empty_tracking.assert_called_once_with()
+                else:
+                    empty_tracking.assert_not_called()
+                if expect_regular_tracking:
+                    regular_tracking.assert_called_once()
+                else:
+                    regular_tracking.assert_not_called()
 
 
 class TestActiveTilingWithoutTileGeometry(unittest.TestCase):
@@ -5069,6 +5623,32 @@ def _make_active_tiling_composite(
         renderer=SimpleNamespace(active_tile_mask=ActiveTileMaskConfig(enabled=True, strategy=strategy))
     )
     return composite
+
+
+@pytest.mark.parametrize("mode", ["macro-auto", "macro-8"])
+@pytest.mark.parametrize("mask_input", ["none", "labels", "mask"])
+def test_macro_tiling_accepts_only_unmasked_camera_inputs(mode: CameraTilingMode, mask_input: str) -> None:
+    composite = _make_active_tiling_composite()
+    model = Mock(spec=BaseModel)
+    model.serialize_to_json_dict.return_value = {}
+    config = GSplatRendererConfig(
+        name="3dgut-gsplat", camera_tiling_mode=mode, active_tile_mask=ActiveTileMaskConfig(enabled=True)
+    )
+    composite._camera_renderer = GSplatRenderer(config, model)
+    rd_cam = _make_tileless_rendering_data(8, 8)
+    rd_lidar = _make_tileless_rendering_data(4, 16)
+    if mask_input == "labels":
+        rd_cam.ray_flags = torch.zeros(1, 8, 8, 1, dtype=torch.int32, device=TEST_DEVICE)
+    elif mask_input == "mask":
+        rd_cam.active_tile_mask = torch.ones(1, 1, 1, dtype=torch.bool, device=TEST_DEVICE)
+
+    if mask_input == "none":
+        composite._maybe_compute_active_tile_masks(rd_cam, rd_lidar, cam_sensor_idx=3)
+        assert rd_cam.active_tile_mask is None
+        assert rd_lidar.active_tile_mask is None
+    else:
+        with pytest.raises(ValueError, match="Active tile masks require camera_tiling_mode='plain'"):
+            composite._maybe_compute_active_tile_masks(rd_cam, rd_lidar, cam_sensor_idx=3)
 
 
 def test_eager_and_lazy_active_tile_mapping_use_one_cache_builder() -> None:
@@ -5474,17 +6054,34 @@ class _MotionCollectionBackend:
                 dtype=torch.int64,
                 device=data.tracks_poses.device,
             )
-        return (
-            data.tracks_poses[data.tracks_packinfo[:, 0].long()],
-            data.tracks_packinfo[:, 1] > 0,
-            timestamps,
-        )
+        # The production shader emits an identity pose and inside=False for an
+        # empty owner slot; do not index its start into another selected track.
+        inside = data.tracks_packinfo[:, 1] > 0
+        starts = data.tracks_packinfo[:, 0].long()
+        fallback = data.tracks_poses.new_tensor([[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]])
+        poses = torch.cat((data.tracks_poses, fallback), dim=0)
+        safe_starts = torch.where(inside, starts, torch.full_like(starts, len(data.tracks_poses)))
+        return poses[safe_starts], inside, timestamps
 
-    def collect(self, data: LayersData, layer_indices=None, segments=None) -> CollectorResult:
+    def collect(
+        self,
+        data: LayersData,
+        layer_indices=None,
+        segments=None,
+        geometry_only: bool = False,
+    ) -> CollectorResult:
         assert segments is None
+        assert not geometry_only
         self.layers = [cast(LayerDataRigid, layer) for layer in data.layers]
         return CollectorResult(
-            positions=torch.cat([layer.positions + layer.poses[layer.tracks_ids.long(), :3] for layer in self.layers]),
+            positions=torch.cat(
+                [
+                    layer.positions + layer.poses[layer.tracks_ids.long(), :3]
+                    if isinstance(layer, LayerDataRigid)
+                    else layer.positions
+                    for layer in self.layers
+                ]
+            ),
             rotations=torch.cat([layer.rotations for layer in self.layers]),
             scales=torch.cat([layer.scales for layer in self.layers]),
             densities=torch.cat([layer.densities for layer in self.layers]),
@@ -5578,6 +6175,163 @@ def _make_public_motion_collection(device: torch.device = torch.device("cpu"), *
     return composite, owner, dependent, rendering, delta, parameters, backend
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Exercise real packed tracks and Gaussian collection")
+@pytest.mark.parametrize("sensor_name", ["cam", "lidar"])
+@pytest.mark.parametrize("cache_static_gaussians", [False, True])
+def test_vehicle_only_snapshot_preserves_and_restores_original_construction(
+    sensor_name: str, cache_static_gaussians: bool
+) -> None:
+    composite, owner, dependent, rendering, _delta, _parameters, _backend = _make_public_motion_collection(
+        torch.device("cuda")
+    )
+    barrier = ConstructionBarriersGaussianModel.__new__(ConstructionBarriersGaussianModel)
+    torch.nn.Module.__init__(barrier)
+    barrier.config = cast(Any, SimpleNamespace(fourier_features_dim=1))
+    barrier.start_end_timestamp_us = (0, 1)
+    barrier._cuboid_records = [
+        {
+            "track_id": track_id,
+            "class_id": class_id,
+            "center_nurec": [center, 0, 0],
+            "dimensions_m": [0.5, 0.5, 1],
+            "rotation_nurec": np.eye(3).tolist(),
+        }
+        for track_id, class_id, center in ((7, 12, 3), (11, 13, 4), (25, 16, 5))
+    ]
+    barrier.positions = torch.nn.Parameter(torch.tensor([[3.1, 0, 0], [4.1, 0, 0], [5.1, 0, 0]], device="cuda"))
+    barrier.barrier_object_id = torch.nn.Buffer(torch.tensor([7, 11, 25], device="cuda"))
+    parameters = {
+        "positions": barrier.positions,
+        "rotations": torch.tensor([[1.0, 0, 0, 0]], device="cuda").repeat(3, 1),
+        "scales": torch.zeros(3, 3, device="cuda"),
+        "densities": torch.zeros(3, 1, device="cuda"),
+        "features_albedo": torch.zeros(3, 3, device="cuda"),
+        "features_specular": torch.zeros(3, 45, device="cuda"),
+        **{
+            name: torch.empty(3, 0, device="cuda")
+            for name in ("extra_signal", "camera_extra_signal", "lidar_extra_signal")
+        },
+    }
+    original_parameters = {name: value.clone() for name, value in parameters.items()}
+    cast(Any, barrier).get_parameters = Mock(side_effect=lambda: dict(parameters))
+    composite.gaussians_nodes["barriers"] = barrier
+    composite.obj_track_ids["barriers"] = cast(Any, SimpleNamespace(is_empty=lambda: False))
+    composite.config.layers = {name: SimpleNamespace(render_in_lidar=True) for name in composite.gaussians_nodes}
+    config_types: tuple[type[LayerConfigSH], ...] = (LayerConfigRigid, LayerConfigRigid, LayerConfigSH)
+    collector = CreateGaussianParameterCollector(
+        LayersConfig(
+            layers=[
+                config_type(
+                    rotation_activation=RotationActivation.NORMALIZE,
+                    scale_activation=ScaleActivation.EXP,
+                    density_activation=DensityActivation.SIGMOID,
+                    fourier_features_dim=1,
+                    embed_config=None,
+                )
+                for config_type in config_types
+            ],
+            extra_signal_dim=0,
+            camera_extra_signal_dim=0,
+            lidar_extra_signal_dim=0,
+            albedo_dim=3,
+            specular_dim=45,
+            sh_features_dtype="fp16",
+        )
+    )
+    composite.collector = owner.collector = dependent.collector = barrier.collector = collector
+    composite.config.renderer.cache_static_gaussians = cache_static_gaussians
+    composite.eval()
+    if sensor_name == "lidar":
+        rendering.rays_timestamps_us = torch.zeros(1, 4, 4, 1, dtype=torch.int64, device="cuda")
+
+    def collect_snapshot(tracks: CuboidTracks | None) -> dict[str, torch.Tensor]:
+        return composite.collect_gaussian_parameters(
+            rendering, edited_cuboid_tracks=tracks, sensor_name=sensor_name, is_camera=sensor_name == "cam"
+        )
+
+    with (
+        torch.no_grad(),
+        patch.object(barrier, "get_layer_data", wraps=barrier.get_layer_data) as layer_data,
+        patch.object(
+            composite, "_collect_maybe_static_cached", wraps=composite._collect_maybe_static_cached
+        ) as collect_cached,
+    ):
+        original = {name: value.clone() for name, value in collect_snapshot(None).items()}
+        vehicle_tracks = owner.get_calibrated_cuboid_tracks()
+        for tracks in (vehicle_tracks, CuboidTracks.Factory.empty(device=barrier.positions.device)):
+            actual = collect_snapshot(tracks)
+            assert layer_data.call_args.args[0].tracks_edit is None
+            assert collect_cached.call_args.kwargs["construction_edits"] is False
+            torch.testing.assert_close(actual["positions"][-3:], original["positions"][-3:], atol=0, rtol=0)
+            assert composite._collected_edit_layouts[sensor_name]["barriers"].kept_rows is None
+            if cache_static_gaussians:
+                assert actual["positions"].data_ptr() == composite._static_collect_cache.positions.data_ptr()
+
+        # A transform list naming only a vehicle also leaves the static SH
+        # layer and its warm cache alone.
+        transformed = composite.collect_gaussian_parameters(
+            rendering,
+            track_transform_ids=["a"],
+            track_transforms=torch.tensor([[0, 0, 0, 0, 0, 0, 1]], dtype=torch.float32, device="cuda"),
+            sensor_name=sensor_name,
+            is_camera=sensor_name == "cam",
+        )
+        assert layer_data.call_args.args[0].tracks_edit is None
+        assert collect_cached.call_args.kwargs["construction_edits"] is False
+        torch.testing.assert_close(transformed["positions"], original["positions"])
+
+        # A nonempty construction subset remains authoritative, including deletion
+        # of omitted construction actors. This request edits only cone 7.
+        construction = CuboidTracks.Ops.subset_from_tracks_id(barrier.get_actor_cuboid_tracks(), ["7"])
+        shifted_poses = construction.tracks_poses.vec().clone()
+        shifted_poses[:, 0] += 2
+        construction = CuboidTracks.Ops.clone(construction, tracks_poses=lt.SE3.InitFromVec(shifted_poses))
+        mixed = CuboidTracks.Ops.concatenate([vehicle_tracks, construction])
+        edited = collect_snapshot(mixed)
+        assert collect_cached.call_args.kwargs["construction_edits"] is True
+        assert layer_data.call_args.args[0].tracks_edit.mapping.tolist() == [0]
+        assert edited["positions"].shape[0] == original["positions"].shape[0] - 2
+        torch.testing.assert_close(
+            edited["positions"][-1], original["positions"][-3] + original["positions"].new_tensor([2, 0, 0])
+        )
+
+        construction_only = collect_snapshot(construction)
+        assert collect_cached.call_args.kwargs["construction_edits"] is True
+        assert construction_only["positions"].shape == edited["positions"].shape
+        torch.testing.assert_close(construction_only["positions"][:-1], original["positions"][:-3])
+        torch.testing.assert_close(construction_only["positions"][-1], edited["positions"][-1])
+
+        # The next vehicle-only request must restore all three original objects,
+        # while continuing to apply the vehicle pose edits from that request.
+        moved_vehicle_poses = vehicle_tracks.tracks_poses.vec().clone()
+        moved_vehicle_poses[:, 0] += 10
+        moved_vehicles = CuboidTracks.Ops.clone(vehicle_tracks, tracks_poses=lt.SE3.InitFromVec(moved_vehicle_poses))
+        restored = collect_snapshot(moved_vehicles)
+        assert layer_data.call_args.args[0].tracks_edit is None
+        assert collect_cached.call_args.kwargs["construction_edits"] is False
+        torch.testing.assert_close(restored["positions"][-3:], original["positions"][-3:], atol=0, rtol=0)
+        torch.testing.assert_close(
+            restored["positions"][:-3], original["positions"][:-3] + original["positions"].new_tensor([10, 0, 0])
+        )
+        for name, value in parameters.items():
+            torch.testing.assert_close(value, original_parameters[name], atol=0, rtol=0)
+        torch.testing.assert_close(collect_snapshot(None)["positions"], original["positions"], atol=0, rtol=0)
+
+        # Ambiguous legacy IDs quarantine this construction layer, not the
+        # scene. A vehicle request with that numeric ID must never move/delete
+        # the construction object or fail the RGB/LiDAR render collection.
+        owner.cuboid_tracks.tracks_data.tracks_id[0] = "0007@vehicle"
+        advertised = composite.get_updated_cuboid_tracks()
+        assert all(label == "automobile" for label in advertised.tracks_label_class)
+        collided = collect_snapshot(owner.get_calibrated_cuboid_tracks())
+        assert layer_data.call_args.args[0].tracks_edit is None
+        assert collect_cached.call_args.kwargs["construction_edits"] is False
+        torch.testing.assert_close(collided["positions"][-3:], original["positions"][-3:], atol=0, rtol=0)
+
+        owner.cuboid_tracks.tracks_data.tracks_id[0] = "a"
+        assert {"7", "11", "25"}.issubset(composite.get_updated_cuboid_tracks().tracks_id)
+
+
 class TestGaussiansCompositePreparedMotion(unittest.TestCase):
     @staticmethod
     def _use_native_collector(
@@ -5653,6 +6407,23 @@ class TestGaussiansCompositePreparedMotion(unittest.TestCase):
                     expected = composite.collect_gaussian_parameters(rendering, gaussian_nodes=["lights"])
                     torch.testing.assert_close(layer.positions + layer.poses[ids.long(), :3], expected["positions"])
                     delta.add_(1)
+
+    def test_standalone_empty_owner_edit_retains_fresh_motion_and_gaussian_rows(self) -> None:
+        _composite, owner, dependent, rendering, delta, params, _backend = _make_public_motion_collection()
+        empty_edit = LayerTrackIds.Edit(
+            cuboid_tracks=CuboidTracks.Factory.empty(device=owner.cuboid_tracks.device),
+            mapping=torch.empty(0, dtype=torch.long),
+        )
+        with torch.no_grad():
+            for node, name in ((owner, "body"), (dependent, "lights")):
+                context = BaseGaussianModel.CollectionContext(
+                    rendering_data=rendering, is_training_batch=False, tracks_edit=empty_edit
+                )
+                layer = node.get_layer_data(context, dict(params[name]))
+                torch.testing.assert_close(layer.poses[:, :3], delta[:3])
+                torch.testing.assert_close(layer.tracks_ids, params[name]["gaussian_cuboid_ids"])
+                torch.testing.assert_close(layer.positions, params[name]["positions"])
+                self.assertIsNone(context.kept_rows)
 
     def test_standalone_dependent_actor_edit_prepares_fresh_authoritative_motion_and_filters_rows(self) -> None:
         _composite, owner, dependent, rendering, _delta, params, backend = _make_public_motion_collection()
@@ -6234,15 +7005,1193 @@ class TestGaussiansCompositePreparedMotion(unittest.TestCase):
             timestamps = cast(collect.TracksTimestampsEstimationData, data.timestamps_data)
             self.assertEqual(timestamps.rays.shape[0], 4)
 
-    def test_public_collection_empty_edit_uses_fresh_owner_motion(self) -> None:
+    @unittest.skipUnless(torch.cuda.is_available(), "Actor editing and track discovery require CUDA")
+    def test_legacy_discovery_snapshot_preserves_undiscovered_static_owner(self) -> None:
+        from nurec.render.actors import ActorsSnapshot
+        from nurec.render.render import RayBundle, RenderableModel
+        from nurec.utils.types import FrameConversion
+
+        device = torch.device("cuda")
+        composite, owner, dependent, rendering, _delta, params, _backend = _make_public_motion_collection(device)
+        owner.positions = cast(torch.nn.Parameter, params["body"]["positions"])
+        # Give the real pose interpolator a physically meaningful sample interval.
+        owner.cuboid_tracks.tracks_timestamps_us.copy_(torch.tensor([0, 1_000_000] * 3, device=device))
+        owner.cuboid_tracks.max_positive_timestamp_gap_us.fill_(1_000_000)
+        other, static_owner, static_lights, _, _, _, _ = _make_public_motion_collection(device)
+        static_tracks = _make_cuboid_tracks(["signal-a", "signal-b", "signal-c"], ["traffic_light"] * 3, device=device)
+        static_owner.cuboid_tracks = static_tracks
+        static_lights.cuboid_tracks = copy.deepcopy(static_tracks)
+        static_owner.is_static = static_lights.is_static = True
+        static_lights.config.motion_source_layer = "traffic_light"
+        rigid = LayerConfigRigid(
+            rotation_activation=RotationActivation.NORMALIZE,
+            scale_activation=ScaleActivation.EXP,
+            density_activation=DensityActivation.SIGMOID,
+            fourier_features_dim=1,
+            embed_config=None,
+        )
+        collector = CreateGaussianParameterCollector(
+            LayersConfig(
+                layers=[rigid, rigid, rigid, rigid],
+                extra_signal_dim=0,
+                camera_extra_signal_dim=0,
+                lidar_extra_signal_dim=0,
+                albedo_dim=3,
+                specular_dim=45,
+                sh_features_dtype="fp16",
+            )
+        )
+        composite.collector = owner.collector = dependent.collector = collector
+        static_owner.collector = static_lights.collector = collector
+        for name, node in (("traffic_light", static_owner), ("signal_lights", static_lights)):
+            composite.gaussians_nodes[name] = node
+            composite.obj_track_ids[name] = other.obj_track_ids["body" if node is static_owner else "lights"]
+        composite.cuboid_tracks = CuboidTracks.Ops.concatenate([owner.cuboid_tracks, static_tracks])
+        composite.config.renderer.sparse_segments = False
+        composite.config.renderer.active_tile_mask = ActiveTileMaskConfig(enabled=False)
+        composite.camera_extra_ray_signal_infos = cast(Any, ())
+        composite.post_processings = cast(Any, [])
+        composite.saturate_radiance = False
+        composite.background = cast(Any, lambda *_args: None)
+        observed: dict[str, Any] = {}
+
+        class LayoutCapture:
+            def apply(
+                self, gaussian_parameters: dict[str, torch.Tensor], frame_timestamp_us: int, layouts: Any
+            ) -> None:
+                observed["positions"] = gaussian_parameters["positions"].clone()
+                observed["layouts"] = layouts
+
+        class RenderBoundary:
+            def render(self, *, gaussian_parameters: dict[str, torch.Tensor], **_kwargs: Any) -> GaussiansRenderReturn:
+                layouts = observed["layouts"]
+                layer = layouts["traffic_light"]
+                density = gaussian_parameters["densities"][layer.layer_offset : layer.layer_offset + layer.layer_size]
+                visible = bool((density > 0).any())
+                return GaussiansRenderReturn(
+                    rgb=torch.full((16, 3), float(visible), device=gaussian_parameters["positions"].device),
+                    opacity=torch.full((16,), float(visible), device=gaussian_parameters["positions"].device),
+                )
+
+        composite._edit_overrides = cast(Any, LayoutCapture())
+        composite._camera_renderer = cast(Any, RenderBoundary())
+        renderable = RenderableModel(composite, _world_to_nurec=FrameConversion(matrix=np.eye(4, dtype=np.float32)))
+        meta = FrameMeta(unique_sensor_idx=0, unique_frame_idx=-1, training_frame_idx=-1)
+        ray_bundle = RayBundle(rendering, meta)
+
+        tracks = renderable.get_actor_tracks()
+        self.assertEqual(tracks.known_track_ids(), ["a", "b", "c"])
+        snapshot = tracks.get_snapshot_at_frame(0, 500_000)
+        self.assertIsNone(snapshot.scope_actor_ids)
+        self.assertEqual(snapshot.actor_ids, ["a", "b", "c"])
+        # An actual discovered pose override must reach collection, not only
+        # preserve static layers through an unrelated no-op.
+        snapshot.actor_poses[:, :, 0] += 5.0
+        empty = tracks.get_snapshot_at_frame(2_000_000, 2_500_000)
+        self.assertEqual(empty.actor_ids, [])
+        self.assertIsNone(empty.scope_actor_ids)
+        for frame_snapshot, start, end in ((snapshot, 0, 500_000), (empty, 2_000_000, 2_500_000)):
+            with self.subTest(actor_ids=frame_snapshot.actor_ids), torch.no_grad():
+                rendering.timestamps_startend_us.copy_(torch.tensor([[start, end]], device=device))
+                rendering.timestamps_startend_us_cpu.copy_(torch.tensor([[start, end]]))
+                baseline_output = renderable.render_camera_frame_from_ray_bundle(
+                    ray_bundle, frame_start_us=start, frame_end_us=end
+                )
+                assert baseline_output.color_image is not None
+                self.assertTrue(bool(baseline_output.color_image.eq(1).all()))
+                baseline = observed["positions"]
+                edited_output = renderable.render_camera_frame_from_ray_bundle(
+                    ray_bundle, actors_snapshot=frame_snapshot, frame_start_us=start, frame_end_us=end
+                )
+                assert edited_output.color_image is not None
+                self.assertTrue(bool(edited_output.color_image.eq(1).all()))
+                result = observed["positions"]
+                layouts = observed["layouts"]
+                for name in ("traffic_light", "signal_lights"):
+                    layout = layouts[name]
+                    self.assertGreater(layout.layer_size, 0)
+                    self.assertIsNone(layout.kept_rows)
+                    self.assertTrue(bool(layout.collect_keep.all()))
+                    rows = slice(layout.layer_offset, layout.layer_offset + layout.layer_size)
+                    torch.testing.assert_close(result[rows], baseline[rows])
+                if frame_snapshot.num_actors():
+                    body = layouts["body"]
+                    rows = slice(body.layer_offset, body.layer_offset + body.layer_size)
+                    torch.testing.assert_close(
+                        result[rows, 0] - baseline[rows, 0], torch.full_like(result[rows, 0], 5), atol=1e-5, rtol=0
+                    )
+                else:
+                    torch.testing.assert_close(result, baseline)
+
+        scoped_absent = ActorsSnapshot.empty(scope_actor_ids=["signal-a", "signal-b", "signal-c"])
+        hidden_output = renderable.render_camera_frame_from_ray_bundle(
+            ray_bundle, actors_snapshot=scoped_absent, frame_start_us=2_000_000, frame_end_us=2_500_000
+        )
+        assert hidden_output.color_image is not None
+        self.assertTrue(bool(hidden_output.color_image.eq(0).all()))
+        for name in ("traffic_light", "signal_lights"):
+            self.assertEqual(observed["layouts"][name].layer_size, 0)
+
+    def test_public_collection_empty_owner_mapping_preserves_legacy_owner_motion(self) -> None:
         composite, owner, _dependent, rendering, _delta, _params, _backend = _make_public_motion_collection()
         empty = CuboidTracks.Ops.subset_from_tracks_id(owner.cuboid_tracks, [])
         expected = composite.collect_gaussian_parameters(rendering)["positions"]
-        with patch.object(owner, "prepare_motion", wraps=owner.prepare_motion) as prepare:
-            actual = composite.collect_gaussian_parameters(rendering, edited_cuboid_tracks=empty)["positions"]
-            prepare.assert_called_once()
-        torch.testing.assert_close(actual, expected)
+        unrelated = _make_cuboid_tracks(["999"], ["cone"], device=owner.cuboid_tracks.device)
+        for snapshot in (empty, unrelated):
+            with (
+                self.subTest(snapshot_ids=snapshot.tracks_id),
+                patch.object(owner, "prepare_motion", wraps=owner.prepare_motion) as prepare,
+            ):
+                actual = composite.collect_gaussian_parameters(rendering, edited_cuboid_tracks=snapshot)["positions"]
+                prepare.assert_called_once()
+                self.assertIsNone(prepare.call_args.kwargs["tracks_edit"])
+            torch.testing.assert_close(actual, expected)
+        restored = composite.collect_gaussian_parameters(rendering, edited_cuboid_tracks=None)["positions"]
+        torch.testing.assert_close(restored, expected)
+
+    def test_actor_snapshot_preserves_unadvertised_static_owner_and_dependent(self) -> None:
+        composite, owner, dependent, rendering, _delta, params, _backend = _make_public_motion_collection()
+        # This is the production traffic_light policy, not tracks.is_dynamic=False:
+        # is_static=True owners are intentionally absent from the actor registry.
+        owner.is_static = dependent.is_static = True
+        empty = CuboidTracks.Factory.empty(device=owner.cuboid_tracks.device)
+        unrelated = _make_cuboid_tracks(["other_actor"], ["automobile"], device=owner.cuboid_tracks.device)
+        for selected in (["body", "lights"], ["lights", "body"], ["lights"]):
+            expected = composite.collect_gaussian_parameters(rendering, gaussian_nodes=selected)["positions"]
+            for snapshot in (empty, unrelated):
+                with (
+                    self.subTest(selected=selected, snapshot_ids=snapshot.tracks_id),
+                    patch.object(owner, "prepare_motion", wraps=owner.prepare_motion) as prepare,
+                    patch.object(
+                        owner,
+                        "create_tracks_edit_from_cuboid_tracks",
+                        wraps=owner.create_tracks_edit_from_cuboid_tracks,
+                    ) as create_edit,
+                ):
+                    actual = composite.collect_gaussian_parameters(
+                        rendering, gaussian_nodes=selected, edited_cuboid_tracks=snapshot
+                    )["positions"]
+                    create_edit.assert_not_called()
+                    prepare.assert_called_once_with(rendering, None, False, tracks_edit=None)
+                    self.assertEqual(actual.shape[0], sum(len(params[name]["positions"]) for name in selected))
+                    torch.testing.assert_close(actual, expected)
+
+
+class TestCameraBatchStateIsolation(unittest.TestCase):
+    def test_empty_labels_preserve_existing_ray_flags_and_validate_new_flags(self):
+        """Verify empty labels preserve existing ray flags and validate new flags."""
+        composite = GaussiansComposite.__new__(GaussiansComposite)
+        torch.nn.Module.__init__(composite)
+        composite.config = cast(
+            Any, SimpleNamespace(renderer=SimpleNamespace(active_tile_mask=SimpleNamespace(enabled=True)))
+        )
+        existing = torch.ones(1, 2, 3, 1, dtype=torch.int32)
+        rd = SimpleNamespace(rays=torch.zeros(1, 2, 3, 6), ray_flags=existing)
+        labels = SimpleNamespace(flags=None)
+        batch = SimpleNamespace(
+            rendering=SimpleNamespace(camera=rd),
+            data=SimpleNamespace(camera=SimpleNamespace(labels=labels)),
+        )
+        composite._populate_camera_ray_flags(cast(Any, batch))
+        self.assertIs(rd.ray_flags, existing)
+        labels.flags = torch.zeros(1, 2, 3, 1, dtype=torch.int32)
+        composite._populate_camera_ray_flags(cast(Any, batch))
+        self.assertIs(rd.ray_flags, labels.flags)
+        labels.flags = torch.zeros(1, 2, 3, dtype=torch.int32)
+        with self.assertRaisesRegex(ValueError, "must be a 4D tensor"):
+            composite._populate_camera_ray_flags(cast(Any, batch))
+
+    def test_edited_scene_fallback_preserves_camera_state_before_batched_postprocessing(self):
+        """Verify edited scene fallback preserves camera state before batched postprocessing."""
+        composite = GaussiansComposite.__new__(GaussiansComposite)
+        torch.nn.Module.__init__(composite)
+        composite.eval()
+        composite.config = cast(
+            Any,
+            SimpleNamespace(
+                renderer=SimpleNamespace(
+                    sparse_segments=False,
+                    cache_static_gaussians=True,
+                    active_tile_mask=SimpleNamespace(enabled=False),
+                )
+            ),
+        )
+        renderer = Mock()
+        composite._camera_renderer = renderer
+        composite.camera_extra_ray_signal_infos = ()
+        composite.get_n_active_features = Mock(return_value=4)
+        composite._build_frustum_cull = Mock(return_value=None)
+        cache = torch.zeros(2, 3)
+        batches = [
+            SimpleNamespace(
+                rendering=SimpleNamespace(
+                    camera=SimpleNamespace(b=1, camera_id=i, rays=torch.zeros(1, 1, 1, 6)), lidar=None
+                ),
+                data=SimpleNamespace(camera=SimpleNamespace(meta=[SimpleNamespace(unique_sensor_idx=i)])),
+            )
+            for i in (2, 5)
+        ]
+        actors = [object(), object()]
+        composite.config.lidar_layers = ["background_depth"]
+        composite.get_gaussians_node_ids = Mock(return_value=["background", "background_depth"])
+
+        def collect(rd, *args, **kwargs):
+            """Produce mutable scene data so the test can detect cross-view state leakage."""
+            cache.fill_(rd.camera_id)
+            renderer._fourier_fold_ref = {"frame_timestamp_us": 100 + rd.camera_id}
+            return {"positions": cache}, None
+
+        def edit(rd, parameters, sensor_name):
+            # Real edit overrides mutate the collected buffer in place.
+            """Apply a view-specific actor edit to expose incorrect sharing of collected state."""
+            parameters["positions"].add_(10 * rd.camera_id)
+
+        composite._collect_sensor = Mock(side_effect=collect)
+        composite._apply_collected_edits = Mock(side_effect=edit)
+        outputs = [GaussiansRenderReturn(opacity=torch.ones(1), rgb=torch.full((1, 3), float(i))) for i in (2, 5)]
+        renderer.render_batch.return_value = outputs
+        with (
+            torch.no_grad(),
+            patch.object(gaussians_composite_module, "GSplatRenderer", Mock),
+            patch(
+                "nurec.models.gaussians.camera_batch_postprocessing.finish_camera_batch",
+                side_effect=lambda model, views, outputs: list(outputs),
+            ) as finish,
+        ):
+            actual = composite.forward_camera_batch(cast(Any, batches), edited_cuboid_tracks=actors)
+
+        submitted = renderer.render_batch.call_args.kwargs
+        self.assertEqual([p["positions"][0, 0].item() for p in submitted["gaussian_parameters"]], [22, 55])
+        self.assertEqual(cache[0, 0].item(), 5)  # Edits never contaminate the shared cache.
+        self.assertEqual([f["frame_timestamp_us"] for f in submitted["fourier_folds"]], [102, 105])
+        self.assertEqual([m[0].unique_sensor_idx for m in submitted["frame_meta"]], [2, 5])
+        self.assertEqual([call.args[5] for call in composite._collect_sensor.call_args_list], actors)
+        self.assertEqual([call.args[2] for call in composite._collect_sensor.call_args_list], [["background"]] * 2)
+        finish.assert_called_once()
+        self.assertIs(finish.call_args.args[0], composite)
+        self.assertIs(finish.call_args.args[1], batches)
+        self.assertIs(actual[0].rendered_cam, outputs[0])
+        self.assertIs(actual[1].rendered_cam, outputs[1])
+
+
+def _lidar_collect_flags(
+    composite: GaussiansComposite,
+    nodes: Mapping[str, _FakeGatherNode],
+    *,
+    with_camera: bool,
+    grad_enabled: bool,
+    flag: str,
+) -> dict[str, bool]:
+    """Run ``forward_gaussians`` with the collect and render stubbed out; return, per sensor, the value
+    of the ``flag`` keyword the forward handed to ``_collect_sensor`` (False when it was not passed)."""
+    for node in nodes.values():
+        node.record_stream = Mock()  # type: ignore[attr-defined]
+    rendered = SimpleNamespace(visibility=None, cumulated_weights=None)
+    composite._visibility_local_ranges = None
+    composite.lidar_extra_ray_signal_infos = cast(Any, ())
+    composite.camera_extra_ray_signal_infos = cast(Any, ())
+    composite._lidar_renderer = cast(Any, object())
+    composite._camera_renderer = cast(Any, object())
+    camera_kwargs: dict[str, Any] = (
+        {
+            "rendering_data_cam": cast(Any, SimpleNamespace(record_stream=Mock(), rays_in_camera_space=False)),
+            "frame_meta_cam": cast(Any, [SimpleNamespace(record_stream=Mock())]),
+        }
+        if with_camera
+        else {}
+    )
+    with (
+        patch.object(composite, "_build_frustum_cull", return_value=None),
+        patch.object(composite, "get_gaussians_node_ids", return_value=list(_GENERATION_PLAN_TEST_NODES)),
+        patch.object(composite, "_resolve_lidar_stream", return_value=SimpleNamespace(wait_stream=Mock())),
+        patch.object(composite, "_gather_gaussian_parameters_once", return_value=None),
+        patch.object(composite, "_record_gathered_parameters_stream"),
+        patch.object(composite, "_collect_sensor", return_value=({}, None)) as collect_sensor,
+        patch.object(composite, "_render_collected", return_value=rendered),
+        patch.object(torch.cuda, "current_stream", return_value=SimpleNamespace(wait_stream=Mock())),
+        patch.object(torch.cuda, "stream", return_value=nullcontext()),
+        torch.set_grad_enabled(grad_enabled),
+    ):
+        composite.forward_gaussians(
+            rendering_data_lidar=cast(Any, SimpleNamespace(record_stream=Mock())),
+            frame_meta_lidar=cast(Any, [SimpleNamespace(record_stream=Mock())]),
+            is_training_batch=True,
+            **camera_kwargs,
+        )
+    sensors = [call.args[6] for call in collect_sensor.call_args_list]
+    if len(sensors) != len(set(sensors)):
+        raise AssertionError(f"a sensor was collected twice: {sensors}")
+    return {call.args[6]: call.kwargs.get(flag, False) for call in collect_sensor.call_args_list}
+
+
+class _GeometryOnlyPostProcessNode(_FakeGatherNode):
+    """A fake layer whose post_process is the base model's no-op, which a geometry-only collect may skip."""
+
+    post_process = BaseGaussianModel.post_process  # type: ignore[assignment]
+
+
+class TestLidarCollectGeometryOnly(unittest.TestCase):
+    """model.lidar_collect=geometry_only, CPU side: the refusal and the debug_viz fallback where the leaf
+    resolves, the plumbing to the lidar collect only, and what a geometry-only collect skips."""
+
+    @staticmethod
+    def _layers_config(extra_signal_dim: int = 0, lidar_extra_signal_dim: int = 0) -> collect.LayersConfig:
+        return collect.LayersConfig(
+            layers=[],
+            extra_signal_dim=extra_signal_dim,
+            camera_extra_signal_dim=21,
+            lidar_extra_signal_dim=lidar_extra_signal_dim,
+            albedo_dim=3,
+            specular_dim=45,
+        )
+
+    def test_check_refuses_every_lidar_render_that_reads_appearance(self) -> None:
+        gsplat = GSplatRenderer.__new__(GSplatRenderer)
+        depth_only = SensorOutputConfig(enable_features=False)
+        check = GaussiansComposite._check_lidar_collect_geometry_only
+
+        # Off: never refused, whatever the lidar render reads.
+        self.assertFalse(
+            check(False, SensorOutputConfig(enable_features=True), self._layers_config(4, 4), object(), {})
+        )
+        # On, depth-only gsplat lidar render with zero-width extra signals behind enabled gates: allowed.
+        self.assertTrue(check(True, depth_only, self._layers_config(), gsplat, {}))
+        # On, signals of non-zero width behind disabled gates: allowed.
+        gates_off = SensorOutputConfig(
+            enable_features=False, enable_extended_features=False, enable_sensor_features=False
+        )
+        self.assertTrue(check(True, gates_off, self._layers_config(4, 4), gsplat, {}))
+
+        refused = [
+            ("enable_features", SensorOutputConfig(enable_features=True), self._layers_config(), gsplat),
+            ("common extra signal of width 4", depth_only, self._layers_config(extra_signal_dim=4), gsplat),
+            ("lidar extra signal of width 2", depth_only, self._layers_config(lidar_extra_signal_dim=2), gsplat),
+            ("only GSplatRenderer", depth_only, self._layers_config(), object()),
+        ]
+        for message, outputs, layers_config, renderer in refused:
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(ValueError, message):
+                    check(True, outputs, layers_config, renderer, {})
+
+    def test_check_allows_only_the_known_appearance_post_processes(self) -> None:
+        """A geometry-only collect skips the layers' post_process, so the leaf resolves only when every layer's is
+        the base no-op or the rigid layer's track albedo: any other might change geometry, and is refused where
+        the leaf resolves rather than on the first lidar frame."""
+
+        class _RigidPostProcessNode(_FakeGatherNode):
+            post_process = RigidGaussianModel.post_process  # type: ignore[assignment]
+
+        gsplat = GSplatRenderer.__new__(GSplatRenderer)
+        depth_only = SensorOutputConfig(enable_features=False)
+        check = GaussiansComposite._check_lidar_collect_geometry_only
+        allowed: dict[str, type] = {"base": _GeometryOnlyPostProcessNode, "rigid": _RigidPostProcessNode}
+        self.assertTrue(check(True, depth_only, self._layers_config(), gsplat, allowed))
+        with self.assertRaisesRegex(ValueError, "layer 'own' \\(_FakeGatherNode\\) has its own post_process"):
+            check(True, depth_only, self._layers_config(), gsplat, {**allowed, "own": _FakeGatherNode})
+        # Off reads no layer.
+        self.assertFalse(check(False, depth_only, self._layers_config(), gsplat, {"own": _FakeGatherNode}))
+
+    def test_debug_viz_keeps_the_full_lidar_collect(self) -> None:
+        """The debug visualizer draws every collect's points coloured by its features, so with debug_viz an allowed
+        geometry-only collect resolves to the full one (logged); a refused one is still refused."""
+        gsplat = GSplatRenderer.__new__(GSplatRenderer)
+        depth_only = SensorOutputConfig(enable_features=False)
+        check = GaussiansComposite._check_lidar_collect_geometry_only
+        with self.assertLogs("nurec.models.gaussians.gaussians_composite", level="INFO") as logs:
+            self.assertFalse(check(True, depth_only, self._layers_config(), gsplat, {}, debug_viz=True))
+        self.assertTrue(any("debug_viz is on" in line for line in logs.output))
+        with self.assertRaisesRegex(ValueError, "enable_features"):
+            check(True, SensorOutputConfig(enable_features=True), self._layers_config(), gsplat, {}, debug_viz=True)
+
+    def test_geometry_only_reaches_the_lidar_collect_only(self) -> None:
+        """A lidar-only forward that takes gradients keeps the full collect (its appearance gradients stay
+        the zeros of today); with a camera in the graph or no gradient the leaf applies."""
+        for leaf in (False, True):
+            for with_camera, grad_enabled in ((False, False), (True, False), (False, True), (True, True)):
+                with self.subTest(leaf=leaf, with_camera=with_camera, grad_enabled=grad_enabled):
+                    composite, nodes = _make_grouped_gather_composite()
+                    composite._lidar_collect_geometry_only = leaf
+                    flags = _lidar_collect_flags(
+                        composite, nodes, with_camera=with_camera, grad_enabled=grad_enabled, flag="geometry_only"
+                    )
+                    self.assertEqual(set(flags), {"lidar", "cam"} if with_camera else {"lidar"})
+                    self.assertIs(flags["lidar"], leaf if (with_camera or not grad_enabled) else False)
+                    if with_camera:
+                        self.assertIs(flags["cam"], False)
+
+    def test_split_lidar_training_keeps_appearance_in_the_graph(self) -> None:
+        for grad_enabled in (False, True):
+            composite, nodes = _make_grouped_gather_composite()
+            composite.config.lidar_layers = [next(iter(nodes))]
+            composite._lidar_collect_geometry_only = True
+            with patch.object(composite, "_localize_split_scene_data"):
+                flags = _lidar_collect_flags(
+                    composite, nodes, with_camera=True, grad_enabled=grad_enabled, flag="geometry_only"
+                )
+            self.assertIs(flags["lidar"], not grad_enabled)
+            self.assertIs(flags["cam"], False)
+
+    @staticmethod
+    def _collect_composite(
+        node_type: type[_FakeGatherNode],
+    ) -> tuple[GaussiansComposite, MagicMock, RenderingData]:
+        composite, _first, _second = _make_gather_composite()
+        composite.gaussians_nodes = {"first": node_type(2), "second": node_type(1)}  # type: ignore[assignment]
+        # Every layer, in order (the stub has no obj_track_ids to filter empty track layers with).
+        composite.get_gaussians_node_ids = Mock(return_value=["first", "second"])  # type: ignore[method-assign]
+        composite.debug_viz = False
+        composite._visibility_local_ranges = None
+        collector = MagicMock()
+        collector.collect.return_value = collect.CollectorResult(
+            positions=torch.empty((3, 3)),
+            rotations=torch.empty((3, 4)),
+            scales=torch.empty((3, 3)),
+            densities=torch.empty((3, 1)),
+            extra_signal=torch.empty((3, 0)),
+            camera_extra_signal=torch.empty((3, 0)),
+            lidar_extra_signal=torch.empty((3, 0)),
+            features=torch.empty((3, 0)),
+        )
+        composite.collector = collector
+        rendering_data = cast(
+            RenderingData, SimpleNamespace(timestamps_startend_us_cpu=torch.zeros((1, 2), dtype=torch.int64))
+        )
+        return composite, collector, rendering_data
+
+    @staticmethod
+    def _spy_post_processes(composite: GaussiansComposite) -> list[Mock]:
+        """Instance-level spies: the class keeps the base no-op the allow-list checks, the calls land here."""
+        spies = []
+        for node in composite.gaussians_nodes.values():
+            spy = Mock()
+            node.post_process = spy  # type: ignore[method-assign]
+            spies.append(spy)
+        return spies
+
+    def test_geometry_only_collect_skips_the_post_process(self) -> None:
+        for geometry_only in (False, True):
+            with self.subTest(geometry_only=geometry_only):
+                composite, collector, rendering_data = self._collect_composite(_GeometryOnlyPostProcessNode)
+                spies = self._spy_post_processes(composite)
+                composite._collect_gaussian_parameters_with_segment_plan(
+                    rendering_data, is_training_batch=True, sensor_name="lidar", geometry_only=geometry_only
+                )
+                self.assertEqual(sum(spy.call_count for spy in spies), 0 if geometry_only else 2)
+                self.assertIs(collector.collect.call_args.kwargs["geometry_only"], geometry_only)
+
+    def test_geometry_only_collect_falls_back_to_a_full_collect_with_edit_overrides(self) -> None:
+        """With asset-edit overrides installed (rendering, serving), a geometry-only lidar collect runs as a full
+        one: the post-processes run, the layouts are recorded, the render applies the edits to the full result,
+        and the fallback is logged once. Without overrides (training) the collect stays geometry-only."""
+        composite, collector, rendering_data = self._collect_composite(_GeometryOnlyPostProcessNode)
+        overrides = Mock(spec=["apply"])
+        composite.set_edit_overrides(overrides)
+        spies = self._spy_post_processes(composite)
+        renderer = Mock()
+        with self.assertLogs(gaussians_composite_module.log, level="WARNING") as logs:
+            for frame in range(2):
+                parameters, _plan = composite._collect_gaussian_parameters_with_segment_plan(
+                    rendering_data, sensor_name="lidar", geometry_only=True
+                )
+                self.assertIs(collector.collect.call_args.kwargs["geometry_only"], False)
+                self.assertEqual(sum(spy.call_count for spy in spies), 2 * (frame + 1))
+                layouts = composite._collected_edit_layouts["lidar"]
+                self.assertEqual(
+                    {name: (layout.layer_offset, layout.layer_size) for name, layout in layouts.items()},
+                    {"first": (0, 2), "second": (2, 1)},
+                )
+                composite._render_collected(
+                    rendering_data, [], parameters, (), renderer, is_training_batch=True, sensor_name="lidar"
+                )
+                self.assertEqual(overrides.apply.call_count, frame + 1)
+                self.assertIs(overrides.apply.call_args.args[0], parameters)
+                self.assertIs(overrides.apply.call_args.kwargs["layouts"], layouts)
+                self.assertIs(renderer.render.call_args.kwargs["gaussian_parameters"], parameters)
+        fallback_lines = [line for line in logs.output if "lidar_collect=geometry_only" in line]
+        self.assertEqual(len(fallback_lines), 1, logs.output)
+        self.assertIn("asset-edit overrides are installed", fallback_lines[0])
+
+        # Training: no overrides installed, so the leaf keeps the geometry-only collect.
+        composite.set_edit_overrides(None)
+        composite._collect_gaussian_parameters_with_segment_plan(
+            rendering_data, is_training_batch=True, sensor_name="lidar", geometry_only=True
+        )
+        self.assertIs(collector.collect.call_args.kwargs["geometry_only"], True)
+        self.assertEqual(sum(spy.call_count for spy in spies), 4)
+
+    def test_static_collect_cache_path_stays_a_full_collect(self) -> None:
+        """The inference cache shares one buffer between the sensors: a lidar collect on that path keeps the
+        post-processes and reaches the cached collect as a full one."""
+        composite, _collector, rendering_data = self._collect_composite(_GeometryOnlyPostProcessNode)
+        composite.config.renderer.cache_static_gaussians = True
+        composite.config.renderer.sparse_segments = False
+        composite.training = False
+        result = collect.CollectorResult(*([torch.empty((3, 0))] * 8))
+        spies = self._spy_post_processes(composite)
+        with (
+            torch.no_grad(),
+            patch.object(composite, "_collect_maybe_static_cached", return_value=(result, None, None)) as cached,
+        ):
+            self.assertTrue(composite._static_collect_cache_enabled(None, combined_sensor_forward=False))
+            self.assertFalse(composite._static_collect_cache_enabled([0], combined_sensor_forward=False))
+            self.assertFalse(composite._static_collect_cache_enabled(None, combined_sensor_forward=True))
+            composite._collect_gaussian_parameters_with_segment_plan(
+                rendering_data, sensor_name="lidar", geometry_only=True
+            )
+        self.assertEqual(sum(spy.call_count for spy in spies), 2)
+        self.assertIs(cached.call_args.kwargs["geometry_only"], False)
+        # With autograd on (training), the cache is never taken.
+        self.assertFalse(composite._static_collect_cache_enabled(None, combined_sensor_forward=False))
+
+    def test_cached_path_refuses_a_geometry_only_collect(self) -> None:
+        """Reaching the cached collect with geometry_only is a caller error, not a silent full collect."""
+        composite, _collector, _rendering_data = self._collect_composite(_GeometryOnlyPostProcessNode)
+        composite.config.renderer.cache_static_gaussians = True
+        composite.training = False
+        layers_data = collect.LayersData(layers=[], frame_timestamp_us=0)
+        with torch.no_grad(), self.assertRaisesRegex(RuntimeError, "reached the static-layer cache"):
+            composite._collect_maybe_static_cached(layers_data, None, geometry_only=True)
+
+    def test_legacy_owner_selection_filters_only_affected_owner(self) -> None:
+        composite, owner, _dependent, rendering, _delta, params, _backend = _make_public_motion_collection()
+        other, other_owner, other_dependent, _, other_delta, other_params, _ = _make_public_motion_collection()
+        other_tracks = _make_cuboid_tracks(
+            ["other-a", "other-b", "other-c"], ["automobile"] * 3, device=torch.device("cpu")
+        )
+        other_owner.cuboid_tracks = other_tracks
+        other_dependent.cuboid_tracks = copy.deepcopy(other_tracks)
+        other_dependent.config.motion_source_layer = "other_body"
+        other_owner.collector = other_dependent.collector = composite.collector
+        for name, node in (("other_body", other_owner), ("other_lights", other_dependent)):
+            composite.gaussians_nodes[name] = node
+            composite.obj_track_ids[name] = other.obj_track_ids["body" if node is other_owner else "lights"]
+
+        edited = CuboidTracks.Ops.subset_from_tracks_id(owner.cuboid_tracks, ["b"])
+        edited.tracks_poses.vec()[:, 0] = 8.0
+        result = composite.collect_gaussian_parameters(rendering, edited_cuboid_tracks=edited)["positions"]
+        layouts = composite._collected_edit_layouts["cam"]
+        for name in ("body", "lights"):
+            ids = params[name]["gaussian_cuboid_ids"].long()
+            rows = torch.where(ids == 1)[0]
+            layout = layouts[name]
+            torch.testing.assert_close(layout.kept_rows, rows)
+            expected = params[name]["positions"][rows] + torch.tensor([8.0, 0.0, 0.0])
+            torch.testing.assert_close(result[layout.layer_offset : layout.layer_offset + layout.layer_size], expected)
+        for name, values in (("other_body", other_params["body"]), ("other_lights", other_params["lights"])):
+            ids = values["gaussian_cuboid_ids"].long()
+            layout = layouts[name]
+            self.assertIsNone(layout.kept_rows)
+            self.assertTrue(bool(layout.collect_keep.all()))
+            expected = values["positions"] + other_delta[ids]
+            torch.testing.assert_close(result[layout.layer_offset : layout.layer_offset + layout.layer_size], expected)
+
+    def test_public_collection_explicit_empty_scope_hides_tracks_then_restores_them(self) -> None:
+        composite, owner, dependent, rendering, _delta, _params, backend = _make_public_motion_collection()
+        empty = CuboidTracks.Ops.subset_from_tracks_id(owner.cuboid_tracks, [])
+        expected = composite.collect_gaussian_parameters(rendering)["positions"].clone()
+        actual = composite.collect_gaussian_parameters(
+            rendering, edited_cuboid_tracks=empty, actor_scope_track_ids=owner.cuboid_tracks.tracks_id
+        )["positions"]
+        self.assertEqual(actual.shape, (0, 3))
+        self.assertIs(backend.layers[0].poses, backend.layers[1].poses)
+        for name in ("body", "lights"):
+            layout = composite._collected_edit_layouts["cam"][name]
+            self.assertEqual(layout.layer_size, 0)
+            self.assertEqual(layout.kept_rows.numel(), 0)
+        self.assertIs(dependent.get_motion_source(), owner)
+        restored = composite.collect_gaussian_parameters(rendering)["positions"]
+        torch.testing.assert_close(restored, expected)
+
+    def test_explicit_absence_with_transform_keeps_default_unscoped_motion(self) -> None:
+        composite, _owner, _dependent, rendering, delta, params, _backend = _make_public_motion_collection()
+        empty = CuboidTracks.Factory.empty(device=torch.device("cpu"))
+        result = composite.collect_gaussian_parameters(
+            rendering,
+            edited_cuboid_tracks=empty,
+            actor_scope_track_ids=["a"],
+            track_transform_ids=["a"],
+            track_transforms=torch.tensor([[9.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]]),
+        )["positions"]
+        for name in ("body", "lights"):
+            ids = params[name]["gaussian_cuboid_ids"].long()
+            rows = torch.where(ids != 0)[0]
+            layout = composite._collected_edit_layouts["cam"][name]
+            torch.testing.assert_close(layout.kept_rows, rows)
+            torch.testing.assert_close(
+                result[layout.layer_offset : layout.layer_offset + layout.layer_size],
+                params[name]["positions"][rows] + delta[ids[rows]],
+            )
+
+    def test_transform_with_zero_owner_skips_empty_se3_work(self) -> None:
+        composite, owner, dependent, rendering, _delta, params, _backend = _make_public_motion_collection()
+        empty = CuboidTracks.Factory.empty(device=torch.device("cpu"))
+        owner.cuboid_tracks = dependent.cuboid_tracks = empty
+        for values in params.values():
+            for key, value in values.items():
+                values[key] = value[:0]
+
+        with patch.object(owner, "get_calibrated_cuboid_tracks", side_effect=AssertionError("empty calibration")):
+            result = composite.collect_gaussian_parameters(
+                rendering,
+                track_transform_ids=["missing"],
+                track_transforms=torch.tensor([[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]]),
+            )["positions"]
+        self.assertEqual(tuple(result.shape), (0, 3))
+
+    def _assert_empty_owner_preserves_background_and_other_tracks(self, device: torch.device, native: bool) -> None:
+        composite, owner, dependent, rendering, _delta, params, backend = _make_public_motion_collection(device)
+        other, static_owner, static_lights, _, _, static_params, _ = _make_public_motion_collection(device)
+        static_tracks = _make_cuboid_tracks(["static-a", "static-b", "static-c"], ["automobile"] * 3, device=device)
+        static_owner.cuboid_tracks = static_tracks
+        static_lights.cuboid_tracks = copy.deepcopy(static_tracks)
+        static_owner.is_static = static_lights.is_static = True
+        static_lights.config.motion_source_layer = "static_body"
+        static_owner.collector = static_lights.collector = cast(Any, backend)
+        for name, node in (("static_body", static_owner), ("static_lights", static_lights)):
+            composite.gaussians_nodes[name] = node
+            composite.obj_track_ids[name] = other.obj_track_ids["body" if node is static_owner else "lights"]
+
+        # A real, untracked SH node exercises the background's independent row table.
+        background = SHGaussianModel.__new__(SHGaussianModel)
+        torch.nn.Module.__init__(background)
+        background.config = cast(Any, SimpleNamespace(fourier_features_dim=1))
+        background_params = {k: v.clone() for k, v in params["body"].items() if k != "gaussian_cuboid_ids"}
+        background_params["positions"] = torch.full_like(background_params["positions"], 100.0)
+        cast(Any, background).get_parameters = Mock(side_effect=lambda: dict(background_params))
+        composite.gaussians_nodes["background"] = background
+        composite.obj_track_ids["background"] = cast(Any, SimpleNamespace(is_empty=lambda: False))
+
+        if native:
+            rigid = LayerConfigRigid(
+                rotation_activation=RotationActivation.NORMALIZE,
+                scale_activation=ScaleActivation.EXP,
+                density_activation=DensityActivation.SIGMOID,
+                fourier_features_dim=1,
+                embed_config=None,
+            )
+            sh = LayerConfigSH(
+                rotation_activation=RotationActivation.NORMALIZE,
+                scale_activation=ScaleActivation.EXP,
+                density_activation=DensityActivation.SIGMOID,
+                fourier_features_dim=1,
+                embed_config=None,
+            )
+            collector = CreateGaussianParameterCollector(
+                LayersConfig(
+                    layers=[rigid, rigid, rigid, rigid, sh],
+                    extra_signal_dim=0,
+                    camera_extra_signal_dim=0,
+                    lidar_extra_signal_dim=0,
+                    albedo_dim=3,
+                    specular_dim=45,
+                    sh_features_dtype="fp16",
+                )
+            )
+            composite.collector = owner.collector = dependent.collector = collector
+            static_owner.collector = static_lights.collector = collector
+
+        # Explicit full scope selects a dynamic actor, then hides everything,
+        # omits the snapshot, and restores a reordered static subset.
+        dynamic = CuboidTracks.Ops.subset_from_tracks_id(owner.cuboid_tracks, ["b"])
+        dynamic.tracks_poses.vec()[:, 0] = 8.0
+        empty = CuboidTracks.Factory.empty(device=device)
+        static_subset = CuboidTracks.Ops.subset_from_tracks_id(static_tracks, ["static-c", "static-a"])
+        static_subset.tracks_poses.vec()[:2, 0] = 7.0
+        static_subset.tracks_poses.vec()[2:, 0] = 3.0
+        full_scope = [*owner.cuboid_tracks.tracks_id, *static_tracks.tracks_id]
+        baseline = composite.collect_gaussian_parameters(rendering)["positions"].clone()
+        for snapshot in (dynamic, empty, None, static_subset):
+            with self.subTest(native=native, snapshot=None if snapshot is None else snapshot.tracks_id):
+                actual = composite.collect_gaussian_parameters(
+                    rendering,
+                    edited_cuboid_tracks=snapshot,
+                    actor_scope_track_ids=full_scope if snapshot is not None else None,
+                )["positions"]
+                layouts = composite._collected_edit_layouts["cam"]
+                torch.testing.assert_close(
+                    actual[-len(background_params["positions"]) :], background_params["positions"]
+                )
+                if snapshot is None:
+                    torch.testing.assert_close(actual, baseline)
+                    continue
+                selected = set(snapshot.tracks_id)
+                for name, source, values in (
+                    ("body", owner, params["body"]),
+                    ("lights", owner, params["lights"]),
+                    ("static_body", static_owner, static_params["body"]),
+                    ("static_lights", static_owner, static_params["lights"]),
+                ):
+                    layout = layouts[name]
+                    ids = values["gaussian_cuboid_ids"].long()
+                    expected_rows = torch.tensor(
+                        [
+                            i
+                            for i, index in enumerate(ids.tolist())
+                            if source.cuboid_tracks.tracks_id[index] in selected
+                        ],
+                        dtype=torch.long,
+                        device=device,
+                    )
+                    self.assertEqual(layout.layer_size, expected_rows.numel())
+                    torch.testing.assert_close(layout.kept_rows, expected_rows)
+                    expected_poses = {"b": 8.0, "static-c": 7.0, "static-a": 3.0}
+                    translation = torch.tensor(
+                        [
+                            [expected_poses[source.cuboid_tracks.tracks_id[index]], 0.0, 0.0]
+                            for index in ids[expected_rows].tolist()
+                        ],
+                        dtype=torch.float32,
+                        device=device,
+                    ).reshape(-1, 3)
+                    torch.testing.assert_close(
+                        actual[layout.layer_offset : layout.layer_offset + layout.layer_size],
+                        values["positions"][expected_rows] + translation,
+                    )
+
+        # Absence-only edits retain the owner's default poses and timestamps;
+        # only the requested visibility mask changes.
+        hide_only = static_owner.create_tracks_edit_from_cuboid_tracks(empty, scope_track_ids=["static-a"])
+        assert hide_only is not None
+        with torch.no_grad():
+            defaults = static_owner.prepare_motion(rendering, None, False)
+            with patch.object(static_owner, "prepare_motion", return_value=defaults) as default_prepare:
+                hidden = RigidGaussianModel.prepare_motion(static_owner, rendering, None, False, hide_only)
+        default_prepare.assert_called_once_with(rendering, None, False)
+        self.assertIs(hidden.poses, defaults.poses)
+        self.assertIs(hidden.timestamps_us, defaults.timestamps_us)
+        self.assertIs(hidden.track_time_data, defaults.track_time_data)
+        self.assertIsNot(hidden.keep_mask, defaults.keep_mask)
+        self.assertEqual(hidden.keep_mask.tolist(), [False, True, True])
+        self.assertEqual(defaults.keep_mask.tolist(), [True, True, True])
+
+        # A scoped absence hides only the managed static track. Recorded
+        # statics, their dependent lights, dynamics and background keep exactly
+        # the native default rows and motion; a later frame can restore the edit.
+        scope = ["static-a"]
+        added = CuboidTracks.Ops.subset_from_tracks_id(static_tracks, ["static-a"])
+        added.tracks_poses.vec()[:, 0] = 11.0
+        for snapshot, controlled in ((empty, scope), (added, scope), (empty, []), (empty, scope), (added, scope)):
+            with self.subTest(native=native, scope=controlled, visible=snapshot.tracks_id):
+                actual = composite.collect_gaussian_parameters(
+                    rendering, edited_cuboid_tracks=snapshot, actor_scope_track_ids=controlled
+                )["positions"]
+                layouts = composite._collected_edit_layouts["cam"]
+                torch.testing.assert_close(
+                    actual[-len(background_params["positions"]) :], background_params["positions"]
+                )
+                if not controlled:
+                    torch.testing.assert_close(actual, baseline)
+                for name in ("body", "lights", "static_body", "static_lights"):
+                    values = params[name] if name in params else static_params[name.removeprefix("static_")]
+                    ids = values["gaussian_cuboid_ids"].long()
+                    is_static = name.startswith("static_")
+                    visible = bool(snapshot.n_tracks)
+                    rows = torch.tensor(
+                        [
+                            i
+                            for i, index in enumerate(ids.tolist())
+                            if not (is_static and controlled and index == 0 and not visible)
+                        ],
+                        dtype=torch.long,
+                        device=device,
+                    )
+                    layout = layouts[name]
+                    self.assertEqual(layout.layer_size, rows.numel())
+                    expected = values["positions"][rows].clone()
+                    expected += _delta[ids[rows]]
+                    if is_static and controlled and visible:
+                        expected[ids[rows] == 0] -= _delta[0]
+                        expected[ids[rows] == 0, 0] += 11.0
+                    torch.testing.assert_close(
+                        actual[layout.layer_offset : layout.layer_offset + layout.layer_size], expected
+                    )
+                    if is_static and controlled:
+                        torch.testing.assert_close(layout.kept_rows, rows)
+                    else:
+                        self.assertIsNone(layout.kept_rows)
+
+        # Scoped dynamic edits retain the unscoped actor's calibrated motion.
+        dynamic_scope = ["a", "b"]
+        for snapshot in (empty, dynamic):
+            actual = composite.collect_gaussian_parameters(
+                rendering, edited_cuboid_tracks=snapshot, actor_scope_track_ids=dynamic_scope
+            )["positions"]
+            layouts = composite._collected_edit_layouts["cam"]
+            for name in ("body", "lights"):
+                ids = params[name]["gaussian_cuboid_ids"].long()
+                rows = torch.tensor(
+                    [i for i, index in enumerate(ids.tolist()) if index == 2 or (snapshot.n_tracks and index == 1)],
+                    dtype=torch.long,
+                    device=device,
+                )
+                expected = params[name]["positions"][rows].clone()
+                for row, track_index in enumerate(ids[rows].tolist()):
+                    expected[row] += (
+                        torch.tensor([8.0, 0.0, 0.0], device=device) if track_index == 1 else _delta[track_index]
+                    )
+                layout = layouts[name]
+                torch.testing.assert_close(layout.kept_rows, rows)
+                torch.testing.assert_close(
+                    actual[layout.layer_offset : layout.layer_offset + layout.layer_size], expected
+                )
+            for name in ("static_body", "static_lights", "background"):
+                self.assertIsNone(layouts[name].kept_rows)
+
+        # A scoped omission and an out-of-scope override can address the same
+        # owner, independently for its body and light row tables.
+        actual = composite.collect_gaussian_parameters(
+            rendering, edited_cuboid_tracks=dynamic, actor_scope_track_ids=["a"]
+        )["positions"]
+        layouts = composite._collected_edit_layouts["cam"]
+        for name in ("body", "lights"):
+            ids = params[name]["gaussian_cuboid_ids"].long()
+            rows = torch.where(ids != 0)[0]
+            expected = params[name]["positions"][rows].clone() + _delta[ids[rows]]
+            expected[ids[rows] == 1] -= _delta[1]
+            expected[ids[rows] == 1, 0] += 8.0
+            layout = layouts[name]
+            torch.testing.assert_close(layout.kept_rows, rows)
+            torch.testing.assert_close(actual[layout.layer_offset : layout.layer_offset + layout.layer_size], expected)
+
+        # Static scope hides only static-a, while a legacy pose for dynamic b
+        # must still override both body and dependent lights in another owner.
+        for scope_ids in (["static-a"], []):
+            with self.subTest(native=native, outside_scope=scope_ids):
+                actual = composite.collect_gaussian_parameters(
+                    rendering, edited_cuboid_tracks=dynamic, actor_scope_track_ids=scope_ids
+                )["positions"]
+                layouts = composite._collected_edit_layouts["cam"]
+                for name in ("body", "lights"):
+                    ids = params[name]["gaussian_cuboid_ids"].long()
+                    expected = params[name]["positions"].clone() + _delta[ids]
+                    expected[ids == 1] -= _delta[1]
+                    expected[ids == 1, 0] += 8.0
+                    layout = layouts[name]
+                    self.assertEqual(layout.layer_size, ids.numel())
+                    self.assertIsNone(layout.kept_rows)  # No scoped IDs affect this owner.
+                    torch.testing.assert_close(
+                        actual[layout.layer_offset : layout.layer_offset + layout.layer_size], expected
+                    )
+                for name in ("static_body", "static_lights"):
+                    values = static_params[name.removeprefix("static_")]
+                    ids = values["gaussian_cuboid_ids"].long()
+                    keep = ids != 0 if scope_ids else torch.ones_like(ids, dtype=torch.bool)
+                    expected = values["positions"][keep] + _delta[ids[keep]]
+                    layout = layouts[name]
+                    torch.testing.assert_close(
+                        actual[layout.layer_offset : layout.layer_offset + layout.layer_size], expected
+                    )
+                torch.testing.assert_close(
+                    actual[-len(background_params["positions"]) :], background_params["positions"]
+                )
+
+        self.assertEqual(composite.actor_track_ids(), {"a", "b", "c", "static-a", "static-b", "static-c"})
+        # An unselected owner is still addressable when its dependent is rendered;
+        # neither contributes IDs when both layers are outside the live collection.
+        composite.obj_track_ids["static_body"] = cast(Any, SimpleNamespace(is_empty=lambda: True))
+        self.assertIn("static-a", composite.actor_track_ids())
+        composite.obj_track_ids["static_lights"] = cast(Any, SimpleNamespace(is_empty=lambda: True))
+        self.assertEqual(composite.actor_track_ids(), {"a", "b", "c"})
+
+    def test_static_scope_interpolates_supplied_endpoints_at_sensor_time(self) -> None:
+        composite, owner, _dependent, rendering, _delta, _params, backend = _make_public_motion_collection()
+        owner.is_static = True
+        edited = CuboidTracks.Ops.subset_from_tracks_id(owner.cuboid_tracks, ["a"])
+        edited.tracks_poses.vec()[:, 0] = torch.tensor([1.0, 5.0])
+        rendering.timestamps_startend_us[:] = torch.tensor([[0, 1]])
+        rendering.timestamps_startend_us_cpu[:] = torch.tensor([[0, 1]])
+        rendering.sensor_model_parameters = cast(
+            Any, [SimpleNamespace(shutter_type=gaussians_model_module.ShutterType.GLOBAL)]
+        )
+        composite.eval()
+        owner.eval()
+        composite.collect_gaussian_parameters(rendering, edited_cuboid_tracks=edited, actor_scope_track_ids=["a"])
+        self.assertEqual(len(backend.interpolation_inputs), 1)
+        timestamps = backend.interpolation_inputs[0].timestamps_data
+        self.assertIsInstance(timestamps, collect.TracksTimestampsGlobalData)
+        self.assertEqual(timestamps.timestamp, 0)
+        torch.testing.assert_close(backend.layers[0].poses[0, :3], torch.tensor([1.0, 0.0, 0.0]))
+
+    def test_explicit_scope_preserves_background_and_other_tracks(self) -> None:
+        self._assert_empty_owner_preserves_background_and_other_tracks(torch.device("cpu"), native=False)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "Native Slang collection requires CUDA")
+    def test_native_explicit_scope_preserves_background_and_other_tracks(self) -> None:
+        self._assert_empty_owner_preserves_background_and_other_tracks(torch.device("cuda"), native=True)
+
+
+def _brute_force_knn(p1: torch.Tensor, p2: torch.Tensor, K: int) -> SimpleNamespace:
+    """CPU stand-in for the CUDA KNN: indices of the K nearest points of p2 for each point of p1."""
+    return SimpleNamespace(idx=torch.cdist(p1, p2).topk(K, dim=-1, largest=False).indices)
+
+
+class TestSimuliAnchorBinding(unittest.TestCase):
+    """Simuli anchor binding: BaseGaussianModel.update_anchor_positions and its rigid-layer hook."""
+
+    @staticmethod
+    def _layer(positions: torch.Tensor, track_ids: torch.Tensor | None = None, unique_ids=None, k: int = 2):
+        layer = SimpleNamespace(
+            config=SimpleNamespace(anchors_per_gaussian=k),
+            get_positions=lambda: positions,
+            gaussian_anchor_ids=torch.full((positions.shape[0], k), -1, dtype=torch.int64),
+            gaussian_unique_ids=unique_ids,
+        )
+        if track_ids is not None:
+            layer.gaussian_cuboid_ids = track_ids
+        layer._nearest_anchor_ids = lambda *args: BaseGaussianModel._nearest_anchor_ids(cast(Any, layer), *args)
+        return layer
+
+    def test_track_bound_layers_only_anchor_within_their_own_track(self) -> None:
+        # Rigid layers hold cuboid-LOCAL positions, so two tracks overlap in coordinates. Track 0's
+        # Gaussian sits exactly on track 1's anchors; a global search would pick those.
+        layer = self._layer(torch.tensor([[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]]), track_ids=torch.tensor([0, 1]))
+        anchor = self._layer(
+            torch.tensor([[3.0, 0.0, 0.0], [4.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [6.0, 0.0, 0.0]]),
+            track_ids=torch.tensor([0, 0, 1, 1, 1]),
+            unique_ids=torch.tensor([10, 11, 20, 21, 22]),
+        )
+        with patch.object(gaussians_model_module, "knn_points", _brute_force_knn):
+            BaseGaussianModel.update_anchor_positions(cast(Any, layer), cast(Any, anchor))
+        self.assertEqual(layer.gaussian_anchor_ids.tolist(), [[10, 11], [22, 21]])
+
+    def test_missing_anchor_slots_keep_the_sentinel(self) -> None:
+        # Track 0 has one anchor for K=2 slots; track 1 has none. Unfilled slots stay -1 so AnchorLoss
+        # skips them instead of indexing a wrong anchor.
+        layer = self._layer(torch.zeros((2, 3)), track_ids=torch.tensor([0, 1]))
+        layer.gaussian_anchor_ids.fill_(7)  # stale ids from a previous binding must be cleared
+        anchor = self._layer(torch.zeros((1, 3)), track_ids=torch.tensor([0]), unique_ids=torch.tensor([30]))
+        with patch.object(gaussians_model_module, "knn_points", _brute_force_knn):
+            BaseGaussianModel.update_anchor_positions(cast(Any, layer), cast(Any, anchor))
+        self.assertEqual(layer.gaussian_anchor_ids.tolist(), [[30, -1], [-1, -1]])
+
+
+class _CountNode:
+    def __init__(self, count: int) -> None:
+        self.count = count
+
+    def get_num_gaussians(self) -> int:
+        return self.count
+
+
+def _split_composite(local_counts: dict[str, int]) -> GaussiansComposite:
+    """A composite with only what the Simuli split's scene-data helpers read: layer order and counts."""
+    composite = GaussiansComposite.__new__(GaussiansComposite)
+    torch.nn.Module.__init__(composite)
+    composite.gaussians_nodes = {node_id: _CountNode(n) for node_id, n in local_counts.items()}  # type: ignore[assignment]
+    composite.config = cast(Any, SimpleNamespace(selective_adam_occlusion_aware=False))
+    composite._visibility_local_ranges = None
+    composite._visibility_local_ranges_lidar = None
+    return composite
+
+
+@contextmanager
+def _entered(*managers: Any):
+    with ExitStack() as stack:
+        for manager in managers:
+            stack.enter_context(manager)
+        yield
+
+
+def _scene(visibility: list[float]) -> Any:
+    values = torch.tensor(visibility)
+    fields = dict.fromkeys(GaussiansRenderReturn._SCENE_LEVEL_FIELDS)
+    fields.update(visibility=values, opacity=values)
+    return SimpleNamespace(**fields)
+
+
+class TestSimuliSplitSceneData(unittest.TestCase):
+    """`lidar_layers` split: camera renders cam0+cam1, LiDAR renders lid0, ordered cam0, lid0, cam1."""
+
+    _ORDER = ["cam0", "lid0", "cam1"]
+
+    def _patched(self, composite: GaussiansComposite, world_size: int, rank: int = 0):
+        return (
+            patch.object(composite, "get_gaussians_node_ids", return_value=self._ORDER),
+            patch.object(torch.distributed, "is_initialized", return_value=world_size > 1),
+            patch.object(torch.distributed, "get_world_size", return_value=world_size),
+            patch.object(torch.distributed, "get_rank", return_value=rank),
+        )
+
+    def _union(self, composite: GaussiansComposite, cam: Any, lidar: Any, cam_total: int, lidar_total: int) -> Any:
+        return composite._prepare_split_visibility_union(
+            (
+                (cam, ["cam0", "cam1"], {"positions": torch.zeros(cam_total, 3)}),
+                (lidar, ["lid0"], {"positions": torch.zeros(lidar_total, 3)}),
+            ),
+            source_names=("visibility",),
+            positive_only=False,
+        )
+
+    def test_single_gpu_union_is_node_aligned(self) -> None:
+        composite = _split_composite({"cam0": 2, "lid0": 3, "cam1": 1})
+        with _entered(*self._patched(composite, world_size=1)):
+            union = self._union(composite, _scene([1, 0, 1]), _scene([0, 1, 1]), cam_total=3, lidar_total=3)
+            union.launch()
+            # cam0 rows, lid0 rows, cam1 row
+            self.assertEqual(union.resolve().tolist(), [True, False, False, True, True, True])
+
+    def test_unrendered_sensor_layers_are_not_visible(self) -> None:
+        composite = _split_composite({"cam0": 2, "lid0": 3, "cam1": 1})
+        with _entered(*self._patched(composite, world_size=1)):
+            union = composite._prepare_split_visibility_union(
+                ((_scene([1, 1, 0]), ["cam0", "cam1"], {"positions": torch.zeros(3, 3)}), (None, ["lid0"], None)),
+                source_names=("visibility",),
+                positive_only=False,
+            )
+            union.launch()
+            self.assertEqual(union.resolve().tolist(), [True, True, False, False, False, False])
+
+    def test_two_ranks_union_across_ranks_with_different_counts(self) -> None:
+        # Global counts: cam0 = 2 + 1, cam1 = 1 + 2, lid0 = 3 + 1 (rank0 + rank1). The gathered layouts are
+        # layer-major with rank-contiguous blocks, so each rank's ranges point at its own block of every layer.
+        local = {0: {"cam0": 2, "lid0": 3, "cam1": 1}, 1: {"cam0": 1, "lid0": 1, "cam1": 2}}
+        cam_ranges = {0: ((0, 2), (3, 1)), 1: ((2, 1), (4, 2))}
+        lidar_ranges = {0: ((0, 3),), 1: ((3, 1),)}
+        # Global camera layout [cam0 r0 r0 r1 | cam1 r0 r1 r1], LiDAR layout [lid0 r0 r0 r0 r1].
+        seen = {
+            0: (_scene([1, 0, 0, 0, 0, 0]), _scene([0, 0, 0, 1])),
+            1: (_scene([0, 0, 1, 1, 0, 1]), _scene([1, 0, 0, 0])),
+        }
+        unions = {}
+        for rank in (0, 1):
+            composite = _split_composite(local[rank])
+            composite._visibility_local_ranges = cam_ranges[rank]
+            composite._visibility_local_ranges_lidar = lidar_ranges[rank]
+            with _entered(*self._patched(composite, world_size=2, rank=rank)):
+                unions[rank] = self._union(composite, *seen[rank], cam_total=6, lidar_total=4)
+        # Both ranks reduce the same length, so the NCCL MAX lines up; emulate it here.
+        self.assertEqual(unions[0].reduction.numel(), unions[1].reduction.numel())
+        reduced = torch.maximum(unions[0].reduction, unions[1].reduction)
+        for union in unions.values():
+            union.reduction = reduced.clone()
+            union._launched = True
+        # rank0: cam0 [1, 0], lid0 [1, 0, 0], cam1 [1]; rank1: cam0 [1], lid0 [1], cam1 [0, 1]
+        self.assertEqual(unions[0].resolve().tolist(), [True, False, True, False, False, True])
+        self.assertEqual(unions[1].resolve().tolist(), [True, True, False, True])
+
+    def test_mcmc_union_prefers_frustum_visibility_and_requires_every_source(self) -> None:
+        composite = _split_composite({"cam0": 2, "lid0": 3, "cam1": 1})
+        cam = _scene([0, 0, 0])
+        cam.frustum_visibility = torch.tensor([1.0, 0.0, 1.0])  # pre-mask visibility wins over the masked one
+        with _entered(*self._patched(composite, world_size=1)):
+            union = composite._prepare_split_visibility_union(
+                (
+                    (cam, ["cam0", "cam1"], {"positions": torch.zeros(3, 3)}),
+                    (_scene([0, 1, 1]), ["lid0"], {"positions": torch.zeros(3, 3)}),
+                ),
+                source_names=("frustum_visibility", "visibility"),
+                positive_only=False,
+            )
+            union.require_complete_sources()
+            union.launch()
+            self.assertEqual(union.resolve().tolist(), [True, False, False, True, True, True])
+            incomplete = composite._prepare_split_visibility_union(
+                (
+                    (cam, ["cam0", "cam1"], {"positions": torch.zeros(3, 3)}),
+                    (_scene([0, 1]), ["lid0"], {"positions": torch.zeros(3, 3)}),  # wrong length
+                ),
+                source_names=("frustum_visibility", "visibility"),
+                positive_only=False,
+            )
+            with self.assertRaisesRegex(RuntimeError, "complete global per-Gaussian signal"):
+                incomplete.require_complete_sources()
+            # SelectiveAdam (non-strict) consumers get the dense fallback for the incomplete sensor.
+            incomplete.launch()
+            self.assertEqual(incomplete.resolve().tolist(), [True, False, True, True, True, True])
+
+    def test_multi_gpu_validation_keeps_global_scene_data(self) -> None:
+        # Validation does not slice scene data, so it stays at the gathered (global) length; scattering it with
+        # local counts used to fail with a shape mismatch.
+        composite = _split_composite({"cam0": 1, "lid0": 1, "cam1": 1})
+        cam, lidar = _scene([1, 0, 1, 1]), _scene([0, 1])
+        with _entered(*self._patched(composite, world_size=2, rank=0)):
+            composite._localize_split_scene_data(cam, lidar, ["cam0", "cam1"], ["lid0"], is_training_batch=False)
+        self.assertEqual(cam.visibility.tolist(), [1, 0, 1, 1])
+        self.assertEqual(lidar.visibility.tolist(), [0, 1])
+
+    def test_single_gpu_inference_keeps_edited_sensor_rows(self) -> None:
+        # Owner rows do not change when an actor snapshot filters collected rows.
+        # Exercise partial removal, all rows removed, and the next unedited render.
+        composite = _split_composite({"cam0": 2, "lid0": 3, "cam1": 1})
+        for cam_rows, lidar_rows in ((2, 2), (0, 0), (3, 3)):
+            with self.subTest(cam_rows=cam_rows, lidar_rows=lidar_rows):
+                cam, lidar = _scene([1] * cam_rows), _scene([1] * lidar_rows)
+                originals = []
+                for rendered, count in ((cam, cam_rows), (lidar, lidar_rows)):
+                    fields = {name: torch.arange(count).float() for name in GaussiansRenderReturn._SCENE_LEVEL_FIELDS}
+                    for name, value in fields.items():
+                        setattr(rendered, name, value)
+                    originals.append(fields)
+                with _entered(*self._patched(composite, world_size=1)):
+                    composite._localize_split_scene_data(
+                        cam, lidar, ["cam0", "cam1"], ["lid0"], is_training_batch=False
+                    )
+                for rendered, fields in zip((cam, lidar), originals):
+                    for name, value in fields.items():
+                        self.assertIs(getattr(rendered, name), value)
+
+    def test_training_compacts_then_scatters_to_the_local_node_layout(self) -> None:
+        composite = _split_composite({"cam0": 1, "lid0": 1, "cam1": 1})
+        composite._visibility_local_ranges = ((0, 1), (2, 1))
+        composite._visibility_local_ranges_lidar = ((0, 1),)
+        cam, lidar = _scene([1, 0, 0, 1]), _scene([1, 0])
+        with _entered(*self._patched(composite, world_size=2, rank=0)):
+            composite._localize_split_scene_data(cam, lidar, ["cam0", "cam1"], ["lid0"], is_training_batch=True)
+        self.assertEqual(cam.visibility.tolist(), [1, 0, 0])
+        self.assertEqual(lidar.visibility.tolist(), [0, 1, 0])
+
+
+class TestSimuliPlyExport(unittest.TestCase):
+    """export_plys writes the camera scene; Simuli LiDAR-only layers only on request."""
+
+    @staticmethod
+    def _model() -> tuple[GaussiansComposite, dict[str, Mock]]:
+        nodes = {layer_id: Mock(spec=SHGaussianModel) for layer_id in ("background", "background_depth")}
+        model = object.__new__(GaussiansComposite)
+        model.__dict__.update(gaussians_nodes=nodes, config=SimpleNamespace(lidar_layers=["background_depth"]))
+        return model, nodes
+
+    def test_lidar_only_layers_are_skipped_by_default(self) -> None:
+        model, nodes = self._model()
+        model.export_plys(gaussians_composite_module.Path("/out"))
+        nodes["background"].export_ply.assert_called_once()
+        nodes["background_depth"].export_ply.assert_not_called()
+
+    def test_lidar_only_layers_are_exported_on_request(self) -> None:
+        model, nodes = self._model()
+        model.export_plys(gaussians_composite_module.Path("/out"), include_lidar_layers=True)
+        nodes["background"].export_ply.assert_called_once()
+        nodes["background_depth"].export_ply.assert_called_once()
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_camera_batch_collection_retains_each_scope_and_requested_outputs() -> None:
+    """Keep explicit actor scopes and output-gate decisions paired with each fallback view."""
+    from types import SimpleNamespace
+    from unittest import mock
+
+    from nurec.models.gaussians.renderers import RequestedOutputs
+
+    parameters = {"positions": torch.ones(2, 3)}
+    model = SimpleNamespace(
+        _camera_renderer=SimpleNamespace(_fourier_fold_ref=None),
+        get_gaussians_node_ids=lambda: ["background"],
+        _build_frustum_cull=mock.Mock(return_value=None),
+        _collect_sensor=mock.Mock(return_value=(parameters, None)),
+        _apply_collected_edits=mock.Mock(),
+    )
+    views, edits = [object(), object()], [object(), object()]
+    requested = RequestedOutputs(distance=False, extra_signals=False)
+    collected, folds = GaussiansComposite._collect_edited_camera_views(
+        cast(GaussiansComposite, model), views, edits, [["managed"], []], requested
+    )
+    calls = model._collect_sensor.call_args_list
+    assert [call.args[0] for call in calls] == views
+    assert [call.args[5] for call in calls] == edits
+    assert [call.kwargs["actor_scope_track_ids"] for call in calls] == [["managed"], []]
+    assert all(call.kwargs["requested_outputs"] == requested for call in calls)
+    assert folds == [None, None]
+    assert collected[0]["positions"].data_ptr() != collected[1]["positions"].data_ptr()

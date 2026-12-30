@@ -572,3 +572,351 @@ def test_invalid_capture_manifest_fails(tmp_path: Path, manifest: str) -> None:
         pytest.raises(RuntimeError, match="Invalid Nsight capture manifest"),
     ):
         run_nsight_profile(["render"], tmp_path)
+
+
+def test_camera_batch_capture_spans_initialization_groups_frames_and_iterations(
+    tmp_path: Path, cuda_profiler: CudaProfilerMocks
+) -> None:
+    """Verify camera batch capture spans initialization groups frames and iterations."""
+    capture = NsightCapture(tmp_path)
+    capture_dir = tmp_path / "nsight" / "camera-batches"
+    synchronize, start, stop = cuda_profiler
+    stop.side_effect = lambda: (staging_of(capture) / "performance-1.nsys-rep").write_bytes(b"whole run")
+    capture.start()
+    with capture.camera_batches(capture_dir=capture_dir):
+        capture.start()
+        # Warm-up is within the capture, but does not create a frame record.
+        for frame in (2, 7):
+            for batch_id, camera_ids in (("batch-0", ["front", "rear"]), ("batch-1", ["left"])):
+                with capture.batch_frame(batch_id, camera_ids, frame):
+                    for _ in range(3):
+                        assert capture.active
+                        stop.assert_not_called()
+                assert not capture_dir.exists()
+    synchronize.assert_called_once_with()
+    start.assert_called_once_with()
+    stop.assert_called_once_with()
+    assert capture.capture_index == 1
+    assert not capture.active
+    assert (capture_dir / NSIGHT_REPORT).read_bytes() == b"whole run"
+    trace = f"nsight/camera-batches/{NSIGHT_REPORT}"
+    assert capture.records == [
+        {"batch_id": batch_id, "camera_ids": camera_ids, "frame": frame, "trace": trace}
+        for frame in (2, 7)
+        for batch_id, camera_ids in (("batch-0", ["front", "rear"]), ("batch-1", ["left"]))
+    ]
+    assert json.loads((tmp_path / NSIGHT_CAPTURE_MANIFEST).read_text()) == capture.records
+    capture.write_manifest()
+    assert not (tmp_path / ".nsight").exists()
+
+
+@pytest.mark.parametrize("error_type", [ValueError, KeyboardInterrupt])
+@pytest.mark.parametrize("exported", [False, True])
+def test_interrupted_batch_frame_preserves_members_completion_and_partial_report(
+    tmp_path: Path, error_type: type[BaseException], exported: bool, cuda_profiler: CudaProfilerMocks
+) -> None:
+    """Verify interrupted batch frame preserves members completion and partial report."""
+    capture = NsightCapture(tmp_path)
+    capture_dir = tmp_path / "nsight" / "camera-batches"
+    camera_ids = ["front", "rear"]
+    error = error_type("batch render interrupted")
+
+    def export() -> None:
+        """Record capture export behavior while injecting the requested cleanup condition."""
+        if exported:
+            (staging_of(capture) / "performance-1.nsys-rep").write_bytes(b"partial batch trace")
+
+    _, _, stop = cuda_profiler
+    stop.side_effect = export
+    with pytest.raises(error_type) as caught:
+        with capture.camera_batches(capture_dir=capture_dir):
+            with capture.batch_frame("batch-0", camera_ids, 2):
+                pass
+            with capture.batch_frame("batch-0", camera_ids, 7):
+                # A caller-owned list must not mutate previously indexed membership.
+                camera_ids.append("left")
+                raise error
+    assert caught.value is error
+    assert not capture.active
+    capture.stop()
+    capture.write_manifest()
+    stop.assert_called_once_with()
+    trace = f"nsight/camera-batches/{NSIGHT_REPORT}"
+    assert capture.records == [
+        {"batch_id": "batch-0", "camera_ids": ["front", "rear"], "frame": 2, "trace": trace},
+        {
+            "batch_id": "batch-0",
+            "camera_ids": ["front", "rear"],
+            "frame": 7,
+            "trace": trace,
+            "complete": False,
+        },
+    ]
+    assert json.loads((tmp_path / NSIGHT_CAPTURE_MANIFEST).read_text()) == capture.records
+    assert (capture_dir / NSIGHT_REPORT).exists() is exported
+
+
+def test_disabled_camera_batch_capture_is_a_noop(tmp_path: Path, cuda_profiler: CudaProfilerMocks) -> None:
+    """Verify disabled camera batch capture is a noop."""
+    capture = NsightCapture(None)
+    with capture.camera_batches(capture_dir=tmp_path / "nsight" / "camera-batches"):
+        with capture.batch_frame("batch-0", ["front", "rear"], 2):
+            pass
+    capture.write_manifest()
+    for profiler_call in cuda_profiler:
+        profiler_call.assert_not_called()
+    assert capture.records == []
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("exported", [False, True])
+def test_camera_batch_stop_error_preserves_export_and_original_error(
+    tmp_path: Path, exported: bool, cuda_profiler: CudaProfilerMocks
+) -> None:
+    """Verify camera batch stop error preserves export and original error."""
+    capture = NsightCapture(tmp_path)
+    capture_dir = tmp_path / "nsight" / "camera-batches"
+    error = RuntimeError("profiler stop failed")
+
+    def export() -> None:
+        """Record capture export behavior while injecting the requested cleanup condition."""
+        if exported:
+            (staging_of(capture) / "performance-1.nsys-rep").write_bytes(b"batch trace")
+        raise error
+
+    _, _, stop = cuda_profiler
+    stop.side_effect = export
+    with pytest.raises(RuntimeError) as caught:
+        with capture.camera_batches(capture_dir=capture_dir):
+            with capture.batch_frame("batch-0", ["front"], 2):
+                pass
+    assert caught.value is error
+    assert not capture.active
+    assert (capture_dir / NSIGHT_REPORT).exists() is exported
+    assert "complete" not in capture.records[0]
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_camera_batch_missing_report_fails_only_at_capture_exit(
+    tmp_path: Path, empty: bool, cuda_profiler: CudaProfilerMocks
+) -> None:
+    """Verify camera batch missing report fails only at capture exit."""
+    capture = NsightCapture(tmp_path)
+    _, _, stop = cuda_profiler
+    if empty:
+        stop.side_effect = lambda: (staging_of(capture) / "performance-1.nsys-rep").touch()
+    with pytest.raises(RuntimeError, match="performance-1.nsys-rep"):
+        with capture.camera_batches(capture_dir=tmp_path / "nsight" / "camera-batches"):
+            with capture.batch_frame("batch-0", ["front"], 2):
+                pass
+            stop.assert_not_called()
+    assert not capture.active
+
+
+@pytest.mark.parametrize("misuse", ["no capture", "stopped", "nested batches", "nested sensor", "changed members"])
+def test_camera_batch_scopes_require_active_capture_and_stable_members(
+    tmp_path: Path, misuse: str, cuda_profiler: CudaProfilerMocks
+) -> None:
+    """Verify camera batch scopes require active capture and stable members."""
+    capture = NsightCapture(tmp_path)
+    capture_dir = tmp_path / "nsight" / "camera-batches"
+    _, _, stop = cuda_profiler
+    stop.side_effect = lambda: (staging_of(capture) / "performance-1.nsys-rep").write_bytes(b"trace")
+    if misuse == "no capture":
+        with pytest.raises(RuntimeError, match="active camera batch"):
+            with capture.batch_frame("batch-0", ["front"], 2):
+                pass
+        return
+    with capture.camera_batches(capture_dir=capture_dir):
+        with capture.batch_frame("batch-0", ["front"], 2):
+            pass
+        with pytest.raises((ValueError, RuntimeError)):
+            if misuse == "nested batches":
+                with capture.camera_batches(capture_dir=capture_dir):
+                    pass
+            elif misuse == "nested sensor":
+                with capture.sensor("rear", sensor_dir=tmp_path / "color" / "rear"):
+                    pass
+            else:
+                if misuse == "stopped":
+                    capture.stop()
+                with capture.batch_frame("batch-0", ["rear"], 7):
+                    pass
+    assert len(capture.records) == 1
+
+
+@pytest.mark.parametrize("batch_first", [False, True])
+def test_sensors_and_camera_batches_cannot_alias_report_destinations(
+    tmp_path: Path, batch_first: bool, cuda_profiler: CudaProfilerMocks
+) -> None:
+    """Verify sensors and camera batches cannot alias report destinations."""
+    capture = NsightCapture(tmp_path)
+    capture_dir = tmp_path / "nsight" / "camera-batches"
+    _, start, stop = cuda_profiler
+    stop.side_effect = lambda: (staging_of(capture) / "performance-1.nsys-rep").write_bytes(b"trace")
+    if batch_first:
+        with capture.camera_batches(capture_dir=capture_dir):
+            pass
+        with pytest.raises(RuntimeError, match="distinct report directories"):
+            with capture.sensor("front", sensor_dir=capture_dir):
+                pass
+        with pytest.raises(RuntimeError, match="already captured"):
+            with capture.camera_batches(capture_dir=tmp_path / "another"):
+                pass
+    else:
+        with capture.sensor("front", sensor_dir=capture_dir):
+            with pytest.raises(RuntimeError, match="cannot be nested"):
+                with capture.camera_batches(capture_dir=tmp_path / "another"):
+                    pass
+        with pytest.raises(RuntimeError, match="distinct report directories"):
+            with capture.camera_batches(capture_dir=capture_dir):
+                pass
+    start.assert_called_once_with()
+
+
+@pytest.mark.parametrize("destination", ["root", "outside"])
+def test_camera_batch_capture_directory_must_be_inside_output_subdirectory(
+    tmp_path: Path, destination: str, cuda_profiler: CudaProfilerMocks
+) -> None:
+    """Verify camera batch capture directory must be inside output subdirectory."""
+    capture = NsightCapture(tmp_path)
+    capture_dir = tmp_path if destination == "root" else tmp_path.parent / "outside"
+    with pytest.raises(ValueError):
+        with capture.camera_batches(capture_dir=capture_dir):
+            pass
+    cuda_profiler[1].assert_not_called()
+
+
+def test_launcher_accepts_multiple_batch_ids_sharing_one_report(tmp_path: Path) -> None:
+    """Verify launcher accepts multiple batch ids sharing one report."""
+    trace = f"nsight/camera-batches/{NSIGHT_REPORT}"
+    destination = tmp_path / trace
+    destination.parent.mkdir(parents=True)
+    destination.write_bytes(b"shared trace")
+    (tmp_path / NSIGHT_CAPTURE_MANIFEST).write_text(
+        json.dumps(
+            [
+                {"batch_id": "batch-0", "camera_ids": ["front", "rear"], "frame": frame, "trace": trace}
+                for frame in (2, 7)
+            ]
+            + [{"batch_id": "batch-1", "camera_ids": ["left"], "frame": 7, "trace": trace, "complete": False}]
+        )
+    )
+    with (
+        patch("nurec.utils.io.export.render_nsight.shutil.which", return_value="/nsys"),
+        patch(
+            "nurec.utils.io.export.render_nsight.subprocess.run",
+            return_value=subprocess.CompletedProcess(["render"], 0),
+        ),
+    ):
+        run_nsight_profile(["render"], tmp_path, expect_metrics=False)
+
+
+@pytest.mark.parametrize(
+    "updates",
+    [
+        {"batch_id": ""},
+        {"batch_id": []},
+        {"camera_ids": []},
+        {"camera_ids": "front"},
+        {"camera_ids": ["front", "front"]},
+        {"camera_ids": ["front", ""]},
+        {"camera_ids": ["front", 4]},
+        {"camera": "front"},
+        {"lidar": "front"},
+        {"trace": "../performance.nsys-rep"},
+        {"trace": "/performance.nsys-rep"},
+        {"trace": "performance.nsys-rep"},
+        {"frame": True},
+    ],
+)
+def test_launcher_rejects_invalid_camera_batch_records(tmp_path: Path, updates: dict[str, Any]) -> None:
+    """Verify launcher rejects invalid camera batch records."""
+    record = {"batch_id": "batch-0", "camera_ids": ["front", "rear"], "frame": 2, "trace": "batch/performance.nsys-rep"}
+    record.update(updates)
+    (tmp_path / NSIGHT_CAPTURE_MANIFEST).write_text(json.dumps([record]))
+    with (
+        patch("nurec.utils.io.export.render_nsight.shutil.which", return_value="/nsys"),
+        patch(
+            "nurec.utils.io.export.render_nsight.subprocess.run",
+            return_value=subprocess.CompletedProcess(["render"], 0),
+        ),
+        pytest.raises(RuntimeError, match="Invalid Nsight capture manifest"),
+    ):
+        run_nsight_profile(["render"], tmp_path, expect_metrics=False)
+
+
+@pytest.mark.parametrize(
+    "misuse", ["changed members", "changed trace", "sensor alias", "batch alias", "missing cameras"]
+)
+def test_launcher_rejects_inconsistent_or_aliased_batch_records(tmp_path: Path, misuse: str) -> None:
+    """Verify launcher rejects inconsistent or aliased batch records."""
+    record = {"batch_id": "batch-0", "camera_ids": ["front", "rear"], "frame": 2, "trace": "batch/performance.nsys-rep"}
+    other = {**record, "frame": 7}
+    if misuse == "changed members":
+        other["camera_ids"] = ["front", "left"]
+    elif misuse == "changed trace":
+        other["trace"] = "another/performance.nsys-rep"
+    elif misuse in ("sensor alias", "batch alias"):
+        other = {"camera": "front", "frame": 2, "trace": record["trace"]}
+    else:
+        del other["camera_ids"]
+    records = [other, record] if misuse == "batch alias" else [record, other]
+    (tmp_path / NSIGHT_CAPTURE_MANIFEST).write_text(json.dumps(records))
+    with (
+        patch("nurec.utils.io.export.render_nsight.shutil.which", return_value="/nsys"),
+        patch(
+            "nurec.utils.io.export.render_nsight.subprocess.run",
+            return_value=subprocess.CompletedProcess(["render"], 0),
+        ),
+        pytest.raises(RuntimeError, match="Invalid Nsight capture manifest"),
+    ):
+        run_nsight_profile(["render"], tmp_path, expect_metrics=False)
+
+
+def test_launcher_rejects_batch_report_symlink_outside_output(tmp_path: Path) -> None:
+    """Verify launcher rejects batch report symlink outside output."""
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+    external = tmp_path / "external"
+    external.mkdir()
+    (output_dir / "batch").symlink_to(external, target_is_directory=True)
+    (output_dir / NSIGHT_CAPTURE_MANIFEST).write_text(
+        json.dumps(
+            [{"batch_id": "batch-0", "camera_ids": ["front"], "frame": 2, "trace": "batch/performance.nsys-rep"}]
+        )
+    )
+    with (
+        patch("nurec.utils.io.export.render_nsight.shutil.which", return_value="/nsys"),
+        patch(
+            "nurec.utils.io.export.render_nsight.subprocess.run",
+            return_value=subprocess.CompletedProcess(["render"], 0),
+        ),
+        pytest.raises(RuntimeError, match="Invalid Nsight capture manifest"),
+    ):
+        run_nsight_profile(["render"], output_dir, expect_metrics=False)
+
+
+def test_temporal_frame_capture_roundtrips_repeated_camera_identity(
+    tmp_path: Path, cuda_profiler: CudaProfilerMocks
+) -> None:
+    """Verify temporal frame capture roundtrips repeated camera identity."""
+    capture = NsightCapture(tmp_path)
+    _, _, stop = cuda_profiler
+    stop.side_effect = lambda: (staging_of(capture) / "performance-1.nsys-rep").write_bytes(b"frame batch")
+    with capture.camera_batches(capture_dir=tmp_path / "nsight" / "frame-batches"):
+        for first in (0, 6):
+            with capture.batch_frame(
+                "frame-batch-0", ["front"] * 6, first, frame_indices=list(range(first, first + 6))
+            ):
+                pass
+    capture.write_manifest()
+    assert [record["frame_indices"] for record in capture.records] == [list(range(6)), list(range(6, 12))]
+    with (
+        patch("nurec.utils.io.export.render_nsight.shutil.which", return_value="/nsys"),
+        patch(
+            "nurec.utils.io.export.render_nsight.subprocess.run",
+            return_value=subprocess.CompletedProcess(["render"], 0),
+        ),
+    ):
+        run_nsight_profile(["render", "--no-report"], tmp_path, expect_metrics=False)

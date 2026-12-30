@@ -194,7 +194,8 @@ class GaussianExportAccessor:
         # Get extra signal dimensions from model config
         extra_signal_dim = model.config.particle.extra_signal_dim
         camera_extra_signal_dim = model.config.particle.camera_extra_signal_dim
-        lidar_extra_signal_dim = model.config.particle.lidar_extra_signal_dim
+        # The lidar_extra_signal parameter is stored SH-expanded, so the collector validates the full width.
+        lidar_extra_signal_dim = model.config.particle.lidar_extra_signal_dim * self._get_lidar_extra_signal_sph_dim()
 
         # Get SH dimensions - all supported layer configs
         # Note: LayerConfigRigid and LayerConfigDeformable inherit from LayerConfigSH,
@@ -215,6 +216,13 @@ class GaussianExportAccessor:
         )
         self.collector = collect.CreateGaussianParameterCollector(layers_config)
         self._warned_lidar_sh_export = False
+
+    def _get_lidar_extra_signal_sph_dim(self) -> int:
+        try:
+            return int(self.model.get_lidar_extra_signal_sph_dim())
+        except AttributeError:
+            lidar_signal_sph_degree = getattr(self.model.config.particle, "lidar_extra_signal_sph_degree", 0)
+            return (int(lidar_signal_sph_degree) + 1) ** 2
 
     #
     # Basic info
@@ -328,11 +336,7 @@ class GaussianExportAccessor:
             if lidar_extra_signal is None or name not in self.model.lidar_extra_signal_param_infos[0]:
                 return None
             signal_index = self.model.lidar_extra_signal_param_infos[0][name]
-            try:
-                lidar_signal_sph_dim = self.model.get_lidar_extra_signal_sph_dim()
-            except AttributeError:
-                lidar_signal_sph_degree = getattr(self.model.config.particle, "lidar_extra_signal_sph_degree", 0)
-                lidar_signal_sph_dim = (int(lidar_signal_sph_degree) + 1) ** 2
+            lidar_signal_sph_dim = self._get_lidar_extra_signal_sph_dim()
             signal_dims = self.model.lidar_extra_signal_param_infos[1]
             # Coefficient-major storage: [N, SH coefficients, signal channels].
             coefficients = lidar_extra_signal.reshape(

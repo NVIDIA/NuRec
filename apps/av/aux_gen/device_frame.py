@@ -3,8 +3,8 @@
 
 """Generic contracts for processing shared image frames on a device."""
 
-from dataclasses import dataclass
-from typing import Any, Mapping, Protocol
+from dataclasses import dataclass, field
+from typing import Any, Iterable, Mapping, Protocol, Sequence
 
 import numpy as np
 import torch
@@ -14,13 +14,19 @@ from numpy.typing import NDArray
 
 @dataclass(frozen=True, slots=True)
 class DeviceFrameContext:
-    """Frame identity and resolved label selection supplied with each processing call."""
+    """Frame identity, labels and read-only host metadata for one processing call.
+
+    request_inputs contains the same owned snapshots as DeviceFrameRequest,
+    allowing small control decisions without reading their CUDA copies back.
+    Processors must not mutate or retain them after this request completes.
+    """
 
     worker_id: int
     request_id: int
     camera_id: str
     timestamp_us: int
     active_label_ids: tuple[int, ...]
+    request_inputs: tuple[tuple[str, NDArray[Any]], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,8 +136,9 @@ class DeviceFrameProcessor(Protocol):
                 Each tensor matches the processor's declared shape and dtype
                 and remains valid for the pipeline-slot lifetime.
             processor_inputs: Read-only CUDA tensors keyed by semantic name.
-                Each retains the shape and dtype of its static shared input
-                and remains valid for the service lifetime.
+                Static inputs remain valid for the service lifetime; per-request
+                inputs retain their declared shape and dtype only for this
+                pipeline slot's lifetime. Do not retain views after completion.
             stream: CUDA stream owning processing and output writes.
             frame: Frame identity for processors with scheduling or per-frame exports.
 
@@ -144,6 +151,102 @@ class DeviceFrameProcessor(Protocol):
                 output.
         """
         ...
+
+
+class AuxiliaryProcessorFactory(Protocol):
+    """Create one extension-owned processor for the shared device pipeline.
+
+    An extending entrypoint supplies an implementation so this module stays
+    independent of any particular auxiliary model. Instances travel to GPU
+    service processes inside the pipeline factory, so they must be picklable
+    and must not import model code before they are called.
+    """
+
+    @property
+    def requires_semantic_class_names(self) -> bool:
+        """Whether initialization needs ordered class names; defaults to True."""
+        return True
+
+    def output_specs(self, resolution: tuple[int, int]) -> tuple[DeviceFrameOutputSpec, ...]:
+        """Describe the outputs the created processor produces.
+
+        Args:
+            resolution: Raw image resolution as ``(width, height)`` pixels.
+
+        Returns:
+            Ordered output specifications for parent allocation.
+        """
+        ...
+
+    def __call__(self, *, semantic_class_names: Sequence[str]) -> DeviceFrameProcessor:
+        """Create the processor on the current CUDA device.
+
+        Args:
+            semantic_class_names: Ordered Mask2Former semantic class names,
+                or an empty sequence when classes are not required or Mask2Former is disabled.
+
+        Returns:
+            A processor implementing the shared device-frame protocol.
+        """
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class CameraImageConditionRequests:
+    """Per-camera inputs keyed by absolute source frame index, in result row order.
+
+    Inputs contain numeric crop metadata, never image pixels or CUDA objects.
+    output_names identifies compact variable outputs that must be copied into
+    parent-owned results before the worker's service/manager lifetime ends.
+    """
+
+    processor_name: str
+    inputs: Mapping[int, Mapping[str, NDArray[Any]]]
+    output_names: tuple[str, ...]
+
+
+@dataclass(slots=True)
+class SharedImageConditions:
+    """Single-input work plan and its sequence-level, host-owned condition results.
+
+    The parent retains this instance. Workers receive only their camera's
+    request plan; the GPU service receives only factory configuration. The
+    runner fills results once after successful completion and before shutting
+    down its result manager. An unsuccessful run must not publish partial data.
+    """
+
+    factory: AuxiliaryProcessorFactory
+    cameras: Mapping[str, CameraImageConditionRequests]
+    device_id: int | None = None
+    results: dict[str, dict[int, dict[str, NDArray[Any]]]] = field(default_factory=dict, init=False)
+    # Writer-facing metadata from the service that produced the collected conditions, keyed by processor.
+    storage_metadata: dict[str, dict[str, Any]] = field(default_factory=dict, init=False)
+
+    def collect(self, records: Iterable[tuple[str, int, dict[str, NDArray[Any]]]]) -> None:
+        """Publish a complete, owned result snapshot after the workers finish.
+
+        Args:
+            records: Host arrays materialized before the result manager closes.
+
+        Raises:
+            RuntimeError: For missing, duplicate or unexpected frames/outputs.
+            ValueError: If results have already been published for this plan.
+        """
+        if self.results:
+            raise ValueError("Image-condition results have already been collected")
+        results: dict[str, dict[int, dict[str, NDArray[Any]]]] = {}
+        for camera_id, frame_index, values in records:
+            requests = self.cameras.get(camera_id)
+            if requests is None or frame_index not in requests.inputs or set(values) != set(requests.output_names):
+                raise RuntimeError(f"Unexpected image-condition result for {camera_id}/{frame_index}")
+            camera_results = results.setdefault(camera_id, {})
+            if frame_index in camera_results:
+                raise RuntimeError(f"Duplicate image-condition result for {camera_id}/{frame_index}")
+            camera_results[frame_index] = values
+        for camera_id, requests in self.cameras.items():
+            if set(results.get(camera_id, {})) != set(requests.inputs):
+                raise RuntimeError(f"Incomplete image conditions for {camera_id}")
+        self.results.update(results)
 
 
 def process_device_frame_from_host(

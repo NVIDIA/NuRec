@@ -18,11 +18,11 @@ def register(name):
     return decorator
 
 
-def make(name, config, split) -> "BaseDataset":
+def make(name, config, split, *, share_cuboid_tracks: bool = False) -> "BaseDataset":
     # ncore dataset need some values from other parts of the config.
     # In the long run we should move towards this not being the case.
     if name == "ncore":
-        dataset = datasets[name](config, split)
+        dataset = datasets[name](config, split, share_cuboid_tracks=share_cuboid_tracks)
     else:
         dataset = datasets[name](config.dataset, split)
 

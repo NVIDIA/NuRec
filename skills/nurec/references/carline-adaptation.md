@@ -22,7 +22,7 @@ command wrapper.
 3. Inspect and preserve the raw rendered frames.
 4. For requested enhancement, follow [public Harmonizer setup](harmonizer.md)
    and the public model repository for each rendered camera. Preserve raw frames
-   and do not assume a separate Harmonizer skill is installed.
+   and do not assume a separate [Harmonizer](https://github.com/NVIDIA/harmonizer/blob/main/skills/harmonizer/SKILL.md) skill is installed.
 
 ## Inputs and outputs
 

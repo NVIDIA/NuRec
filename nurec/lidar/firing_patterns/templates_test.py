@@ -92,6 +92,15 @@ class TestValidation:
         assert loaded.select(loaded.reference_frame_start_us).n_rays == 7
         assert loaded.select(loaded.reference_frame_start_us + loaded.frame_period_us).n_rays == 9
 
+    @pytest.mark.parametrize("packets", [True, False])
+    def test_flattening_inverts_loading(self, packets):
+        data = _template_data(template_count=3)
+        if not packets:
+            data = dataclasses.replace(data, packet_ray_offsets=None, template_packet_offsets=None)
+        flat = LidarFiringPatternTemplateSet.from_data(data).to_data()
+        for field in dataclasses.fields(data):
+            np.testing.assert_array_equal(getattr(flat, field.name), getattr(data, field.name))
+
     def test_export_rejects_timing_that_runtime_would_reject(self):
         with pytest.raises(ValueError, match="outlast"):
             dataclasses.replace(_template_data(), frame_period_us=100, frame_start_tolerance_us=0)

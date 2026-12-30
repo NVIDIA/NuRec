@@ -1,0 +1,16 @@
+# @package _global_
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# A one-shot temporal median filter (window 5, within each camera) of the PPISP per-frame exposure and colour parameters
+# (model.post_processing.b, as car2sim_6cam selects it), 2000 updates before the end of the run and after the last
+# update (after 13,000 and 15,000 updates in car2sim_15k). A 15k run leaves more frame-to-frame exposure jitter than a
+# 30k run; the filter removes it. Selected by car2sim_15k.
+
+model:
+  post_processing:
+    b:
+      temporal_filter:
+        steps_before_end: [2000, 0]
+        window: 5
+        kind: median

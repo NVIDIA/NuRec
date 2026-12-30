@@ -1,0 +1,12 @@
+# @package _global_
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Train the PPISP post-processing (model.post_processing.b, as car2sim_6cam selects it) at twice the default rate,
+# 0.004 instead of 0.002, so a 15k-step run's ISP follows the 30k run's trajectory where it lagged. Selected by
+# car2sim_15k.
+
+model:
+  post_processing:
+    b:
+      ppisp_lr: 0.004

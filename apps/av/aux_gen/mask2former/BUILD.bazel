@@ -9,7 +9,10 @@ load("//bazel/pytest:defs.bzl", "pytest_test")
 
 cuda_library(
     name = "entropy_cuda",
-    srcs = ["entropy.cu"],
+    srcs = [
+        "device_utils.cuh",
+        "entropy.cu",
+    ],
     deps = ["//deps/torch:torch_headers"],
 )
 
@@ -38,19 +41,418 @@ cc_binary(
 )
 
 py_library(
+    name = "trt_plugins",
+    srcs = ["trt_plugins.py"],
+    data = [":libmsda_plugin.so"],
+    visibility = [],
+    deps = [
+        pip_requirement("tensorrt-cu12"),
+        pip_requirement("tensorrt-cu12-bindings"),
+        pip_requirement("tensorrt-cu12-libs"),
+    ],
+)
+
+py_library(
     name = "pylib",
     srcs = ["entropy.py"],
     data = [":libmask2former_cc.so"],
+    visibility = ["//apps/av/aux_gen:__pkg__"],
+    deps = [
+        ":trt_plugins",
+        pip_requirement("torch"),
+    ],
+)
+
+pytest_test(
+    name = "entropy_test",
+    size = "medium",
+    srcs = ["entropy_test.py"],
+    deps = [
+        ":pylib",
+        pip_requirement("tensorrt-cu12"),
+        pip_requirement("tensorrt-cu12-bindings"),
+        pip_requirement("tensorrt-cu12-libs"),
+        pip_requirement("torch"),
+    ],
+)
+
+cuda_library(
+    name = "msda_im2col_fp16_cuda",
+    srcs = ["msda_im2col_fp16.cu"],
+    hdrs = ["msda_im2col_fp16.h"],
+)
+
+cc_binary(
+    name = "libmsda_plugin.so",
+    srcs = ["msda_plugin.cpp"],
+    copts = ["-Wno-deprecated-declarations"],
+    linkopts = [
+        "-Wl,--no-undefined",
+        "-ldl",
+    ],
+    linkshared = True,
+    deps = [
+        ":msda_im2col_fp16_cuda",
+        "@rules_cuda//cuda:runtime",
+        "@tensorrt_headers//:headers",
+    ],
+)
+
+pytest_test(
+    name = "msda_plugin_test",
+    size = "medium",
+    srcs = ["msda_plugin_test.py"],
+    deps = [
+        ":pylib",
+        pip_requirement("tensorrt-cu12"),
+        pip_requirement("tensorrt-cu12-bindings"),
+        pip_requirement("tensorrt-cu12-libs"),
+        pip_requirement("torch"),
+    ],
+)
+
+cuda_library(
+    name = "masked_attention_cuda",
+    srcs = ["masked_attention.cu"],
+    hdrs = ["masked_attention.h"],
+    copts = ["--fmad=false"],
+)
+
+cc_binary(
+    name = "libm2f_masked_attention_cc.so",
+    srcs = ["masked_attention_binding.cpp"],
+    copts = [
+        "-DTORCH_API_INCLUDE_EXTENSION_H",
+        "-DTORCH_EXTENSION_NAME=libm2f_masked_attention_cc",
+    ],
+    linkopts = [
+        "-Wl,--no-undefined",
+        "-Wl,--as-needed",
+    ],
+    linkshared = True,
+    deps = [
+        ":masked_attention_cuda",
+        "//deps/torch:torch_headers",
+        "@nurec_pip_deps//torch:libc10",
+        "@nurec_pip_deps//torch:libc10_cuda",
+        "@nurec_pip_deps//torch:libtorch_cpu",
+        "@nurec_pip_deps//torch:libtorch_python",
+        "@rules_cuda//cuda:runtime",
+        "@rules_python//python/cc:current_py_cc_headers",
+        "@rules_python//python/cc:current_py_cc_libs",
+    ],
+)
+
+py_library(
+    name = "pylib_masked_attention",
+    srcs = ["masked_attention.py"],
+    data = [":libm2f_masked_attention_cc.so"],
     visibility = ["//apps/av/aux_gen:__pkg__"],
     deps = [pip_requirement("torch")],
 )
 
 pytest_test(
-    name = "entropy_test",
+    name = "masked_attention_test",
     size = "small",
-    srcs = ["entropy_test.py"],
+    srcs = ["masked_attention_test.py"],
     deps = [
-        ":pylib",
+        ":pylib_masked_attention",
+        pip_requirement("torch"),
+    ],
+)
+
+cuda_library(
+    name = "attn_mask_cuda",
+    srcs = ["attn_mask.cu"],
+    hdrs = [
+        "attn_mask.h",
+        "device_utils.cuh",
+    ],
+    copts = ["--fmad=false"],
+)
+
+cc_binary(
+    name = "libm2f_attn_mask_cc.so",
+    testonly = True,
+    srcs = ["attn_mask_binding.cpp"],
+    copts = [
+        "-DTORCH_API_INCLUDE_EXTENSION_H",
+        "-DTORCH_EXTENSION_NAME=libm2f_attn_mask_cc",
+    ],
+    linkopts = [
+        "-Wl,--no-undefined",
+        "-Wl,--as-needed",
+    ],
+    linkshared = True,
+    deps = [
+        ":attn_mask_cuda",
+        "//deps/torch:torch_headers",
+        "@nurec_pip_deps//torch:libc10",
+        "@nurec_pip_deps//torch:libc10_cuda",
+        "@nurec_pip_deps//torch:libtorch_cpu",
+        "@nurec_pip_deps//torch:libtorch_python",
+        "@rules_cuda//cuda:runtime",
+        "@rules_python//python/cc:current_py_cc_headers",
+        "@rules_python//python/cc:current_py_cc_libs",
+    ],
+)
+
+py_library(
+    name = "pylib_attn_mask_testing",
+    testonly = True,
+    srcs = ["attn_mask_testing.py"],
+    data = [":libm2f_attn_mask_cc.so"],
+    deps = [pip_requirement("torch")],
+)
+
+pytest_test(
+    name = "attn_mask_test",
+    size = "small",
+    srcs = ["attn_mask_test.py"],
+    deps = [
+        ":pylib_attn_mask_testing",
+        pip_requirement("torch"),
+    ],
+)
+
+cuda_library(
+    name = "m2f_xattn_plugin_cuda",
+    srcs = ["m2f_xattn_plugin.cu"],
+    deps = [
+        ":attn_mask_cuda",
+        ":masked_attention_cuda",
+        "@tensorrt_headers//:headers",
+    ],
+    alwayslink = True,
+)
+
+cc_binary(
+    name = "libm2f_xattn_plugin.so",
+    additional_linker_inputs = ["m2f_xattn_plugin.lds"],
+    linkopts = [
+        "-Wl,--no-undefined",
+        "-Wl,--version-script=$(location m2f_xattn_plugin.lds)",
+    ],
+    linkshared = True,
+    visibility = [],
+    deps = [
+        ":m2f_xattn_plugin_cuda",
+        "@rules_cuda//cuda:runtime",
+    ],
+)
+
+pytest_test(
+    name = "m2f_xattn_plugin_test",
+    size = "small",
+    srcs = ["m2f_xattn_plugin_test.py"],
+    data = [":libm2f_xattn_plugin.so"],
+    deps = [
+        ":pylib_attn_mask_testing",
+        ":pylib_masked_attention",
+        pip_requirement("numpy"),
+        pip_requirement("tensorrt-cu12"),
+        pip_requirement("tensorrt-cu12-bindings"),
+        pip_requirement("tensorrt-cu12-libs"),
+        pip_requirement("torch"),
+    ],
+)
+
+cuda_library(
+    name = "head_tail_cuda",
+    srcs = ["head_tail.cu"],
+    hdrs = [
+        "device_utils.cuh",
+        "head_tail.h",
+    ],
+    copts = ["--fmad=false"],
+)
+
+cuda_library(
+    name = "m2f_head_tail_plugin_cuda",
+    srcs = ["m2f_head_tail_plugin.cu"],
+    deps = [
+        ":head_tail_cuda",
+        "@tensorrt_headers//:headers",
+    ],
+    alwayslink = True,
+)
+
+cc_binary(
+    name = "libm2f_head_tail_plugin.so",
+    additional_linker_inputs = ["m2f_head_tail_plugin.lds"],
+    linkopts = [
+        "-Wl,--no-undefined",
+        "-Wl,--version-script=$(location m2f_head_tail_plugin.lds)",
+    ],
+    linkshared = True,
+    visibility = [],
+    deps = [
+        ":m2f_head_tail_plugin_cuda",
+        "@rules_cuda//cuda:runtime",
+    ],
+)
+
+pytest_test(
+    name = "m2f_head_tail_plugin_test",
+    size = "small",
+    srcs = ["m2f_head_tail_plugin_test.py"],
+    data = [":libm2f_head_tail_plugin.so"],
+    deps = [
+        pip_requirement("numpy"),
+        pip_requirement("tensorrt-cu12"),
+        pip_requirement("tensorrt-cu12-bindings"),
+        pip_requirement("tensorrt-cu12-libs"),
+        pip_requirement("torch"),
+    ],
+)
+
+exports_files(["m2f_flash_cuda_check.patch"])
+
+# Match FA3's SM8x and architecture-specific Hopper kernel families. Explicit
+# archs keep the embedded plugin usable regardless of the global Bazel config.
+[
+    cuda_library(
+        name = "m2f_" + name + "_cuda",
+        srcs = [source],
+        hdrs = [
+            "m2f_attention_backend.h",
+            "m2f_backbone_plugin.h",
+        ],
+        archs = [
+            "compute_80:sm_80",
+            "compute_86:sm_86",
+            "compute_87:sm_87",
+            "compute_89:sm_89",
+            "compute_90a:sm_90a",
+        ],
+        copts = [
+            "--objdir-as-tempdir",
+            "--expt-relaxed-constexpr",
+            "--expt-extended-lambda",
+        ] + ([
+            "--use_fast_math",
+            "-DCUTE_SM90_EXTENDED_MMA_SHAPES_ENABLED",
+        ] if name == "fa3_backend" else []),
+        deps = ["@tensorrt_headers//:headers"] + (["@cutlass//:headers"] if name != "attention" else []) + (["@m2f_flash_attention//:headers"] if name == "fa3_backend" else []),
+        alwayslink = True,
+    )
+    for name, source in [
+        ("attention", "m2f_attention_plugin.cu"),
+        ("fa3_backend", "m2f_fa3_backend.cu"),
+    ]
+]
+
+[
+    cc_binary(
+        name = "libm2f_" + ("fa3" if name == "fa3_backend" else name) + ".so",
+        linkopts = ["-Wl,--no-undefined"] + (["-Wl,-soname,libm2f_fa3.so"] if name == "fa3_backend" else []) + ([
+            "-ldl",
+            "-Wl,-rpath,$$ORIGIN",
+        ] if name == "attention" else []),
+        linkshared = True,
+        visibility = [
+            "//apps/av/aux_gen:__pkg__",
+        ],
+        deps = [":m2f_" + name + "_cuda"],
+    )
+    for name in [
+        "attention",
+        "fa3_backend",
+    ]
+]
+
+filegroup(
+    name = "fa3_notices",
+    srcs = [
+        "@cutlass//:LICENSE.txt",
+        "@m2f_flash_attention//:AUTHORS",
+        "@m2f_flash_attention//:LICENSE",
+    ],
+    visibility = [
+        "//apps/av/aux_gen:__pkg__",
+    ],
+)
+
+cc_binary(
+    name = "libm2f_invalid_backend.so",
+    testonly = True,
+    srcs = [
+        "m2f_attention_backend.h",
+        "m2f_backend_contract_test.cpp",
+    ],
+    linkopts = ["-Wl,-soname,libm2f_fa3.so"],
+    linkshared = True,
+    deps = ["@rules_cuda//cuda:runtime"],
+)
+
+pytest_test(
+    name = "m2f_backbone_plugin_test",
+    size = "large",
+    srcs = ["m2f_backbone_plugin_test.py"],
+    data = [
+        ":libm2f_attention.so",
+        ":libm2f_fa3.so",
+        ":libm2f_invalid_backend.so",
+    ],
+    mypy = False,
+    tags = ["gpu"],
+    deps = [
+        "//apps/av/aux_gen:pylib_trt_engine_selection",
+        pip_requirement("numpy"),
+        pip_requirement("tensorrt-cu12"),
+        pip_requirement("tensorrt-cu12-bindings"),
+        pip_requirement("tensorrt-cu12-libs"),
+        pip_requirement("torch"),
+        "@rules_python//python/runfiles",
+    ],
+)
+
+# Inherit the full CUDA architecture matrix, including Hopper and Blackwell.
+cuda_library(
+    name = "m2f_fp16_fusions_cuda",
+    srcs = ["m2f_fp16_fusions.cu"],
+    hdrs = [
+        "m2f_backbone_plugin.h",
+        "m2f_fp16_plugin.h",
+    ],
+    copts = [
+        "--expt-relaxed-constexpr",
+        "--expt-extended-lambda",
+    ],
+    deps = [
+        "@cutlass//:headers",
+        "@tensorrt_headers//:headers",
+    ],
+    alwayslink = True,
+)
+
+cc_binary(
+    name = "libm2f_fp16_fusions.so",
+    additional_linker_inputs = ["m2f_fp16_fusions.lds"],
+    # CUTLASS caches kernel attributes in TLS. Keep each serialized library's
+    # state private so a second embedded copy configures its own CUDA function.
+    linkopts = [
+        "-Wl,--no-undefined",
+        "-Wl,--version-script=$(location m2f_fp16_fusions.lds)",
+    ],
+    linkshared = True,
+    visibility = [],
+    deps = [":m2f_fp16_fusions_cuda"],
+)
+
+pytest_test(
+    name = "m2f_fp16_fusions_test",
+    size = "medium",
+    srcs = ["m2f_fp16_fusions_test.py"],
+    data = [":libm2f_fp16_fusions.so"],
+    mypy = False,
+    tags = ["gpu"],
+    deps = [
+        "@rules_python//python/runfiles",
+        pip_requirement("numpy"),
+        pip_requirement("tensorrt-cu12"),
+        pip_requirement("tensorrt-cu12-bindings"),
+        pip_requirement("tensorrt-cu12-libs"),
         pip_requirement("torch"),
     ],
 )

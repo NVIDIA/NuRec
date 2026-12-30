@@ -1,0 +1,24 @@
+# @package _global_
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Densify from config step 4,000 through config step 35,000, then stop add and relocation.
+#
+# densify_20000_to_35000 with the addition start moved from 20,000 to 4,000: in car2sim_15k (training_step_scaling_factor
+# 2) additions start at trainer step 2000, right after the warm-up cull, so the rows regrown after the cull train for
+# most of the run. Perturb fires every step throughout training. The maximum Gaussian count is owned separately by the
+# mcmc_max_gaussians option group.
+
+model:
+  strategy:
+    add:
+      start_iteration: 4_000
+      end_iteration: 35_000
+
+    relocate:
+      end_iteration: 35_000
+
+    perturb:
+      start_iteration: 1
+      end_iteration: ${dataset.n_samples_per_epoch}
+      frequency: 1

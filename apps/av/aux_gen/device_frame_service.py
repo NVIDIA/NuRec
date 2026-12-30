@@ -7,8 +7,7 @@ import os
 import queue
 import traceback
 
-from contextlib import nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from math import prod
 from multiprocessing.connection import Connection
 from multiprocessing.connection import wait as wait_for_connections
@@ -28,6 +27,7 @@ from apps.av.aux_gen.device_frame import (
     DeviceFrameProcessor,
     DeviceFrameProcessorMetadata,
 )
+from apps.av.aux_gen.profiling import profile_scope, scope
 
 
 _QUEUE_POLL_SECONDS = 0.2
@@ -366,6 +366,8 @@ class DeviceFrameRequest:
         slot: Shared-memory buffers owned by the parent process.
         enabled_processors: Processor names selected for this frame.
         processor_inputs: Static shared inputs selected for this request.
+        request_inputs: Owned numeric array snapshots for this frame. These
+            are staged per request and never enter the service-lifetime cache.
         frame: Resolved frame metadata forwarded to processors.
     """
 
@@ -375,6 +377,7 @@ class DeviceFrameRequest:
     enabled_processors: frozenset[str]
     frame: DeviceFrameContext
     processor_inputs: tuple[DeviceFrameSharedArrayDescriptor, ...] = ()
+    request_inputs: tuple[tuple[str, NDArray[Any]], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -477,6 +480,7 @@ class SharedDeviceFrameClient:
         processor_inputs: tuple[DeviceFrameSharedArrayDescriptor, ...] = (),
         *,
         frame: DeviceFrameContext,
+        request_inputs: Mapping[str, NDArray[Any]] | None = None,
     ) -> PendingDeviceFrame | None:
         """Copy one image into a borrowed slot and queue its descriptor.
 
@@ -486,6 +490,9 @@ class SharedDeviceFrameClient:
             enabled_processors: Processor names selected for this frame.
             processor_inputs: Static shared inputs selected for this request.
             frame: Resolved frame metadata forwarded to processors.
+            request_inputs: Small per-frame numeric arrays, copied before queue
+                handoff so later caller mutation cannot change a pending request.
+                Names must be distinct from the static processor inputs.
 
         Returns:
             Pending request retaining its slot, or ``None`` when no compatible
@@ -511,13 +518,27 @@ class SharedDeviceFrameClient:
             if shared_buffers is None:
                 shared_buffers = DeviceFrameSharedBuffers.attach(slot)
                 self._shared_buffers_by_name[slot.input_name] = shared_buffers
-            input_image = np.asarray(image, dtype=np.uint8)
+            with scope("aux_gen/frame/convert_input"):
+                input_image = np.asarray(image, dtype=np.uint8)
             if input_image.shape != shared_buffers.input_buffer.shape:
                 raise ValueError(
                     f"Image shape {input_image.shape} for worker {self.worker_id} does not match "
                     f"{shared_buffers.input_buffer.shape}"
                 )
-            np.copyto(shared_buffers.input_buffer, input_image)
+            with scope("aux_gen/frame/copy_to_shared_memory"):
+                np.copyto(shared_buffers.input_buffer, input_image)
+
+            snapshots = []
+            static_names = {descriptor.name for descriptor in processor_inputs}
+            for name, array in (request_inputs or {}).items():
+                if name in static_names:
+                    raise ValueError(f"Per-request input {name} shadows a static processor input")
+                # Validate before Queue.put: feeder-thread serialization failures
+                # must not leave the caller waiting for a request never delivered.
+                if not isinstance(array, np.ndarray):
+                    raise TypeError(f"Per-request input {name} must be a NumPy array")
+                _torch_dtype(array.dtype)
+                snapshots.append((name, array.copy(order="C")))
 
             request = DeviceFrameRequest(
                 worker_id=self.worker_id,
@@ -525,6 +546,7 @@ class SharedDeviceFrameClient:
                 slot=shared_buffers.slot,
                 enabled_processors=enabled_processors,
                 processor_inputs=processor_inputs,
+                request_inputs=tuple(snapshots),
                 frame=frame,
             )
             while True:
@@ -587,6 +609,7 @@ class SharedDeviceFrameClient:
         finally:
             self.slot_queue.put(shared_buffers.slot)
 
+    @profile_scope("aux_gen/device_frame_service:SharedDeviceFrameClient.wait_for_capacity")
     def wait_for_capacity(self) -> None:
         """Wait for a shared slot, completion, or shutdown.
 
@@ -596,6 +619,7 @@ class SharedDeviceFrameClient:
         if self.result_queue._reader.poll() or self.stop_event.is_set():
             self._receive_result()
 
+    @profile_scope("aux_gen/device_frame_service:SharedDeviceFrameClient._receive_result")
     def _receive_result(self) -> None:
         """Wait for and cache a completion; reject shutdown, errors, and duplicates."""
         try:
@@ -665,8 +689,10 @@ def _numpy_dtype(dtype: torch.dtype) -> np.dtype[Any]:
         torch.bool: np.dtype(np.bool_),
         torch.uint8: np.dtype(np.uint8),
         torch.int32: np.dtype(np.int32),
+        torch.int64: np.dtype(np.int64),
         torch.float16: np.dtype(np.float16),
         torch.float32: np.dtype(np.float32),
+        torch.float64: np.dtype(np.float64),
     }
     try:
         return supported[dtype]
@@ -690,8 +716,10 @@ def _torch_dtype(dtype: np.dtype[Any]) -> torch.dtype:
         np.dtype(np.bool_): torch.bool,
         np.dtype(np.uint8): torch.uint8,
         np.dtype(np.int32): torch.int32,
+        np.dtype(np.int64): torch.int64,
         np.dtype(np.float16): torch.float16,
         np.dtype(np.float32): torch.float32,
+        np.dtype(np.float64): torch.float64,
     }
     try:
         return supported[np.dtype(dtype)]
@@ -709,7 +737,7 @@ def _nvtx_range(message: str) -> Any:
         An NVTX context manager when tracing is enabled, otherwise a no-op
         context manager.
     """
-    return torch.cuda.nvtx.range(message) if _ENABLE_NVTX else nullcontext()
+    return torch.cuda.nvtx.range(message) if _ENABLE_NVTX else scope(message)
 
 
 def _run_device_frame_processors(
@@ -731,8 +759,8 @@ def _run_device_frame_processors(
         outputs: Caller-owned CUDA staging tensors matching every processor's
             declared output shape and dtype. They remain valid for the
             pipeline-slot lifetime.
-        processor_inputs: Read-only CUDA tensors retaining their static shared
-            input shape and dtype for the service lifetime.
+        processor_inputs: Read-only CUDA tensors for static or per-request
+            inputs. Per-request tensors are valid only until this slot is reused.
         stream: CUDA stream owning all processor work.
         variable_outputs: Collect optional variable-size device results for D2H staging.
 
@@ -749,6 +777,7 @@ def _run_device_frame_processors(
         raise ValueError(f"Frame request enabled unregistered processors {sorted(unknown_processors)}")
 
     output_names: list[str] = []
+    frame = replace(request.frame, request_inputs=request.request_inputs) if request.request_inputs else request.frame
     for processor in processors.values():
         if processor.name not in request.enabled_processors:
             continue
@@ -765,7 +794,7 @@ def _run_device_frame_processors(
                 outputs=outputs,
                 processor_inputs=processor_inputs,
                 stream=stream,
-                frame=request.frame,
+                frame=frame,
             )
         if extra:
             if variable_outputs is None:
@@ -905,6 +934,33 @@ class _DevicePipelineSlot:
     variable_outputs: dict[str, torch.Tensor] = field(default_factory=dict)
     variable_host_outputs: dict[str, torch.Tensor] = field(default_factory=dict)
     request: DeviceFrameRequest | None = None
+    request_inputs_storage: dict[str, _HostDeviceStorage] = field(default_factory=dict)
+    request_input_views: dict[str, _HostDeviceStorage] = field(default_factory=dict)
+
+    def stage_request_inputs(self, request: DeviceFrameRequest) -> None:
+        """Copy request metadata into pinned storage owned by this idle slot.
+
+        Args:
+            request: Frame descriptor with owned numeric input snapshots.
+
+        Reuse capacity only for active names and matching dtypes. The H2D task
+        transfers these views after all CPU copies finish; processors borrow
+        the resulting tensors until the slot's completion event.
+        """
+        views = {}
+        storage = {}
+        for name, array in request.request_inputs:
+            if name in views or name in self.processor_inputs_device:
+                raise ValueError(f"Duplicate per-request processor input {name}")
+            dtype = _torch_dtype(array.dtype)
+            current = self.request_inputs_storage.get(name)
+            if current is None or current.host.dtype != dtype or current.host.numel() < array.size:
+                current = _HostDeviceStorage.allocate(array.shape, dtype)
+            view = current.shaped(array.shape, dtype, name)
+            np.copyto(view.host.numpy(), array)
+            storage[name], views[name] = current, view
+        self.request_inputs_storage, self.request_input_views = storage, views
+        self.processor_inputs_device.update({name: view.device for name, view in views.items()})
 
     def bind(
         self,
@@ -1262,6 +1318,7 @@ def run_device_frame_service_process(
         # order, and backend dtype conversion run on CUDA below.
         np.copyto(slot.input_rgb.host.numpy(), input_buffer)
         slot.processor_inputs_device = get_processor_inputs_device(request)
+        slot.stage_request_inputs(request)
         # Transport slots are returned only after the host copies every result.
         for shared_array in shared_variable_outputs.pop(request.slot.input_name, []):
             shared_array.close()
@@ -1282,6 +1339,8 @@ def run_device_frame_service_process(
             with torch.cuda.stream(stream):
                 with _nvtx_range(f"device_frame/h2d/{request.worker_id}/{request.request_id}"):
                     slot.input_rgb.device.copy_(slot.input_rgb.host, non_blocking=True)
+                    for view in slot.request_input_views.values():
+                        view.device.copy_(view.host, non_blocking=True)
 
         def processing_task(stream: torch.cuda.Stream) -> None:
             """Enqueue registered device processors.

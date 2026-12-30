@@ -6,11 +6,14 @@
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from omegaconf import OmegaConf
 
 from nurec.config.model import GSplatRendererConfig
+from nurec.models.gaussians import gaussians_model as gaussians_model_module
 from nurec.models.gaussians.gaussians_composite import (
+    GaussiansComposite,
     assert_selective_adam_occlusion_supported,
     configure_selective_adam_renderer,
     ensure_selective_adam_renderer_outputs,
@@ -18,6 +21,9 @@ from nurec.models.gaussians.gaussians_composite import (
     uses_selective_adam,
     uses_taminggs_visibility,
 )
+from nurec.models.gaussians.gaussians_model import BaseGaussianModel
+from nurec.utils import optim as optim_module
+from nurec.utils.optim import SelectiveAdam
 
 
 def _optimizer_names(general: str, density: str, scale: str) -> SimpleNamespace:
@@ -204,6 +210,22 @@ def test_fused_only_config_leaves_renderer_outputs_untouched():
     assert renderer_cfg.outputs.scene.enable_cumulated_weights is False
 
 
+def test_fused_mcmc_visible_only_perturbation_enables_only_visibility_output():
+    config = _optimizer_names("fused_adam", "fused_adam", "fused_adam")
+    renderer_cfg = GSplatRendererConfig(name="3dgut-gsplat")
+    renderer_cfg.outputs.scene.enable_visibility = False
+    renderer_cfg.outputs.scene.enable_cumulated_weights = False
+    config.renderer = renderer_cfg
+    config.strategy = SimpleNamespace(name="mcmc", perturb=SimpleNamespace(visible_only_layer_ids=["masked"]))
+    config.selective_adam_occlusion_aware = False
+
+    configure_selective_adam_renderer(config)
+
+    assert uses_mcmc_visibility(config) is False
+    assert renderer_cfg.outputs.scene.enable_visibility is True
+    assert renderer_cfg.outputs.scene.enable_cumulated_weights is False
+
+
 def test_fused_taminggs_config_enables_only_visibility_output():
     """The TamingGS-inspired proxy must not enable unrelated renderer outputs."""
     config = _optimizer_names("fused_adam", "fused_adam", "fused_adam")
@@ -303,3 +325,57 @@ def test_selective_adam_non_occlusion_aware_allows_gsplat_renderer():
     renderer_cfg = GSplatRendererConfig(name="3dgut-gsplat")
 
     assert_selective_adam_occlusion_supported(renderer_cfg, selective_adam_occlusion_aware=False)
+
+
+def test_optimizer_configuration_sets_each_group_mode_without_regrouping(monkeypatch):
+    parameters = [torch.nn.Parameter(torch.zeros(4, width)) for width in (3, 1, 3)]
+    groups = [
+        {"params": [parameters[0]], "name": "node.positions"},
+        {"params": [parameters[1]], "name": "node.densities"},
+        {"params": [parameters[2]], "name": "node.scales"},
+    ]
+    monkeypatch.setattr(optim_module, "has_adam", lambda: True)
+    optimizer = SelectiveAdam(groups, selective_enabled=True)
+    entry = {"optimizer": optimizer}
+    node = SimpleNamespace(configure_optimizers=lambda name_prefix: [entry])
+    enabled = {"general": True, "density": False, "scale": False}
+    model = SimpleNamespace(
+        calib=None,
+        background=None,
+        post_processings=[],
+        gaussians_nodes={"node": node},
+        get_gaussians_node_ids=lambda: ["node"],
+        _initial_selective_enabled=enabled.__getitem__,
+    )
+
+    configured = GaussiansComposite.configure_optimizers(model)
+
+    assert configured == [entry]
+    assert [group["mask_mode"] for group in optimizer.param_groups] == [
+        "visibility",
+        "dense",
+        "dense",
+    ]
+
+
+@pytest.mark.parametrize(
+    "precision, expected",
+    [(32, True), ("32", True), ("32-true", True), ("16-mixed", False), ("bf16-mixed", False), (16, False)],
+)
+def test_gaussian_model_consolidates_only_validated_full_precision(monkeypatch, precision, expected):
+    observed = []
+
+    def fake_configure(*_args, **kwargs):
+        observed.append(kwargs["consolidate_selective_adam"])
+        return []
+
+    monkeypatch.setattr(gaussians_model_module, "configure_optimizers", fake_configure)
+    model = SimpleNamespace(
+        config=SimpleNamespace(to_dictconfig=lambda: {}, scale_pos_lr_by_scene_extent=False),
+        trainer_config=SimpleNamespace(precision=precision),
+    )
+
+    configured = BaseGaussianModel.configure_optimizers(model)
+
+    assert configured == []
+    assert observed == [expected]

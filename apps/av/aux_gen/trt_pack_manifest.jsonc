@@ -1,0 +1,77 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+// Mark one engine per pack as primary; this controls layout, not runtime selection.
+// Changing the primary changes archive bytes and SHA-256.
+// Each command restores an exact engine and verifies its complete SHA-256.
+{
+  "model_prefix": "mask2former_dinov2_b1_0428.trt10.13",
+  "packs": {
+    "x86_64": {
+      "sha256": "f4e8f71f85a18cc30e4a206fe1e5b98412ae39adee52a873fc117c9b87ed3894",
+      "engines": [
+        // bazel run //nurec/libs/trt_engine_pack:pack_engines -- \
+        //   unpack ./mask2former_dinov2_b1_0428.trt10.13.x86_64.samecc-sm80-sm86-sm89-sm90.ampereplus.fp16.dynamic.external-attention.trtpack ./unpacked \
+        //   --engine mask2former_dinov2_b1_0428.trt10.13.sm8.0.samecc.x86_64.fp16.dynamic.external-attention.engine
+        {
+          "sm": "8.0",
+          "sha256": "e879f5f7aae58bc5df3e2fc4ca73e061be5ede54d290803d7dd6381ec7b97fae",
+          "attn": "external"
+        },
+        // bazel run //nurec/libs/trt_engine_pack:pack_engines -- \
+        //   unpack ./mask2former_dinov2_b1_0428.trt10.13.x86_64.samecc-sm80-sm86-sm89-sm90.ampereplus.fp16.dynamic.external-attention.trtpack ./unpacked \
+        //   --engine mask2former_dinov2_b1_0428.trt10.13.sm8.6.samecc.x86_64.fp16.dynamic.external-attention.engine
+        {
+          "sm": "8.6",
+          "sha256": "fe8eff79fd929ff3ed70f84493f1dfdcb1f7c56e7c28b799c1f8d3fb4760cd13",
+          "attn": "external"
+        },
+        // bazel run //nurec/libs/trt_engine_pack:pack_engines -- \
+        //   unpack ./mask2former_dinov2_b1_0428.trt10.13.x86_64.samecc-sm80-sm86-sm89-sm90.ampereplus.fp16.dynamic.external-attention.trtpack ./unpacked \
+        //   --engine mask2former_dinov2_b1_0428.trt10.13.sm8.9.samecc.x86_64.fp16.dynamic.external-attention.engine
+        {
+          "sm": "8.9",
+          "sha256": "6905dfc2f5f107bf8e019eadaede15220e0e131b42aed7b694a15cc9ff3cd921",
+          "attn": "external"
+        },
+        // bazel run //nurec/libs/trt_engine_pack:pack_engines -- \
+        //   unpack ./mask2former_dinov2_b1_0428.trt10.13.x86_64.samecc-sm80-sm86-sm89-sm90.ampereplus.fp16.dynamic.external-attention.trtpack ./unpacked \
+        //   --engine mask2former_dinov2_b1_0428.trt10.13.sm9.0.samecc.x86_64.fp16.dynamic.external-attention.engine
+        {
+          "sm": "9.0",
+          "sha256": "40a8962f50a42decbab73f5bbe38e4a857f24cf7fad5725a253c42f5fc01c871",
+          "attn": "external"
+        },
+        // bazel run //nurec/libs/trt_engine_pack:pack_engines -- \
+        //   unpack ./mask2former_dinov2_b1_0428.trt10.13.x86_64.samecc-sm80-sm86-sm89-sm90.ampereplus.fp16.dynamic.external-attention.trtpack ./unpacked \
+        //   --engine mask2former_dinov2_b1_0428.trt10.13.ampereplus.x86_64.fp16.dynamic.engine
+        {
+          "compatibility": "ampere+",
+          "sha256": "624f84b5ef0e5a7a4335116455ca35f3dcad1b7b13f5e9d4cea46491a1080dd1",
+          "primary": true
+        }
+      ]
+    },
+    "aarch64": {
+      "sha256": "c0b597f70b688423100c5886617283a5e1607e760d6cad313369a717b93bb9d0",
+      "engines": [
+        // bazel run //nurec/libs/trt_engine_pack:pack_engines -- \
+        //   unpack ./mask2former_dinov2_b1_0428.trt10.13.aarch64.samecc-sm103.ampereplus.fp16.dynamic.trtpack ./unpacked \
+        //   --engine mask2former_dinov2_b1_0428.trt10.13.sm10.3.samecc.aarch64.fp16.dynamic.engine
+        {
+          "sm": "10.3",
+          "sha256": "bd4d3b95229b9f7d8aafd6961a1bbb6bb128423d8d7e53cc681b5aa2ed51cde9"
+        },
+        // bazel run //nurec/libs/trt_engine_pack:pack_engines -- \
+        //   unpack ./mask2former_dinov2_b1_0428.trt10.13.aarch64.samecc-sm103.ampereplus.fp16.dynamic.trtpack ./unpacked \
+        //   --engine mask2former_dinov2_b1_0428.trt10.13.ampereplus.aarch64.fp16.dynamic.engine
+        {
+          "compatibility": "ampere+",
+          // Preserve the existing Ampere+ first layout.
+          "primary": true,
+          "sha256": "8cee7a9691f10bb9aba7b9f163f101deb11d0245ef7a546daf5a98de75217d06"
+        }
+      ]
+    }
+  }
+}

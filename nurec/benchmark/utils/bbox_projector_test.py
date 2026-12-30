@@ -45,7 +45,7 @@ class TestBBoxProjector(unittest.TestCase):
         t_sensor_world[:3, 3] = [1.0, 2.0, 3.0]
         mock_camera_sensor.get_frames_T_sensor_target.return_value = t_sensor_world
         # Datasets with direct per-frame sensor poses may have no rig decomposition at all
-        mock_camera_sensor.T_sensor_rig = None
+        mock_camera_sensor.get_T_sensor_rig.return_value = None
 
         projector = BBoxProjector(MagicMock(), mock_camera_sensor)
         t_world_sensor_start, t_world_sensor_end = projector.get_shifted_camera_transformations(0, 0.0, 0.0, 0.0)
@@ -58,7 +58,7 @@ class TestBBoxProjector(unittest.TestCase):
         """Rig-relative offsets need the rig decomposition; missing T_sensor_rig raises."""
         mock_camera_sensor = MagicMock()
         mock_camera_sensor.get_frames_T_source_target.return_value = np.eye(4)
-        mock_camera_sensor.T_sensor_rig = None
+        mock_camera_sensor.get_T_sensor_rig.return_value = None
 
         projector = BBoxProjector(MagicMock(), mock_camera_sensor)
         with self.assertRaisesRegex(ValueError, "rig-relative offsets"):
@@ -68,7 +68,7 @@ class TestBBoxProjector(unittest.TestCase):
         """Offsets are applied to the sensor mounting position in the rig frame."""
         mock_camera_sensor = MagicMock()
         mock_camera_sensor.get_frames_T_source_target.return_value = np.eye(4)  # rig == world
-        mock_camera_sensor.T_sensor_rig = np.eye(4)
+        mock_camera_sensor.get_T_sensor_rig.return_value = np.eye(4)
 
         projector = BBoxProjector(MagicMock(), mock_camera_sensor)
         t_world_sensor_start, _ = projector.get_shifted_camera_transformations(0, 1.0, 2.0, 3.0)

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import model_validator
+from pydantic import ConfigDict, field_validator, model_validator
 
 from nurec.config.base_schema import BaseConfigSchema, Field
 
@@ -65,8 +65,10 @@ class SchedulerConfig(BaseConfigSchema):
 class OptimizerConfig(BaseConfigSchema):
     """Configuration for a PyTorch optimizer."""
 
-    name: Literal["fused_adam", "adam", "adamw", "sgd"] = Field(
-        description="Name of the optimizer class. Must match a key in optim_fns."
+    name: Literal["fused_adam", "gsplat_fused_adam", "adam", "adamw", "sgd"] = Field(
+        description=(
+            "Optimizer factory name; fused_adam uses Apex and gsplat_fused_adam selects gsplat's native CUDA FP32 Adam."
+        )
     )
     args: dict[str, Any] = Field(
         default_factory=dict, description="Keyword arguments forwarded to the optimizer constructor (lr, betas, etc.)."
@@ -81,6 +83,74 @@ class OptimizerConfig(BaseConfigSchema):
     scheduler: SchedulerConfig | None = Field(
         default=None, description="Optional learning rate scheduler attached to this optimizer."
     )
+
+
+class PoseLMOptimizerArgs(BaseConfigSchema):
+    """Arguments of the Levenberg-Marquardt pose step (``nurec.utils.optim.PoseLM``).
+
+    Every leaf is a hydra override, e.g. ``model.calib.optimizer.args.kappa=40``; unknown leaves are refused. The
+    defaults are the shipped recipe (car2sim_15k): in particular ``kappa`` is 8, the value its runs used."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    lr: float = Field(
+        default=0.7,
+        description="alpha, the fraction of the LM step taken, 0.01 to 1 (not a learning rate); the calibration's "
+        "scheduler scales it like a rate.",
+    )
+    damping: float = Field(default=1.0e-2, ge=0.0, description="lambda in kappa H + lambda diag(kappa H) + P.")
+    kappa: float = Field(
+        default=8.0,
+        gt=0.0,
+        description="Scale of the per-pixel gradient outer-product sum relative to the loss curvature. 8 is the "
+        "shipped recipe's value; larger values take shorter steps.",
+    )
+    prior_translation_m: float = Field(
+        default=1.0e-3,
+        gt=0.0,
+        description="sigma_t of the prior P (the run-to-run floor, 0.1 cm) in NuRec units, which are metres when "
+        "world_to_nurec.target_scale is 1 (the NCORE datasource sets 1).",
+    )
+    prior_rotation_deg: float = Field(default=0.01, gt=0.0, description="sigma_r of the prior P, degrees.")
+    prior_loss_scale: float = Field(
+        default=8.0e-3, gt=0.0, description="c in P = (c / n_pixels) diag(sigma^-2): per-pixel log-likelihood to loss."
+    )
+    trust_region_px: float = Field(
+        default=1.0,
+        gt=0.0,
+        description="tau: RMS pixel motion cap of one step, in training pixels (the rendered frame's pixels; when "
+        "the training images are subsampled, one training pixel spans several full-resolution pixels).",
+    )
+    trust_region_px_early: float = Field(
+        default=0.5,
+        gt=0.0,
+        description="tau (training pixels) while a frame has had fewer than early_visits pose steps.",
+    )
+    early_visits: int = Field(default=1, ge=0, description="Pose steps of a frame that use trust_region_px_early.")
+    min_opacity: float = Field(
+        default=0.5, ge=0.0, lt=1.0, description="Rendered opacity below which a pixel has no surface (sky)."
+    )
+    drop_sky: bool = Field(default=True, description="Leave pixels without a surface out of the gradient and H.")
+
+    @field_validator("lr")
+    @classmethod
+    def _alpha_is_a_step_fraction(cls, value: float) -> float:
+        if not 0.01 <= value <= 1.0:
+            raise ValueError(
+                f"model.calib.optimizer.args.lr is alpha, the fraction of the Levenberg-Marquardt step taken (0.01 to 1), "
+                f"not a learning rate; got {value} (an Adam rate override such as 3e-4 or 1e-4 would make the step a "
+                "no-op)"
+            )
+        return value
+
+
+class PoseLMOptimizerConfig(BaseConfigSchema):
+    """The calibration's pose-row optimizer when it is the Levenberg-Marquardt step (``name: pose_lm``)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: Literal["pose_lm"] = Field(description="Selects nurec.utils.optim.PoseLM.")
+    args: PoseLMOptimizerArgs = Field(default_factory=PoseLMOptimizerArgs, description="Step constants.")
 
 
 class TrackOptimConfig(BaseConfigSchema):

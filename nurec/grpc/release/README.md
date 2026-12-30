@@ -122,7 +122,10 @@ The NuRec gRPC API provides the following main services:
   output this way, with no bounding-box overlay) to deliver into one of the session's
   server-owned buffers instead of `image_bytes`. `batch_render_rgb` supports
   `use_cuda_ipc=true` per item too. `batch_render_camera` accepts 1–8 color images from
-  one scene and session, with dimensions fixed when the session opens. It also supports
+  one scene. From API 0.1.2 each batch item names its own session, so one batch can
+  deliver into sessions of different sizes. A session takes frames of exactly its size, or,
+  opened with `fit_policy=FIT_WITHIN`, any frame that fits its buffers; read the frame size
+  from `CameraRenderOutput`. `batch_render_camera` also supports
   opt-in `EVENT_ORDERED` completion: wait on each returned buffer's exported ready event
   before reading it. The default `COMPLETION_ON_RETURN` mode needs no producer-event wait.
   Fence client reads before sending `released_buffer_id`; unmap buffers before closing.
@@ -149,12 +152,28 @@ The NuRec gRPC API provides the following main services:
 Use `serve-grpc --camera-only` to skip lidar initialization in single-process serving.
 `render_lidar` and `get_lidar_firing_pattern` return `FAILED_PRECONDITION`.
 
+Single-process gsplat sidecars can set `--gsplat-camera-tiling=macro-auto` or
+`--gsplat-camera-tiling=macro-8`. `macro-auto` keeps the configured camera tile-size strategy;
+`macro-8` uses 8x8 tiles. Lidar tiling is unchanged. With `--renderer=gsplat` the launch
+mode, `plain` included, replaces the artifact's; with `--renderer=default` the artifact's
+mode applies. `get_server_config` reports the launch mode as `gsplat.camera_tiling`.
+Macro modes reject artifacts that render through sparse segment plans.
+
+`--gsplat-tile-local-rays` (off by default; single-process with `--renderer=gsplat`) lets
+global-shutter IPC batches with `prefer_camera_batching=true` generate rays inside gsplat
+raster tiles and sample the sky from one cached camera-local grid instead of per-view world
+rays. Rolling-shutter batches, component masks, and unsupported backgrounds or
+post-processing keep stored world rays. `get_server_config` reports the setting as
+`gsplat.tile_local_rays`. IPC buffers and client APIs are unchanged.
+
 API 0.0.10 adds `BatchCameraRenderRequest.prefer_camera_batching`, off by default.
 For IPC batches, set it to true to try rendering all views in one gsplat call.
 Views must share a frame interval, camera intrinsics (including logical camera ID),
-and actor overrides. Rolling-shutter scenes with dynamic actors render sequentially
-because actor state can depend on each camera's rays. Other incompatible batches
-also render sequentially.
+and actor overrides. Unscoped legacy and explicit full snapshots render sequentially
+when mixed, because their omission semantics differ. Rolling-shutter scenes with dynamic
+actors render sequentially because actor state can depend on each camera's rays. Posed
+tracked actors outside the renderer's dynamic-owner set also fall back to sequential
+rendering, as do other incompatible batches.
 
 To request global shutter, supply explicit intrinsics with `shutter_type=GLOBAL`;
 NuRec does not change the shutter model automatically. The hint preserves item
@@ -164,9 +183,80 @@ Global-shutter inference samples dynamic tracks at frame start, with or without 
 NRE logs the first occurrence of each CUDA IPC camera-dispatch outcome and every 100th dispatch,
 with cumulative counts. The `shut_down` RPC also logs final counts when at least one dispatch
 occurred.
-`native/batched_rays` identifies the direct global-shutter path; `native/per_camera_rays` identifies
-the rolling-shutter path. For phase timing, also pass `--enable-timing`, `--timing-synchronize`, and
+`native/batched_rays` identifies batched world rays; `native/tile_local_rays` identifies generated
+global-shutter rays; `native/per_camera_rays` identifies the rolling-shutter path.
+For phase timing, also pass `--enable-timing`, `--timing-synchronize`, and
 `--timing-logfile <path>`. Synchronization is diagnostic and can reduce throughput.
+
+### Per-frame actor visibility
+
+On a server started with `--enable-editing-actors`, `get_server_config` advertises
+`actor_snapshot.present = stateless-v1`. It is absent when actor editing is disabled. An older
+server silently ignores the new field, so sending an empty list to it could incorrectly make
+captured actors reappear. Always check the per-render receipt below: discovery is advisory.
+
+`RGBRenderRequest`, `CameraRenderRequest`, and `LidarRenderRequest` each accept the optional
+`actor_snapshot_present` flag alongside `dynamic_objects`. Set it to `true` for an actor
+snapshot, listing tracked actors with start and end `pose_pair`. Without a scope, this controls
+all addressable owner IDs in the selected backend: `true` with no objects hides all of them,
+while leaving untracked background. Omitting the flag with an empty list (or setting it to
+`false` with an empty list) uses the default scene. An unmarked nonempty list retains legacy
+per-owner editing: an owner with no matching listed objects keeps its default tracks, while omissions
+within an edited owner are hidden. `false` with a nonempty list is invalid.
+
+Wire tags for `actor_snapshot_present` / `actor_snapshot_scope` are RGB 29/30,
+camera 26/27, and LiDAR 14/15. RGB 28 and camera 25 belong to `resolution_fit`;
+companion clients must regenerate bindings from this schema.
+
+For a partial update, supporting servers advertise `actor_snapshot.scope = owned-candidates-v1`. Set
+`actor_snapshot_scope.track_ids` to candidate IDs whose absence should hide them, and set
+`required_track_ids` to the subset that must exist in the model. These are opaque track IDs with
+the existing `@source` suffix normalization; empty or duplicate IDs after normalization are
+invalid. The selected backend checks required IDs against its actual owner tracks, then intersects
+the candidates with those tracks while holding its render lock. A required ID missing from the
+candidates or the model fails the request; unknown non-required candidates are harmless.
+Owned candidates missing from `dynamic_objects` are hidden. Listed objects outside the scope
+still supply their poses and retain existing track lookup/error behavior; unlisted IDs outside the
+effective scope retain normal calibrated motion, visibility and lifetime. A present but empty scope
+hides no tracks, though listed poses still apply. An omitted scope controls all owner tracks only
+when `actor_snapshot_present` is true; otherwise a nonempty request uses legacy editing. A scope
+without a snapshot is invalid. A server with actor editing disabled, or a model without actor-update
+support, rejects snapshots. If the selected model cannot resolve owner IDs, a marker-true or scoped
+snapshot fails with `FAILED_PRECONDITION` rather than returning a receipt.
+
+Explicit snapshots cover static rigid owners and registered construction actors as well as dynamic
+owners. Listed static rigid poses can restore a hidden actor without changing legacy actor discovery.
+Construction actors obey the same hide scope: an empty scope preserves unlisted siblings, while an
+unscoped complete empty snapshot hides every registered actor. Unmarked legacy requests retain their
+existing per-owner selection behavior.
+
+Owner IDs and legacy discovery intentionally differ: `get_dynamic_objects` does not
+advertise static rigid owners. Listing every discovered actor is therefore **not** a
+complete owner snapshot. Clients managing only discovered actors must provide
+`actor_snapshot_scope.track_ids` for those managed IDs, so undiscovered owners retain
+their defaults. Baked-scene clients obtain their managed IDs from the validated binding;
+do not infer the controlled set from legacy discovery. Omitting the scope is an explicit
+request to control every owner, including undiscovered static owners.
+
+Snapshots apply only to their request, including each camera-batch item; they are not retained for
+later frames. An omitted later request again uses the default scene; a later scoped snapshot can
+restore a controlled actor by listing its poses. MODEL bounding-box overlays use the model's normal
+discovered tracks, applying explicit scopes and listed poses to that set. A listed pose absent from
+that overlay track set is rejected. For unscoped legacy nonempty requests, the overlay retains its
+existing behavior of showing only listed actors.
+With no discovered model tracks, omitted/legacy requests retain their zero-track error.
+An explicitly empty snapshot (including one with an empty scope) may return an empty
+MODEL overlay; a listed actor still requires a discovered overlay track.
+
+Capability discovery alone does not prove which backend rendered a request. For every request with
+`actor_snapshot_present = true` or a scope (including a scoped legacy nonempty list), require
+`actor_snapshot_applied = owned-candidates-v1` in the actual successful `RGBRenderReturn`,
+`CameraRenderReturn`, or `LidarRenderReturn` before consuming its output. For batches, check each
+successful item's nested result separately; failed items have no receipt. A missing, empty, or
+mismatched receipt means the output must be discarded, even if `get_server_config` advertised
+support. This protects mixed-version routing and reconnects. Omitted/default and unscoped legacy
+requests do not carry a receipt. The receipt is produced by the selected backend after validating
+and applying the snapshot under its render lock; it is not a mutable scene state.
 
 ### Scene prefetch
 

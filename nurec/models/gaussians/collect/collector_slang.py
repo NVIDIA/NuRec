@@ -81,6 +81,7 @@ from nurec.models.gaussians.collect.collector import (
     WeightedInstanceInputEmbeddingData,
     whole_layer_segments,
 )
+from nurec.models.gaussians.collect.dense_collector_index_contract import checked_launch, checked_total_rows
 from nurec.models.tracks_calib_data import ElevationAwareUnicycleTracksCalibData
 
 
@@ -98,78 +99,18 @@ class KernelParameters:
     parameters: List[Any]
 
 
-_ZERO_GRAD_BUFFER_COUNT = 9
-_ZERO_GRAD_BLOCK_WIDTH = 32
-_ZERO_GRAD_NUM_THREADS = 256
+# The collector's eight outputs, in the order CollectorFunction returns them (and
+# CollectorResult holds them).
+_NB_OUTPUTS = 8
+# A geometry-only collect computes the first four outputs only (positions, rotations,
+# scales, densities, in that order).
+_NB_GEOMETRY_OUTPUTS = 4
 
 
-def launch_zero_gradients_for_disabled_tracks(
-    slang_module: Any,
-    tracks_ids: torch.Tensor,
-    keep_mask: torch.Tensor,
-    grad_buffers: Tuple[torch.Tensor, ...],
-) -> None:
-    """Zero gradient rows belonging to disabled tracks.
-
-    Args:
-        slang_module: Loaded collector Slang module containing the 2D kernel.
-        tracks_ids: Contiguous CUDA int32 tensor of shape ``[N]`` mapping each
-            Gaussian row to a track.
-        keep_mask: Contiguous CUDA bool tensor indexed by ``tracks_ids``.
-        grad_buffers: Nine contiguous CUDA float tensors with leading dimension
-            ``N``. All trailing dimensions are flattened for the kernel launch;
-            empty buffers are allowed.
-
-    Returns:
-        None.
-
-    Raises:
-        ValueError: If the buffer count, rank, or leading dimensions violate
-            the launch contract.
-
-    The launch uses 32 channel threads by 8 Gaussian threads. One warp owns
-    each row, allowing lane 0 to gather and broadcast the track mask.
-    """
-    n = tracks_ids.shape[0]
-    if len(grad_buffers) != _ZERO_GRAD_BUFFER_COUNT:
-        raise ValueError(f"Expected {_ZERO_GRAD_BUFFER_COUNT} gradient buffers, got {len(grad_buffers)}.")
-
-    block_height = _ZERO_GRAD_NUM_THREADS // _ZERO_GRAD_BLOCK_WIDTH
-    max_d = 1
-    flat_grad_buffers = []
-    for i, buf in enumerate(grad_buffers):
-        if buf.dim() < 2:
-            if buf.numel() != 0:
-                raise ValueError(f"grad_buffers[{i}] must be rank >= 2 when non-empty.")
-            flat_buf = buf
-        elif int(buf.size(0)) != n:
-            raise ValueError(f"grad_buffers[{i}].size(0) must equal tracks_ids.shape[0] ({n}).")
-        elif buf.numel() == 0:
-            flat_buf = buf
-        else:
-            flat_buf = buf.view(n, -1)
-            max_d = max(max_d, int(flat_buf.size(1)))
-
-        flat_grad_buffers.append(flat_buf)
-
-    if n == 0:
-        return
-
-    block = (_ZERO_GRAD_BLOCK_WIDTH, block_height, 1)
-    grid = (
-        (n + block_height - 1) // block_height,
-        (max_d + _ZERO_GRAD_BLOCK_WIDTH - 1) // _ZERO_GRAD_BLOCK_WIDTH,
-        1,
-    )
-    # One warp owns each row; lane 0 gathers the track mask and the Slang
-    # kernel broadcasts it across the channel lanes.
-    slang_module.zero_gradients_for_disabled_tracks_2d.fn_handle(
-        block,
-        grid,
-        tracks_ids,
-        keep_mask,
-        *flat_grad_buffers,
-    )
+TRACK_COLLECTOR_TYPES = (
+    "PositionsRotationsDensitiesCollector_Tracks",
+    "PositionsRotationsDensitiesCollector_Deformable",
+)
 
 
 #
@@ -184,22 +125,46 @@ class _LayerHandler(ABC):
     - Validates input data
     - Extracts trainable tensors for autograd tracking
     - Prepares kernel parameters for forward/backward passes
-    - Performs post-processing after backward pass (e.g., gradient masking)
 
     Attributes:
         kernels: Tuple of compiled Slang kernels for this layer type
+        geometry_kernels: The geometry-only kernels, parallel to ``kernels``; loaded on the
+            first geometry-only collect (see SlangGaussianParameterCollector.collect)
     """
 
+    # Shared immutable configuration for this handler's layer in the collector's layer order.
+    layer_config: LayerConfigBase
     kernels: Tuple[CollectorKernel, ...]
+    geometry_kernels: Optional[Tuple[CollectorKernel, ...]] = None
 
     @abstractmethod
-    def get_collector_configurations(self) -> List[CollectorConfiguration]:
+    def get_collector_configurations(self, geometry_only: bool = False) -> List[CollectorConfiguration]:
         """Generate Slang kernel configurations for this layer type.
+
+        Args:
+            geometry_only: The configurations of the geometry-only kernels (positions,
+                rotations, scales and densities, plus the track poses and deformations),
+                without the extra-signal and spherical-feature tasks
 
         Returns:
             List of configurations specifying which Slang tasks to instantiate
         """
         ...
+
+    def _kernel_set(self, geometry_only: bool) -> Tuple[CollectorKernel, ...]:
+        """The full kernels, or with ``geometry_only`` the geometry-only ones.
+
+        Fails when the geometry-only kernels were never loaded instead of running the full
+        kernel against a geometry-only output set.
+        """
+        if not geometry_only:
+            return self.kernels
+        if self.geometry_kernels is None:
+            raise RuntimeError(
+                f"{type(self).__name__}: the geometry-only collector kernels are not loaded; "
+                "SlangGaussianParameterCollector.collect loads them on the first geometry-only collect"
+            )
+        return self.geometry_kernels
 
     @abstractmethod
     def validate(self, layers_data: LayersData, layer_data: LayerDataBase) -> None:
@@ -215,11 +180,13 @@ class _LayerHandler(ABC):
         ...
 
     @abstractmethod
-    def get_trainable_input_tensors(self, layer_data: LayerDataBase) -> List[torch.Tensor]:
+    def get_trainable_input_tensors(self, layer_data: LayerDataBase, geometry_only: bool = False) -> List[torch.Tensor]:
         """Extract tensors that require gradients for autograd tracking.
 
         Args:
             layer_data: Data for this layer
+            geometry_only: Only the inputs the geometry-only kernel reads (no extra signals,
+                no appearance)
 
         Returns:
             List of tensors to save for backward pass
@@ -233,28 +200,20 @@ class _LayerHandler(ABC):
         layer_data: LayerDataBase,
         output_params: List[Any],
         tensor_func: Callable[[torch.Tensor, bool], Tuple[torch.Tensor, Tuple[torch.Tensor]]],
+        geometry_only: bool = False,
     ) -> KernelParameters:
         """Prepare parameters for kernel execution.
 
         Args:
             layers_data: Complete data for all layers
             layer_data: Data for this specific layer
-            output_params: Pre-allocated output tensor parameters
+            output_params: Pre-allocated output tensor parameters (the four geometry outputs
+                only with ``geometry_only``)
             tensor_func: Function to wrap tensors for SlangTorch (handles forward/backward)
+            geometry_only: Bind the geometry-only kernel
 
         Returns:
             KernelParameters with bound kernel and parameters
-        """
-        ...
-
-    @abstractmethod
-    def post_process_backward(self, kernel_parameters: KernelParameters) -> None:
-        """Post-process results after backward pass.
-
-        Used for operations like zeroing gradients for masked-out Gaussians.
-
-        Args:
-            kernel_parameters: Parameters used in backward pass
         """
         ...
 
@@ -287,7 +246,10 @@ class _LayerHandlerBase(_LayerHandler):
         self.layer_config = layers_config.layers[layer_index]
         assert isinstance(self.layer_config, LayerConfigBase)
 
-    def get_collector_configurations(self) -> List[CollectorConfiguration]:
+    # Track layers mask disabled-track camera gradients, so only they keep the backward copy.
+    _CAMERA_COPY_TASK = "Collector_CopyNoGradient"
+
+    def get_collector_configurations(self, geometry_only: bool = False) -> List[CollectorConfiguration]:
         parameters = []
 
         layer_config = self.layer_config
@@ -310,11 +272,15 @@ class _LayerHandlerBase(_LayerHandler):
         else:
             raise ValueError(f"Unsupported density activation: {layer_config.density_activation}")
 
+        # The geometry-only kernel stops here, before the extra-signal copies.
+        if geometry_only:
+            return [CollectorConfiguration(parameters=tuple(parameters))]
+
         if layers_config.extra_signal_dim > 0:
             parameters.append(f"Collector_Copy<{layers_config.extra_signal_dim}>")
 
         if layers_config.camera_extra_signal_dim > 0:
-            parameters.append(f"Collector_Copy<{layers_config.camera_extra_signal_dim}>")
+            parameters.append(f"{self._CAMERA_COPY_TASK}<{layers_config.camera_extra_signal_dim}>")
 
         if layers_config.lidar_extra_signal_dim > 0:
             parameters.append(f"Collector_Copy<{layers_config.lidar_extra_signal_dim}>")
@@ -347,13 +313,16 @@ class _LayerHandlerBase(_LayerHandler):
         assert layer_data.lidar_extra_signal.shape[1] == self.layers_config.lidar_extra_signal_dim
         assert layer_data.lidar_extra_signal.dtype == torch.float32
 
-    def get_trainable_input_tensors(self, layer_data: LayerDataBase) -> List[torch.Tensor]:
+    def get_trainable_input_tensors(self, layer_data: LayerDataBase, geometry_only: bool = False) -> List[torch.Tensor]:
         input_tensors = [
             layer_data.positions,
             layer_data.rotations,
             layer_data.scales,
             layer_data.densities,
         ]
+
+        if geometry_only:
+            return input_tensors
 
         if self.layers_config.extra_signal_dim > 0:
             input_tensors.append(layer_data.extra_signal)
@@ -370,8 +339,10 @@ class _LayerHandlerBase(_LayerHandler):
         layer_data: LayerDataBase,
         output_params: List[Any],
         tensor_func: Callable[[torch.Tensor, bool], Tuple[torch.Tensor, Tuple[torch.Tensor]]],
+        geometry_only: bool = False,
     ) -> KernelParameters:
-        slang_module = self.kernels[0].slang_module
+        kernels = self._kernel_set(geometry_only)
+        slang_module = kernels[0].slang_module
 
         # All tensors in this layer don't need to have their gradients zeroed.
         def tf(tensor: torch.Tensor) -> Tuple[torch.Tensor, Tuple[torch.Tensor]]:
@@ -389,12 +360,18 @@ class _LayerHandlerBase(_LayerHandler):
             densities,
         ]
 
+        # The geometry-only kernel takes the four geometry tasks above and nothing else.
+        if geometry_only:
+            return KernelParameters(kernel=kernels[0], parameters=parameters)
+
         if self.layers_config.extra_signal_dim > 0:
             parameters.append(slang_module.Collector_Copy(input=tf(layer_data.extra_signal), output=output_params[4]))
 
         if self.layers_config.camera_extra_signal_dim > 0:
             parameters.append(
-                slang_module.Collector_Copy(input=tf(layer_data.camera_extra_signal), output=output_params[5])
+                getattr(slang_module, self._CAMERA_COPY_TASK)(
+                    input=tf(layer_data.camera_extra_signal), output=output_params[5]
+                )
             )
 
         if self.layers_config.lidar_extra_signal_dim > 0:
@@ -402,10 +379,7 @@ class _LayerHandlerBase(_LayerHandler):
                 slang_module.Collector_Copy(input=tf(layer_data.lidar_extra_signal), output=output_params[6])
             )
 
-        return KernelParameters(kernel=self.kernels[0], parameters=parameters)
-
-    def post_process_backward(self, kernel_parameters: KernelParameters) -> None:
-        pass
+        return KernelParameters(kernel=kernels[0], parameters=parameters)
 
 
 class _LayerHandlerSH(_LayerHandlerBase):
@@ -459,9 +433,12 @@ class _LayerHandlerSH(_LayerHandlerBase):
         else:
             assert layer_config.embed_config is None
 
-    def get_collector_configurations(self) -> List[CollectorConfiguration]:
-        configurations = super().get_collector_configurations()
+    def get_collector_configurations(self, geometry_only: bool = False) -> List[CollectorConfiguration]:
+        configurations = super().get_collector_configurations(geometry_only)
         assert len(configurations) == 1
+        # No spherical-features task in the geometry-only kernel.
+        if geometry_only:
+            return configurations
         parameters = list(configurations[0].parameters)
 
         layer_config = self.layer_config
@@ -524,8 +501,10 @@ class _LayerHandlerSH(_LayerHandlerBase):
 
             assert layers_data.frame_timestamp_us is not None
 
-    def get_trainable_input_tensors(self, layer_data: LayerDataBase) -> List[torch.Tensor]:
-        input_tensors = super().get_trainable_input_tensors(layer_data)
+    def get_trainable_input_tensors(self, layer_data: LayerDataBase, geometry_only: bool = False) -> List[torch.Tensor]:
+        input_tensors = super().get_trainable_input_tensors(layer_data, geometry_only)
+        if geometry_only:
+            return input_tensors
 
         assert isinstance(layer_data, LayerDataSH)
 
@@ -544,10 +523,14 @@ class _LayerHandlerSH(_LayerHandlerBase):
         layer_data: LayerDataBase,
         output_params: List[Any],
         tensor_func: Callable[[torch.Tensor, bool], Tuple[torch.Tensor, Tuple[torch.Tensor]]],
+        geometry_only: bool = False,
     ) -> KernelParameters:
-        base_kernel_parameters = (
-            super().get_kernel_parameters(layers_data, layer_data, output_params, tensor_func).parameters
-        )
+        """Bind geometry-only or full appearance inputs, preserving batched time embeddings."""
+        base = super().get_kernel_parameters(layers_data, layer_data, output_params, tensor_func, geometry_only)
+        # The geometry-only kernel has no spherical-features task.
+        if geometry_only:
+            return base
+        base_kernel_parameters = base.parameters
 
         slang_module = self.kernels[0].slang_module
 
@@ -559,6 +542,8 @@ class _LayerHandlerSH(_LayerHandlerBase):
         layer_config = self.layer_config
         assert isinstance(layer_config, LayerConfigSH)
         fp16_suffix = "_FP16" if self.layers_config.sh_features_dtype == "fp16" else ""
+        if layer_config.fourier_features_dim > 1 and isinstance(layers_data.frame_timestamp_us, torch.Tensor):
+            fp16_suffix += "_CameraBatch"
         if layer_config.fourier_features_dim > 1:
             frame_timestamp_us = layers_data.frame_timestamp_us
 
@@ -602,9 +587,15 @@ class _LayerHandlerSH(_LayerHandlerBase):
             else:
                 raise ValueError(f"Unsupported embed config: {layer_config.embed_config}")
 
+            # Task signatures use a scalar timestamp or a per-camera timestamp tensor.
+            timestamp_parameters: dict[str, int | torch.Tensor] = (
+                {"timestamps": frame_timestamp_us}
+                if isinstance(frame_timestamp_us, torch.Tensor)
+                else {"timestamp": frame_timestamp_us}
+            )
             spherical_features = task_type(
                 time_embedding=time_embedding,
-                timestamp=frame_timestamp_us,
+                **timestamp_parameters,
                 albedo=tf(layer_data.features_albedo),
                 specular=tf(layer_data.features_specular),
                 output=output_params[7],
@@ -632,7 +623,7 @@ class _LayerHandlerRigid(_LayerHandlerSH):
     Key optimizations:
     - Single kernel handles positions, rotations, and densities together
     - Reduces redundant track pose loads (read once per Gaussian)
-    - Post-backward gradient zeroing for invisible tracks
+    - Gradient masking for invisible tracks fused into the backward kernel
 
     Transformation pipeline:
     1. Read track pose from interpolated poses array
@@ -640,6 +631,8 @@ class _LayerHandlerRigid(_LayerHandlerSH):
     3. Transform Gaussian rotation: q' = track_rotation * q_local
     4. Apply activation to density (sigmoid), or set to 0 if track invisible
     """
+
+    _CAMERA_COPY_TASK = "Collector_Copy"
 
     def __init__(self, layers_config: LayersConfig, layer_index: int):
         """Initialize rigid layer handler.
@@ -652,8 +645,8 @@ class _LayerHandlerRigid(_LayerHandlerSH):
         layer_config = self.layer_config
         assert isinstance(layer_config, LayerConfigRigid)
 
-    def get_collector_configurations(self) -> List[CollectorConfiguration]:
-        configurations = super().get_collector_configurations()
+    def get_collector_configurations(self, geometry_only: bool = False) -> List[CollectorConfiguration]:
+        configurations = super().get_collector_configurations(geometry_only)
         assert len(configurations) == 1
         parameters = list(configurations[0].parameters)
 
@@ -663,7 +656,7 @@ class _LayerHandlerRigid(_LayerHandlerSH):
 
         # Replace the positions, rotations and density collectors with one that does all three.
         del parameters[3]
-        parameters[0:2] = ["PositionsRotationsDensitiesCollector_Tracks"]
+        parameters[0:2] = [TRACK_COLLECTOR_TYPES[0]]
 
         return [CollectorConfiguration(parameters=tuple(parameters))]
 
@@ -685,8 +678,8 @@ class _LayerHandlerRigid(_LayerHandlerSH):
         assert layer_data.tracks_ids.dim() == 1
         assert layer_data.tracks_ids.dtype == torch.int32
 
-    def get_trainable_input_tensors(self, layer_data: LayerDataBase) -> List[torch.Tensor]:
-        input_tensors = super().get_trainable_input_tensors(layer_data)
+    def get_trainable_input_tensors(self, layer_data: LayerDataBase, geometry_only: bool = False) -> List[torch.Tensor]:
+        input_tensors = super().get_trainable_input_tensors(layer_data, geometry_only)
 
         assert isinstance(layer_data, LayerDataRigid)
         input_tensors.append(layer_data.poses)
@@ -699,20 +692,22 @@ class _LayerHandlerRigid(_LayerHandlerSH):
         layer_data: LayerDataBase,
         output_params: List[Any],
         tensor_func: Callable[[torch.Tensor, bool], Tuple[torch.Tensor, Tuple[torch.Tensor]]],
+        geometry_only: bool = False,
     ) -> KernelParameters:
         base_kernel_parameters = (
-            super().get_kernel_parameters(layers_data, layer_data, output_params, tensor_func).parameters
+            super().get_kernel_parameters(layers_data, layer_data, output_params, tensor_func, geometry_only).parameters
         )
 
-        slang_module = self.kernels[0].slang_module
+        kernels = self._kernel_set(geometry_only)
+        slang_module = kernels[0].slang_module
 
         assert isinstance(layer_data, LayerDataRigid)
 
         # All tensors here will not have their gradients zeroed.
         # The only tricky part is the densities which will not have their gradient written back
         # for indices where keep_mask is False.
-        # It doesn't matter, because we will zero the gradients for these indices in the backward pass
-        # for all the parameters, including the densities.
+        # The generated backward kernel zeros the disabled per-Gaussian gradients,
+        # including density entries that the primal did not read.
         input_positions = base_kernel_parameters[0].input
         output_positions = base_kernel_parameters[0].output
         input_rotations = base_kernel_parameters[1].input
@@ -740,62 +735,7 @@ class _LayerHandlerRigid(_LayerHandlerSH):
         del base_kernel_parameters[1]
         base_kernel_parameters[0] = tracks_collector
 
-        return KernelParameters(kernel=self.kernels[0], parameters=base_kernel_parameters)
-
-    def post_process_backward(self, kernel_parameters: KernelParameters) -> None:
-        # Tracks which are not visible have their gaussian's density set to 0.
-        # To make sure they don't affect training, we zero the gradients for these gaussians as well.
-        # It's unclear if it's actually necessary, or if setting the density to 0 is enough.
-        with profile("post_process_backward"):
-            super().post_process_backward(kernel_parameters)
-
-            slang_module = kernel_parameters.kernel.slang_module
-            parameters = kernel_parameters.parameters
-
-            tracks_ids = parameters[0].tracks_ids
-            keep_mask = parameters[0].keep_mask
-            positions_grad = parameters[0].input_positions[1][0]
-            rotations_grad = parameters[0].input_rotations[1][0]
-            scales_grad = parameters[1].input[1][0]
-            densities_grad = parameters[0].input_densities[1][0]
-
-            empty_tensor = None
-            param_index = 2
-
-            def get_gradient(dim: int) -> torch.Tensor:
-                nonlocal empty_tensor
-                nonlocal param_index
-                if dim > 0:
-                    tensor = parameters[param_index].input[1][0]
-                    param_index += 1
-                else:
-                    if empty_tensor is None:
-                        empty_tensor = torch.empty(0, device=positions_grad.device)
-                    tensor = empty_tensor
-                return tensor
-
-            extra_signal_grad = get_gradient(self.layers_config.extra_signal_dim)
-            camera_extra_signal_grad = get_gradient(self.layers_config.camera_extra_signal_dim)
-            lidar_extra_signal_grad = get_gradient(self.layers_config.lidar_extra_signal_dim)
-            features_albedo_grad = parameters[param_index].albedo[1][0]
-            features_specular_grad = parameters[param_index].specular[1][0]
-
-            launch_zero_gradients_for_disabled_tracks(
-                slang_module,
-                tracks_ids,
-                keep_mask,
-                (
-                    positions_grad,
-                    rotations_grad,
-                    scales_grad,
-                    densities_grad,
-                    extra_signal_grad,
-                    camera_extra_signal_grad,
-                    lidar_extra_signal_grad,
-                    features_albedo_grad,
-                    features_specular_grad,
-                ),
-            )
+        return KernelParameters(kernel=kernels[0], parameters=base_kernel_parameters)
 
 
 class _LayerHandlerDeformable(_LayerHandlerRigid):
@@ -829,15 +769,15 @@ class _LayerHandlerDeformable(_LayerHandlerRigid):
         layer_config = self.layer_config
         assert isinstance(layer_config, LayerConfigDeformable)
 
-    def get_collector_configurations(self) -> List[CollectorConfiguration]:
-        configurations = super().get_collector_configurations()
+    def get_collector_configurations(self, geometry_only: bool = False) -> List[CollectorConfiguration]:
+        configurations = super().get_collector_configurations(geometry_only)
         assert len(configurations) == 1
         parameters = list(configurations[0].parameters)
 
-        assert parameters[0] == "PositionsRotationsDensitiesCollector_Tracks"
+        assert parameters[0] == TRACK_COLLECTOR_TYPES[0]
 
         # Replace the tracks collector by the deformable one.
-        parameters[0] = "PositionsRotationsDensitiesCollector_Deformable"
+        parameters[0] = TRACK_COLLECTOR_TYPES[1]
 
         # We want both the rigid and the deformable collector kernels so we can
         # run efficiently when deformation is not applied.
@@ -863,8 +803,8 @@ class _LayerHandlerDeformable(_LayerHandlerRigid):
             assert layer_data.deform_rotations.shape[1] == 4
             assert layer_data.deform_rotations.dtype == torch.float32
 
-    def get_trainable_input_tensors(self, layer_data: LayerDataBase) -> List[torch.Tensor]:
-        input_tensors = super().get_trainable_input_tensors(layer_data)
+    def get_trainable_input_tensors(self, layer_data: LayerDataBase, geometry_only: bool = False) -> List[torch.Tensor]:
+        input_tensors = super().get_trainable_input_tensors(layer_data, geometry_only)
 
         assert isinstance(layer_data, LayerDataDeformable)
         if layer_data.deform_positions is not None:
@@ -880,21 +820,23 @@ class _LayerHandlerDeformable(_LayerHandlerRigid):
         layer_data: LayerDataBase,
         output_params: List[Any],
         tensor_func: Callable[[torch.Tensor, bool], Tuple[torch.Tensor, Tuple[torch.Tensor]]],
+        geometry_only: bool = False,
     ) -> KernelParameters:
         base_kernel_parameters = (
-            super().get_kernel_parameters(layers_data, layer_data, output_params, tensor_func).parameters
+            super().get_kernel_parameters(layers_data, layer_data, output_params, tensor_func, geometry_only).parameters
         )
 
         assert isinstance(layer_data, LayerDataDeformable)
 
         tracks_collector = base_kernel_parameters[0]
+        kernels = self._kernel_set(geometry_only)
 
         if layer_data.deform_positions is None:
             # Use the rigid collector kernel.
-            kernel = self.kernels[0]
+            kernel = kernels[0]
         else:
             # Use the deformable collector kernel.
-            kernel = self.kernels[1]
+            kernel = kernels[1]
 
             assert layer_data.deform_positions is not None
             assert layer_data.deform_rotations is not None
@@ -936,9 +878,8 @@ class CollectorFunction(torch.autograd.Function):
     1. Make output gradients contiguous
     2. For each layer:
        - Get kernel parameters with gradient tensors
-       - Launch backward GPU kernel
+       - Launch backward GPU kernel, including disabled-track gradient masking
        - Propagate gradients to inputs
-       - Post-process (e.g., zero gradients for invisible tracks)
     3. Return input gradients
 
     Thread configuration:
@@ -959,6 +900,17 @@ class CollectorFunction(torch.autograd.Function):
     @staticmethod
     def _div_up(a: int, b: int) -> int:
         return (a + b - 1) // b
+
+    @staticmethod
+    def _checked_launch(offset, count, total_rows, layers_config, threads):
+        component_width = max(
+            4,
+            layers_config.albedo_dim + layers_config.specular_dim,
+            layers_config.extra_signal_dim,
+            layers_config.camera_extra_signal_dim,
+            layers_config.lidar_extra_signal_dim,
+        )
+        return checked_launch(offset, count, total_rows, component_width, threads)
 
     @staticmethod
     def _fwd_param_raw(tensor: torch.Tensor) -> Tuple[torch.Tensor, Tuple[torch.Tensor]]:
@@ -1007,8 +959,27 @@ class CollectorFunction(torch.autograd.Function):
         return _backward_tensor_func
 
     @staticmethod
-    def forward(ctx, collector, layers_data, layer_indices, out, segments, *input_tensors):
+    def forward(
+        ctx,
+        collector,
+        layers_data,
+        layer_indices,
+        out,
+        segments,
+        geometry_only,
+        *input_tensors,
+    ):
         collector.validate(layers_data, layer_indices)
+
+        # With geometry_only, the input tensors are the geometry inputs only
+        # (get_trainable_input_tensors(..., geometry_only=True)), every layer runs its
+        # geometry-only kernel, and the function computes and returns the four geometry
+        # outputs only; SlangGaussianParameterCollector.collect completes the result with
+        # stand-ins for the appearance outputs.
+        if not isinstance(geometry_only, bool):
+            raise TypeError(f"geometry_only must be a bool, got {type(geometry_only).__name__}")
+        if geometry_only and out is not None:
+            raise ValueError("a geometry-only collect cannot write into a caller-owned destination (out)")
 
         device = input_tensors[0].device
         # A caller without a plan gets whole layers, which use the dense kernel.
@@ -1022,7 +993,15 @@ class CollectorFunction(torch.autograd.Function):
         sh_is_fp16 = collector.layers_config.sh_features_dtype == "fp16"
         with profile("allocate_output"):
             nb_gaussians = sum(layer_data.positions.shape[0] for layer_data in layers_data.layers)
-            if out is not None:
+            # Dense and segmented kernels both write row + offset in uint32: reject a collect
+            # beyond that range before any output is allocated for it.
+            checked_total_rows(nb_gaussians)
+            if geometry_only:
+                output_positions = torch.empty(nb_gaussians, 3, device=device)
+                output_rotations = torch.empty(nb_gaussians, 4, device=device)
+                output_scales = torch.empty(nb_gaussians, 3, device=device)
+                output_densities = torch.empty(nb_gaussians, 1, device=device)
+            elif out is not None:
                 # Caller-owned destination: write the collected layers straight into
                 # its buffers instead of allocating a second set to copy out of.
                 # Inference-only, because the destination is an aliased view whose
@@ -1082,24 +1061,37 @@ class CollectorFunction(torch.autograd.Function):
                     device=device,
                 )
 
-        # HalfDiffView (fp16) binds as a flat (primal, diff) 2-tuple; DiffTensorView (fp32) is
-        # nested (primal, (diff,)). slangtorch decides this per type, so we shape it per dtype.
-        sh_output_param = (
-            (output_spherical_features, output_spherical_features)
-            if sh_is_fp16
-            else CollectorFunction._fwd_param_raw(output_spherical_features)
-        )
-
         output_params = [
             CollectorFunction._fwd_param_raw(output_positions),
             CollectorFunction._fwd_param_raw(output_rotations),
             CollectorFunction._fwd_param_raw(output_scales),
             CollectorFunction._fwd_param_raw(output_densities),
-            CollectorFunction._fwd_param_raw(output_extra_signal),
-            CollectorFunction._fwd_param_raw(output_camera_extra_signal),
-            CollectorFunction._fwd_param_raw(output_lidar_extra_signal),
-            sh_output_param,
         ]
+        output_tensors = [output_positions, output_rotations, output_scales, output_densities]
+        if not geometry_only:
+            # HalfDiffView (fp16) binds as a flat (primal, diff) 2-tuple; DiffTensorView (fp32) is
+            # nested (primal, (diff,)). slangtorch decides this per type, so we shape it per dtype.
+            sh_output_param = (
+                (output_spherical_features, output_spherical_features)
+                if sh_is_fp16
+                else CollectorFunction._fwd_param_raw(output_spherical_features)
+            )
+            output_params.extend(
+                [
+                    CollectorFunction._fwd_param_raw(output_extra_signal),
+                    CollectorFunction._fwd_param_raw(output_camera_extra_signal),
+                    CollectorFunction._fwd_param_raw(output_lidar_extra_signal),
+                    sh_output_param,
+                ]
+            )
+            output_tensors.extend(
+                [
+                    output_extra_signal,
+                    output_camera_extra_signal,
+                    output_lidar_extra_signal,
+                    output_spherical_features,
+                ]
+            )
 
         with profile("forward"):
             threads_per_block = CollectorFunction._FORWARD_THREADS_PER_BLOCK
@@ -1133,10 +1125,12 @@ class CollectorFunction(torch.autograd.Function):
                     )
 
                 params = layer_handler.get_kernel_parameters(
-                    layers_data, layer_data, output_params, CollectorFunction.forward_tensor_func
+                    layers_data, layer_data, output_params, CollectorFunction.forward_tensor_func, geometry_only
                 )
 
-                blocks_per_grid = CollectorFunction._div_up(launched, threads_per_block)
+                blocks_per_grid = CollectorFunction._checked_launch(
+                    offset, launched, nb_gaussians, collector.layers_config, threads_per_block
+                )
                 assert blocks_per_grid > 0
 
                 with profile("slangtorch_call_direct"):
@@ -1160,20 +1154,11 @@ class CollectorFunction(torch.autograd.Function):
                 offset += count
 
         with profile("post"):
-            output_tensors = [
-                output_positions,
-                output_rotations,
-                output_scales,
-                output_densities,
-                output_extra_signal,
-                output_camera_extra_signal,
-                output_lidar_extra_signal,
-                output_spherical_features,
-            ]
             ctx.save_for_backward(*output_tensors, *input_tensors)
             ctx.collector = collector
             ctx.layers_data = layers_data
             ctx.layer_indices = layer_indices
+            ctx.geometry_only = geometry_only
 
         return tuple(output_tensors)
 
@@ -1182,6 +1167,7 @@ class CollectorFunction(torch.autograd.Function):
         collector = ctx.collector
         layers_data = ctx.layers_data
         layer_indices = ctx.layer_indices
+        geometry_only = ctx.geometry_only
 
         # Reset the context to avoid keeping references to the tensors.
         ctx.collector = None
@@ -1189,13 +1175,19 @@ class CollectorFunction(torch.autograd.Function):
         ctx.layer_indices = None
 
         nb_components = len(output_grads)
-        assert nb_components == 8
+        # A geometry-only collect returned the four geometry outputs only.
+        assert nb_components == (_NB_GEOMETRY_OUTPUTS if geometry_only else _NB_OUTPUTS)
 
         saved_tensors = ctx.saved_tensors
-        with profile("contiguous"):
-            output_grads = [output_grad.contiguous() for output_grad in output_grads]
-
         output_tensors = saved_tensors[0:nb_components]
+        nb_inputs = len(saved_tensors) - nb_components
+        # forward's six non-tensor arguments: collector, layers_data, layer_indices, out,
+        # segments, geometry_only.
+        non_tensor_grads = (None, None, None, None, None, None)
+
+        # Autograd materialises a zero tensor for every output nothing consumed.
+        with profile("contiguous"):
+            output_grads = tuple(output_grad.contiguous() for output_grad in output_grads)
 
         # Slot 7 (SH features) is flat (primal, diff) for HalfDiffView, nested for DiffTensorView.
         sh_is_fp16 = collector.layers_config.sh_features_dtype == "fp16"
@@ -1218,14 +1210,25 @@ class CollectorFunction(torch.autograd.Function):
                 handler_idx = layer_indices[i] if layer_indices is not None else i
                 layer_handler = collector.layer_handlers[handler_idx]
 
+                first_grad = len(input_grads)
                 params = layer_handler.get_kernel_parameters(
-                    layers_data, layer_data, output_params, backward_tensor_func
+                    layers_data, layer_data, output_params, backward_tensor_func, geometry_only
                 )
 
                 count = layer_data.positions.shape[0]
+                if (
+                    not geometry_only
+                    and collector.layers_config.camera_extra_signal_dim > 0
+                    and layer_handler._CAMERA_COPY_TASK == "Collector_CopyNoGradient"
+                ):
+                    # Collector_CopyNoGradient skips this gradient: it is the output gradient rows themselves.
+                    camera_slot = first_grad + 4 + int(collector.layers_config.extra_signal_dim > 0)
+                    input_grads[camera_slot] = output_grads[5][offset : offset + count]
                 if count == 0:
                     continue
-                blocks_per_grid = CollectorFunction._div_up(count, threads_per_block)
+                blocks_per_grid = CollectorFunction._checked_launch(
+                    offset, count, output_tensors[0].shape[0], collector.layers_config, threads_per_block
+                )
                 assert blocks_per_grid > 0
 
                 # The backward only ever runs dense: a windowed collect requires no_grad.
@@ -1238,11 +1241,12 @@ class CollectorFunction(torch.autograd.Function):
                         *params.parameters,
                     )
 
-                layer_handler.post_process_backward(params)
-
                 offset += count
 
-        return (None, None, None, None, None, *input_grads)
+        assert len(input_grads) == nb_inputs, (
+            f"collector backward produced {len(input_grads)} gradients for {nb_inputs} inputs"
+        )
+        return (*non_tensor_grads, *input_grads)
 
 
 class TracksCalibFunction(torch.autograd.Function):
@@ -2395,6 +2399,10 @@ class SlangGaussianParameterCollector(GaussianParameterCollector):
         configuration_counts = []
         for layer_handler in layer_handlers:
             layer_configurations = layer_handler.get_collector_configurations()
+            if isinstance(layer_handler, _LayerHandlerRigid):
+                assert all(
+                    configuration.parameters[0] in TRACK_COLLECTOR_TYPES for configuration in layer_configurations
+                ), "Rigid/deformable layers require the track collector as their first task"
             configurations.extend(layer_configurations)
             configuration_counts.append(len(layer_configurations))
 
@@ -2524,7 +2532,19 @@ class SlangGaussianParameterCollector(GaussianParameterCollector):
         layer_indices: Optional[List[int]] = None,
         out: Optional[CollectorResult] = None,
         segments: Optional[List[LayerSegments]] = None,
+        geometry_only: bool = False,
     ) -> CollectorResult:
+        """Collect all layers; see GaussianParameterCollector.collect.
+
+        ``geometry_only`` runs the geometry-only kernels (see GaussianParameterCollector.collect):
+        positions, rotations, scales and densities come from the same Slang tasks on the same
+        inputs as in a full collect, and the four appearance fields of the result are stand-ins
+        (see ``_appearance_stand_ins``). It is a dense collect: it takes no ``segments`` plan.
+        """
+        if not isinstance(geometry_only, bool):
+            raise TypeError(f"geometry_only must be a bool, got {type(geometry_only).__name__}")
+        if geometry_only and segments is not None:
+            raise ValueError("a geometry-only collect is dense; it takes no segments plan")
         # Both no_grad preconditions are read here rather than in CollectorFunction.forward,
         # which is the only place they are about: autograd runs a Function's forward with
         # grad mode disabled, so torch.is_grad_enabled() inside it is always False and an
@@ -2540,6 +2560,8 @@ class SlangGaussianParameterCollector(GaussianParameterCollector):
             if segments is not None and any(s.n_segments != 0 for s in segments):
                 raise ValueError("a windowed collect requires no_grad")
         with profile("collect"):
+            if geometry_only:
+                self._load_geometry_kernels()
             # Flatten the layer buffers into a single list of tensor so that Torch's autograd
             # can track the dependencies between the tensors.
             with profile("flatten_layer_buffers"):
@@ -2547,14 +2569,90 @@ class SlangGaussianParameterCollector(GaussianParameterCollector):
                 for i, layer_data in enumerate(layers_data.layers):
                     handler_idx = layer_indices[i] if layer_indices is not None else i
                     layer_handler = self.layer_handlers[handler_idx]
-                    input_tensors.extend(layer_handler.get_trainable_input_tensors(layer_data))
+                    input_tensors.extend(layer_handler.get_trainable_input_tensors(layer_data, geometry_only))
 
             with profile("apply"):
                 output_tensors = CollectorFunction.apply(
-                    self, layers_data, layer_indices, out, segments, *input_tensors
+                    self,
+                    layers_data,
+                    layer_indices,
+                    out,
+                    segments,
+                    geometry_only,
+                    *input_tensors,
                 )
 
+            if geometry_only:
+                positions, rotations, scales, densities = output_tensors
+                extra_signal, camera_extra_signal, lidar_extra_signal, features = self._appearance_stand_ins(
+                    int(positions.shape[0]), positions.device
+                )
+                return CollectorResult(
+                    positions=positions,
+                    rotations=rotations,
+                    scales=scales,
+                    densities=densities,
+                    extra_signal=extra_signal,
+                    camera_extra_signal=camera_extra_signal,
+                    lidar_extra_signal=lidar_extra_signal,
+                    features=features,
+                )
             return CollectorResult(*output_tensors)
+
+    def _load_geometry_kernels(self) -> None:
+        """Attach the geometry-only kernels to every layer handler, once.
+
+        Loaded on the first geometry-only collect rather than at construction, so a collector
+        that never runs one never looks them up (or compiles them, for a layer mix whose
+        geometry-only kernels are not prebuilt). All handlers' configurations are requested in
+        one call, which groups any compilation.
+        """
+        if all(handler.geometry_kernels is not None for handler in self.layer_handlers):
+            return
+        configurations: List[CollectorConfiguration] = []
+        configuration_counts: List[int] = []
+        for layer_handler in self.layer_handlers:
+            layer_configurations = layer_handler.get_collector_configurations(geometry_only=True)
+            configurations.extend(layer_configurations)
+            configuration_counts.append(len(layer_configurations))
+        kernels = get_slang_kernels(configurations)
+        if len(kernels) != len(configurations):
+            raise RuntimeError(
+                f"get_slang_kernels returned {len(kernels)} kernels for {len(configurations)} configurations"
+            )
+        kernel_index = 0
+        for layer_handler, count in zip(self.layer_handlers, configuration_counts, strict=True):
+            if count != len(layer_handler.kernels):
+                raise RuntimeError(
+                    f"{type(layer_handler).__name__} has {len(layer_handler.kernels)} full kernels but "
+                    f"{count} geometry-only ones; the two sets must be parallel"
+                )
+            layer_handler.geometry_kernels = tuple(kernels[kernel_index : kernel_index + count])
+            kernel_index += count
+
+    def _appearance_stand_ins(
+        self, nb_gaussians: int, device: torch.device
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Stand-ins for the appearance fields of a geometry-only collect.
+
+        extra_signal, camera_extra_signal, lidar_extra_signal and features with the shapes and
+        dtypes a full collect gives them ([N, dim] float32, features [N, albedo + specular] in
+        the SH dtype), each a zero scalar expanded to that shape (stride 0, one element of
+        memory, no gradient). A depth-only renderer reads only their shapes. A read would see
+        zeros, never stale memory, and an in-place write into more than one element raises
+        (torch refuses to write a tensor whose elements share memory), so a consumer that edits
+        appearance fails instead of using these values.
+        """
+        layers_config = self.layers_config
+        sh_dtype = torch.float16 if layers_config.sh_features_dtype == "fp16" else torch.float32
+        zero_fp32 = torch.zeros((), dtype=torch.float32, device=device)
+        zero_sh = zero_fp32 if sh_dtype == torch.float32 else torch.zeros((), dtype=sh_dtype, device=device)
+        return (
+            zero_fp32.expand(nb_gaussians, layers_config.extra_signal_dim),
+            zero_fp32.expand(nb_gaussians, layers_config.camera_extra_signal_dim),
+            zero_fp32.expand(nb_gaussians, layers_config.lidar_extra_signal_dim),
+            zero_sh.expand(nb_gaussians, layers_config.albedo_dim + layers_config.specular_dim),
+        )
 
     # This function is an external stand-alone function, but eventually might be moved inside the merged
     # kernels or the merged autograd function.

@@ -21,7 +21,7 @@ import cycle between the two modules.
 
 from __future__ import annotations
 
-from typing import List, Tuple
+from typing import FrozenSet, List, Tuple
 
 
 SINGLE_NODE_FALLBACK_KEY: str = "gaussians"
@@ -34,8 +34,13 @@ fakes and production code identify the same single-node bucket.
 """
 
 
+def lidar_only_layer_ids(model: object) -> FrozenSet[str]:
+    """Return the Simuli ``lidar_layers`` of ``model``: layers rendered for LiDAR only, never for a camera."""
+    return frozenset(getattr(getattr(model, "config", None), "lidar_layers", None) or ())
+
+
 def iter_gaussian_nodes(model: object) -> List[Tuple[str, object]]:
-    """Iterate ``(node_id, gaussian_node)`` pairs over a gaussian model.
+    """Iterate ``(node_id, gaussian_node)`` pairs over a gaussian model's camera population.
 
     Returns ``list(model.gaussians_nodes.items())`` when the input is a
     :class:`nurec.models.gaussians.gaussians_composite.GaussiansComposite`
@@ -51,6 +56,10 @@ def iter_gaussian_nodes(model: object) -> List[Tuple[str, object]]:
     surface (warm-start, optimizer setup, snapshot, render callables)
     routes through the same rule.
 
+    Layers in :func:`lidar_only_layer_ids` are left out: the camera never
+    renders them in training, a point-based USD does not export them, and
+    the SH-match fit must therefore neither render nor optimize them.
+
     Args:
         model: Either a :class:`GaussiansComposite` (production) or a
             single SH gaussian node (legacy / tests).
@@ -64,5 +73,6 @@ def iter_gaussian_nodes(model: object) -> List[Tuple[str, object]]:
     """
     nodes = getattr(model, "gaussians_nodes", None)
     if nodes and hasattr(nodes, "items"):
-        return list(nodes.items())
+        lidar_only = lidar_only_layer_ids(model)
+        return [(node_id, node) for node_id, node in nodes.items() if node_id not in lidar_only]
     return [(SINGLE_NODE_FALLBACK_KEY, model)]

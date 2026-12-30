@@ -54,6 +54,8 @@ def test_ncore_aux_data_shared_segmentation_matches_serial(small_dataset_path: P
             "--camera-id=camera_front_wide_120fov",
             f"--output-dir={output}",
             mode,
+            # One LiDAR worker covers the spawned path without competing CUDA contexts.
+            "--num-threads=1",
             "--store-meta",
             "--no-seg-logits",
             "sensor-frames",

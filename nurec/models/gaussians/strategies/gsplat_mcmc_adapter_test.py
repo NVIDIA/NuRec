@@ -17,8 +17,16 @@ from gsplat.strategy import MCMCOperation, MCMCOwner, MCMCOwnerUpdate, MCMCRowPl
 
 from nurec.models.base import BaseModel
 from nurec.models.gaussians.gaussians_model import _MCMC_TO_NUREC_PARAMETER, BaseGaussianModel
+from nurec.models.gaussians.motion_basis_gaussians import (
+    MotionBasisDeformableGaussianModel,
+    MotionBasisResidualField,
+)
+from nurec.models.gaussians.strategies import gsplat_mcmc_adapter
 from nurec.models.gaussians.strategies.gsplat_mcmc_adapter import (
+    _apply_and_publish,
+    _build_owners,
     add_gaussians,
+    perturb_positions_layers,
     relocate_gaussians,
     relocate_gaussians_and_reindex,
     relocate_gaussians_grouped,
@@ -28,6 +36,74 @@ from nurec.models.nn_extensions import TypedModuleDict
 
 
 _ADAPTER = "nurec.models.gaussians.strategies.gsplat_mcmc_adapter"
+
+
+@pytest.mark.parametrize(("source_rows", "retained"), [([0, 2, 2], 2), ([0, 1, 2, 1], 3)])
+def test_motion_basis_mcmc_publication_keeps_donor_coefficients_and_track_ids_together(source_rows, retained):
+    """Exercise NRE's real publication with the new model's own parameter contract."""
+    from nurec.models.gaussians.strategies.gsplat_mcmc_adapter import _build_owners, _publish_owner_updates
+
+    model = object.__new__(MotionBasisDeformableGaussianModel)
+    torch.nn.Module.__init__(model)
+    model.config = cast(Any, SimpleNamespace(density_activation="sigmoid", scale_activation="exp"))
+    for name, width in {
+        "positions": 3,
+        "rotations": 4,
+        "scales": 3,
+        "densities": 1,
+        "extra_signal": 0,
+        "camera_extra_signal": 0,
+        "lidar_extra_signal": 0,
+        "features_albedo": 3,
+        "features_specular": 0,
+        "motion_basis_coefficients": 2,
+    }.items():
+        setattr(model, name, torch.nn.Parameter(torch.arange(3 * width, dtype=torch.float32).reshape(3, width)))
+    model.register_buffer("gaussian_cuboid_ids", torch.tensor([0, 1, 1]))
+    model.motion_basis_field = MotionBasisResidualField(
+        track_start_timestamps_us=torch.tensor([0, 0]),
+        track_end_timestamps_us=torch.tensor([100_000, 300_000]),
+        knot_period_us=100_000,
+        num_bases=2,
+    )
+    original_field = model.motion_basis_field
+    original_motion = {name: value.detach().clone() for name, value in original_field.state_dict().items()}
+    original_coefficients = model.motion_basis_coefficients.detach().clone()
+    original_track_ids = model.gaussian_cuboid_ids.clone()
+    BaseModel.mark_as_sharded(model.motion_basis_coefficients)
+    BaseModel.mark_as_sharded(model.gaussian_cuboid_ids)
+    parameters = list(model.get_mcmc_row_parameters().values())
+    assert any(parameter is model.motion_basis_coefficients for parameter in parameters)
+    assert all(parameter is not model.motion_basis_field.translations for parameter in parameters)
+    optimizer = torch.optim.Adam(parameters)
+    model.optimizers = [{"optimizer": optimizer}]
+    model.refresh_mcmc_scene("motion")
+    selected = SelectedGaussianNodes(TypedModuleDict({"motion": model}), exclude_layer_ids=[])
+    owners, snapshots = _build_owners(selected, None)
+    row_map = torch.tensor(source_rows)
+
+    # Native gsplat supplies these replacement row Parameters. Publication must
+    # adopt them, map non-parameter track IDs identically, and leave shared bases alone.
+    for name, old in tuple(owners[0].scene.splats.items()):
+        owners[0].scene.splats[name] = torch.nn.Parameter(old[row_map].detach())
+    _publish_owner_updates(
+        (MCMCOwnerUpdate(scene_id="motion", retained_count=retained, source_row_map=row_map),),
+        snapshots,
+        None,
+        None,
+    )
+
+    torch.testing.assert_close(model.motion_basis_coefficients, original_coefficients[row_map])
+    torch.testing.assert_close(model.gaussian_cuboid_ids, original_track_ids[row_map])
+    assert model.motion_basis_field is original_field
+    for name, expected in original_motion.items():
+        torch.testing.assert_close(model.motion_basis_field.state_dict()[name], expected, atol=0, rtol=0)
+    scene = model.get_mcmc_scene()
+    assert scene is not None
+    assert scene.splats["motion_basis_coefficients"] is model.motion_basis_coefficients
+    assert BaseModel.is_sharded(model.motion_basis_coefficients)
+    assert BaseModel.is_sharded(model.gaussian_cuboid_ids)
+    assert model.get_num_gaussians() == len(source_rows)
 
 
 class _Model(BaseGaussianModel):
@@ -84,7 +160,13 @@ class _Model(BaseGaussianModel):
             raise self.hook_failure
         self.hooks.append(name)
 
-    def validate_mcmc_row_update(self, recycled_row_indices: torch.Tensor | None) -> None:
+    def validate_mcmc_row_update(
+        self,
+        recycled_row_indices: torch.Tensor | None,
+        *,
+        source_row_map: torch.Tensor | None = None,
+        retained_count: int | None = None,
+    ) -> None:
         self.validated_recycled_rows.append(None if recycled_row_indices is None else recycled_row_indices.clone())
 
     def apply_mcmc_row_update(
@@ -152,11 +234,56 @@ def _fake_add(owners: tuple[MCMCOwner, ...]) -> tuple[MCMCOwnerUpdate, ...]:
     return (MCMCOwnerUpdate(scene_id="first", retained_count=2, source_row_map=source_rows),)
 
 
+def test_owner_build_repairs_scene_structural_device_drift() -> None:
+    first, _, selected = _selected(torch.device("cpu"))
+    stale_scene = first.get_mcmc_scene()
+    assert stale_scene is not None
+    stale_scene.component_index = stale_scene.component_index.to("meta")
+
+    owners, snapshots = _build_owners(
+        SelectedGaussianNodes(selected.gaussians_nodes, exclude_layer_ids=["second"]),
+        invisible_steps=None,
+    )
+
+    assert len(owners) == 1
+    repaired_scene = owners[0].scene
+    assert repaired_scene is snapshots["first"].scene
+    assert repaired_scene is first.get_mcmc_scene()
+    assert repaired_scene is not stale_scene
+    assert repaired_scene.component_index.device == repaired_scene.splats["means"].device
+    for splat_name, parameter in repaired_scene.splats.items():
+        assert getattr(first, _MCMC_TO_NUREC_PARAMETER.get(splat_name, splat_name)) is parameter
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_owner_build_repairs_scene_after_module_cuda_transfer() -> None:
+    first, _, selected = _selected(torch.device("cpu"))
+    stale_scene = first.get_mcmc_scene()
+    assert stale_scene is not None
+    assert stale_scene.component_index.device.type == "cpu"
+
+    selected.gaussians_nodes.to(torch.device("cuda"))
+    assert stale_scene.splats["means"].device.type == "cuda"
+    assert stale_scene.component_index.device.type == "cpu"
+
+    owners, _ = _build_owners(
+        SelectedGaussianNodes(selected.gaussians_nodes, exclude_layer_ids=["second"]),
+        invisible_steps=None,
+    )
+
+    repaired_scene = owners[0].scene
+    assert repaired_scene is first.get_mcmc_scene()
+    assert repaired_scene is not stale_scene
+    assert repaired_scene.component_index.device.type == "cuda"
+    for splat_name, parameter in repaired_scene.splats.items():
+        assert getattr(first, _MCMC_TO_NUREC_PARAMETER.get(splat_name, splat_name)) is parameter
+
+
 def test_plan_handoff_publishes_nurec_state_and_uses_fresh_owners() -> None:
     first, second, selected = _selected(torch.device("cpu"))
     visibility = _visibility(selected)
     old_rows, old_second = first.row_ids.clone(), second.positions
-    plan = object()
+    plan = SimpleNamespace(operation=MCMCOperation.ADDITION)
     owner_calls: list[tuple[MCMCOwner, ...]] = []
 
     def plan_addition(owners: tuple[MCMCOwner, ...], inputs: Any) -> object | None:
@@ -510,7 +637,7 @@ def test_none_plan_is_a_noop_and_publication_failure_latches_all_owners() -> Non
     failure = RuntimeError("publication failed")
     first.hook_failure = failure
     with (
-        patch(f"{_ADAPTER}.plan_addition", return_value=object()),
+        patch(f"{_ADAPTER}.plan_addition", return_value=SimpleNamespace(operation=MCMCOperation.ADDITION)),
         patch(f"{_ADAPTER}.apply_plan", side_effect=lambda owners, _plan: _fake_add(owners)),
         pytest.raises(RuntimeError) as caught,
     ):
@@ -538,7 +665,7 @@ def test_apply_failure_latches_all_owners() -> None:
         raise failure
 
     with (
-        patch(f"{_ADAPTER}.plan_addition", return_value=object()),
+        patch(f"{_ADAPTER}.plan_addition", return_value=SimpleNamespace(operation=MCMCOperation.ADDITION)),
         patch(f"{_ADAPTER}.apply_plan", side_effect=fail_during_apply),
         pytest.raises(RuntimeError) as caught,
     ):
@@ -562,7 +689,7 @@ def test_validation_failure_does_not_latch_owners() -> None:
     failure = ValueError("row update rejected")
 
     with (
-        patch(f"{_ADAPTER}.plan_addition", return_value=object()),
+        patch(f"{_ADAPTER}.plan_addition", return_value=SimpleNamespace(operation=MCMCOperation.ADDITION)),
         patch(f"{_ADAPTER}.apply_plan") as apply_plan,
         patch.object(first, "validate_mcmc_row_update", side_effect=failure),
         pytest.raises(ValueError) as caught,
@@ -590,7 +717,7 @@ def test_unoptimized_trainable_rows_are_published_with_requires_grad_preserved()
     old_positions = first.positions
 
     with (
-        patch(f"{_ADAPTER}.plan_addition", return_value=object()),
+        patch(f"{_ADAPTER}.plan_addition", return_value=SimpleNamespace(operation=MCMCOperation.ADDITION)),
         patch(f"{_ADAPTER}.apply_plan", side_effect=lambda owners, _plan: _fake_add(owners)),
     ):
         assert add_gaussians(
@@ -730,3 +857,361 @@ def test_real_owner_api_keeps_model_scene_optimizer_and_sidecars_aligned(operati
         appended = model.get_num_gaussians() - (2 if layer_id == "first" else 3)
         if appended > 0:
             assert torch.count_nonzero(visibility[layer_id][-appended:]) == 0
+
+
+def _buffers_with_unique_ids(self: _Model) -> dict[str, torch.Tensor]:
+    """`_Model.get_additional_buffers` extended with a `gaussian_unique_ids` sidecar.
+
+    Mirrors the real GaussiansModel, which surfaces gaussian_unique_ids so MCMC densification keeps it
+    row-aligned; the anchor fresh-id logic must then override the generic gather for appended rows.
+    """
+    buffers = {
+        "row_ids": self.row_ids,
+        "gaussian_cuboid_ids": self.gaussian_cuboid_ids,
+        "mcmc_position_anchor": self.mcmc_position_anchor,
+    }
+    unique = getattr(self, "gaussian_unique_ids", None)
+    if isinstance(unique, torch.Tensor):
+        buffers["gaussian_unique_ids"] = unique
+    return buffers
+
+
+def _add_with_unique_ids(
+    selected: SelectedGaussianNodes,
+    visibility: torch.nn.ParameterDict,
+    fake_add: Any = _fake_add,
+) -> None:
+    """Drive `add_gaussians` once with `gaussian_unique_ids` surfaced; `fake_add` appends rows on `first`."""
+    plan = object()
+    with (
+        patch.object(_Model, "get_additional_buffers", _buffers_with_unique_ids),
+        patch(f"{_ADAPTER}.plan_addition", side_effect=lambda owners, inputs: plan),
+        patch(f"{_ADAPTER}.apply_plan", side_effect=lambda owners, received: fake_add(owners)),
+    ):
+        assert add_gaussians(
+            selected,
+            count=1,
+            binoms=torch.ones(1, 1),
+            min_opacity=0.005,
+            generator=torch.Generator(),
+            invisible_steps=visibility,
+        )
+
+
+def _fake_add_two_appended(owners: tuple[MCMCOwner, ...]) -> tuple[MCMCOwnerUpdate, ...]:
+    """Like `_fake_add`, but appends two rows on `first` (both cloned from source 1), so two fresh ids are minted."""
+    scene = owners[0].scene
+    source_rows = torch.tensor([0, 1, 1, 1], device=scene.splats["means"].device)
+    for name, old in tuple(scene.splats.items()):
+        replacement = torch.nn.Parameter(old[source_rows].detach(), requires_grad=old.requires_grad)
+        scene.splats[name] = replacement
+        for optimizer in owners[0].optimizers:
+            for group in optimizer.param_groups:
+                group["params"] = [replacement if parameter is old else parameter for parameter in group["params"]]
+            optimizer.state.pop(old, None)
+    return (MCMCOwnerUpdate(scene_id="first", retained_count=2, source_row_map=source_rows),)
+
+
+def test_addition_assigns_fresh_unique_ids_instead_of_inheriting_source() -> None:
+    # gaussian_unique_ids must stay unique after MCMC densification. `_fake_add` appends row 2 from source 1
+    # (source_row_map=[0, 1, 1], retained_count=2); the generic old_buffer[source_row_map] gather would copy
+    # source 1's id into the appended row, making the ids non-unique so AnchorLoss's scatter-by-unique-id
+    # resolves to an arbitrary row and anchors Gaussians to the wrong position. The appended row must instead
+    # get a fresh id that no existing row holds.
+    first, _second, selected = _selected(torch.device("cpu"))
+    visibility = _visibility(selected)
+    first.register_buffer("gaussian_unique_ids", torch.tensor([10, 11], dtype=torch.int64))
+    BaseModel.mark_as_sharded(cast(torch.Tensor, first.gaussian_unique_ids))
+
+    _add_with_unique_ids(selected, visibility)
+
+    # Row 2 appended from source 1 -> without the fix it inherits id 11 (duplicate); with the fix it gets the
+    # first fresh id of (step 0, rank 0).
+    first_ids = cast(torch.Tensor, first.gaussian_unique_ids)
+    assert torch.equal(first_ids, torch.tensor([10, 11, _fresh_id(0, 0, 0)], dtype=torch.int64))
+    assert torch.unique(first_ids).numel() == first_ids.numel()
+    assert BaseModel.is_sharded(first_ids)
+
+
+def _fresh_id(step: int, rank: int, counter: int, generation: int = 0) -> int:
+    return (1 << 62) | generation << 54 | step << 34 | rank << 24 | counter
+
+
+def test_addition_mints_rank_and_step_unique_ids_without_collectives() -> None:
+    # Fresh ids encode (step, rank, counter), so no rank needs to know what the others minted: a rank with
+    # nothing to relocate simply skips publication. Any collective here would deadlock that rank's peers.
+    def _fail(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("unique-id minting must not communicate")
+
+    minted: dict[int, torch.Tensor] = {}
+    for rank in (0, 1):
+        first, _second, selected = _selected(torch.device("cpu"))
+        visibility = _visibility(selected)
+        first.register_buffer("gaussian_unique_ids", torch.tensor([10, 11], dtype=torch.int64))
+        BaseModel.mark_as_sharded(cast(torch.Tensor, first.gaussian_unique_ids))
+        first.fresh_unique_id_step = 7
+        with (
+            patch.object(torch.distributed, "is_initialized", return_value=True),
+            patch.object(torch.distributed, "get_world_size", return_value=2),
+            patch.object(torch.distributed, "get_rank", return_value=rank),
+            patch.object(torch.distributed, "all_reduce", side_effect=_fail),
+            patch.object(torch.distributed, "all_gather", side_effect=_fail),
+            patch.object(torch.distributed, "broadcast", side_effect=_fail),
+        ):
+            _add_with_unique_ids(selected, visibility, fake_add=_fake_add_two_appended)
+        first_ids = cast(torch.Tensor, first.gaussian_unique_ids)
+        assert torch.equal(first_ids[:2], torch.tensor([10, 11]))
+        assert first_ids[2:].tolist() == [_fresh_id(7, rank, 0), _fresh_id(7, rank, 1)]
+        minted[rank] = first_ids[2:]
+    assert not set(minted[0].tolist()) & set(minted[1].tolist())
+
+
+def test_fresh_ids_continue_within_a_step_and_restart_per_step() -> None:
+    first, _second, _selected_nodes = _selected(torch.device("cpu"))
+    first.fresh_unique_id_step = 3
+    mint = gsplat_mcmc_adapter._mint_unique_ids
+    assert mint(first, 2, torch.int64, torch.device("cpu")).tolist() == [_fresh_id(3, 0, 0), _fresh_id(3, 0, 1)]
+    # a second publication in the same step continues the counter instead of reusing it
+    assert mint(first, 1, torch.int64, torch.device("cpu")).tolist() == [_fresh_id(3, 0, 2)]
+    first.fresh_unique_id_step = 4
+    assert mint(first, 1, torch.int64, torch.device("cpu")).tolist() == [_fresh_id(4, 0, 0)]
+
+
+def test_weights_only_restart_does_not_remint_checkpointed_ids() -> None:
+    # A weights-only restart restores `gaussian_unique_ids` but replays the step schedule from 0, so the first
+    # relocation step (600 in the shipped schedule) is reached again. Within one generation that step re-mints
+    # the ids it minted before the save, and a Gaussian that kept such an id would share it with a new one.
+    first, _second, _selected_nodes = _selected(torch.device("cpu"))
+    first.register_buffer("gaussian_unique_ids", torch.tensor([10, 11, 12], dtype=torch.int64))
+    first.fresh_unique_id_step = 600
+    minted = gsplat_mcmc_adapter._mint_unique_ids(first, 1, torch.int64, torch.device("cpu"))
+    cast(torch.Tensor, first.gaussian_unique_ids)[2:] = minted
+    saved_state = {k: v.clone() for k, v in first.state_dict().items()}
+    saved_generation = gsplat_mcmc_adapter.fresh_unique_id_generation([first])
+    saved_ids = set(saved_state["gaussian_unique_ids"].tolist())
+
+    restarted, _second, _selected_nodes = _selected(torch.device("cpu"))
+    restarted.register_buffer("gaussian_unique_ids", torch.zeros(3, dtype=torch.int64))
+    restarted.load_state_dict(saved_state)
+    # Control: without advancing the generation the replayed step reproduces the saved id.
+    restarted.fresh_unique_id_step = 600
+    assert gsplat_mcmc_adapter._mint_unique_ids(restarted, 1, torch.int64, torch.device("cpu")).tolist() == [
+        _fresh_id(600, 0, 0)
+    ]
+    assert _fresh_id(600, 0, 0) in saved_ids
+
+    gsplat_mcmc_adapter.restore_fresh_unique_id_generation([restarted], saved_generation)
+    restarted.fresh_unique_id_step = 600
+    reminted = gsplat_mcmc_adapter._mint_unique_ids(restarted, 2, torch.int64, torch.device("cpu")).tolist()
+    assert reminted == [_fresh_id(600, 0, 0, generation=1), _fresh_id(600, 0, 1, generation=1)]
+    assert not set(reminted) & saved_ids
+
+    # A second restart from a checkpoint of the restarted run moves on again instead of reusing generation 1.
+    gsplat_mcmc_adapter.restore_fresh_unique_id_generation(
+        [restarted], gsplat_mcmc_adapter.fresh_unique_id_generation([restarted])
+    )
+    assert restarted.fresh_unique_id_generation == 2
+
+
+def test_checkpoints_without_a_generation_restore_to_generation_one() -> None:
+    first, _second, _selected_nodes = _selected(torch.device("cpu"))
+    gsplat_mcmc_adapter.restore_fresh_unique_id_generation([first], None)
+    first.fresh_unique_id_step = 600
+    assert gsplat_mcmc_adapter._mint_unique_ids(first, 1, torch.int64, torch.device("cpu")).tolist() == [
+        _fresh_id(600, 0, 0, generation=1)
+    ]
+
+
+def test_ids_minted_before_the_generation_field_bound_the_restored_generation() -> None:
+    # The earlier layout put 24 step bits above a 28-bit counter, so old step 65636 encodes exactly the id that
+    # generation 1, step 1600 encodes now. Both steps are relocation steps at frequency 4, so restoring such a
+    # checkpoint (it carries no generation key) to generation 1 would re-mint a saved id.
+    legacy_id = (1 << 62) | 65636 << 38
+    assert legacy_id == _fresh_id(1600, 0, 0, generation=1)
+    state_dict = {
+        "model.gaussians_nodes.first.gaussian_unique_ids": torch.tensor([3, legacy_id], dtype=torch.int64),
+        # Anchor references count too, and an unset reference (-1) is not a fresh id.
+        "model.gaussians_nodes.second.gaussian_anchor_ids": torch.tensor([-1, _fresh_id(8, 0, 0, generation=4)]),
+        "model.gaussians_nodes.first.means": torch.zeros(2, 3),
+    }
+
+    first, _second, _selected_nodes = _selected(torch.device("cpu"))
+    saved_generation = gsplat_mcmc_adapter.checkpointed_fresh_unique_id_generation(state_dict)
+    gsplat_mcmc_adapter.restore_fresh_unique_id_generation([first], saved_generation)
+    first.fresh_unique_id_step = 1600
+
+    unique_ids_only = {"model.gaussians_nodes.first.gaussian_unique_ids": state_dict[next(iter(state_dict))]}
+    assert gsplat_mcmc_adapter.checkpointed_fresh_unique_id_generation(unique_ids_only) == 1
+    assert saved_generation == 4
+    assert gsplat_mcmc_adapter._mint_unique_ids(first, 1, torch.int64, torch.device("cpu")).tolist() == [
+        _fresh_id(1600, 0, 0, generation=5)
+    ]
+    assert gsplat_mcmc_adapter.checkpointed_fresh_unique_id_generation({}) == 0
+
+
+def _fake_relocate_in_place(owners: tuple[MCMCOwner, ...]) -> tuple[MCMCOwnerUpdate, ...]:
+    """Simulate MCMC RELOCATION: dead row 1 is overwritten in place from alive source row 0.
+
+    The row COUNT is unchanged (retained_count == 2 == row count), so nothing is "appended" -- this is the
+    path an `index >= retained_count` test cannot see.
+    """
+    scene = owners[0].scene
+    source_rows = torch.tensor([0, 0], device=scene.splats["means"].device)
+    for name, old in tuple(scene.splats.items()):
+        replacement = torch.nn.Parameter(old[source_rows].detach(), requires_grad=old.requires_grad)
+        scene.splats[name] = replacement
+        for optimizer in owners[0].optimizers:
+            for group in optimizer.param_groups:
+                group["params"] = [replacement if parameter is old else parameter for parameter in group["params"]]
+            optimizer.state.pop(old, None)
+    return (MCMCOwnerUpdate(scene_id="first", retained_count=2, source_row_map=source_rows),)
+
+
+def _fake_pure_move(owners: tuple[MCMCOwner, ...]) -> tuple[MCMCOwnerUpdate, ...]:
+    """Simulate a pure reorder/compaction: rows are permuted, every source gathered EXACTLY once."""
+    scene = owners[0].scene
+    source_rows = torch.tensor([1, 0], device=scene.splats["means"].device)
+    for name, old in tuple(scene.splats.items()):
+        replacement = torch.nn.Parameter(old[source_rows].detach(), requires_grad=old.requires_grad)
+        scene.splats[name] = replacement
+        for optimizer in owners[0].optimizers:
+            for group in optimizer.param_groups:
+                group["params"] = [replacement if parameter is old else parameter for parameter in group["params"]]
+            optimizer.state.pop(old, None)
+    return (MCMCOwnerUpdate(scene_id="first", retained_count=2, source_row_map=source_rows),)
+
+
+def test_relocation_assigns_fresh_unique_ids_to_overwritten_rows() -> None:
+    # MCMC RELOCATION overwrites a dead row in place with a copy of an alive row's content: the row count
+    # does NOT change, so `index >= retained_count` sees nothing appended and the generic
+    # old_buffer[source_row_map] gather leaves the source's id duplicated on the relocated row. AnchorLoss
+    # looks positions up by gaussian_unique_ids, so a duplicate silently anchors a Gaussian to the wrong
+    # position -- no error, just quietly worse training. Row 1 (dead) is relocated from source row 0
+    # (source_row_map=[0, 0], retained_count=2): row 0 keeps id 10, row 1 must get a fresh id, not 10.
+    first, _second, selected = _selected(torch.device("cpu"))
+    visibility = _visibility(selected)
+    first.register_buffer("gaussian_unique_ids", torch.tensor([10, 11], dtype=torch.int64))
+    BaseModel.mark_as_sharded(cast(torch.Tensor, first.gaussian_unique_ids))
+
+    _add_with_unique_ids(selected, visibility, fake_add=_fake_relocate_in_place)
+
+    # Without the fix both rows carry id 10 (duplicate); with it the relocated row gets a fresh id.
+    first_ids = cast(torch.Tensor, first.gaussian_unique_ids)
+    assert torch.equal(first_ids, torch.tensor([10, _fresh_id(0, 0, 0)], dtype=torch.int64))
+    assert torch.unique(first_ids).numel() == first_ids.numel()
+    assert BaseModel.is_sharded(first_ids)
+
+
+def test_pure_move_preserves_unique_ids() -> None:
+    # A reorder/compaction is NOT a copy: every source row is gathered exactly once, so each row is the same
+    # Gaussian at a new index and MUST keep its id. Guards the fresh-id rule (which keys on rows SHARING a
+    # source) against over-refreshing whenever source_row_map simply differs from arange.
+    first, _second, selected = _selected(torch.device("cpu"))
+    visibility = _visibility(selected)
+    first.register_buffer("gaussian_unique_ids", torch.tensor([10, 11], dtype=torch.int64))
+    BaseModel.mark_as_sharded(cast(torch.Tensor, first.gaussian_unique_ids))
+
+    _add_with_unique_ids(selected, visibility, fake_add=_fake_pure_move)
+
+    # Rows swapped -> ids travel with their Gaussian; no fresh ids are minted.
+    first_ids = cast(torch.Tensor, first.gaussian_unique_ids)
+    assert torch.equal(first_ids, torch.tensor([11, 10], dtype=torch.int64))
+
+
+def test_selected_temporal_constraint_rejection_precedes_gaussian_mutation() -> None:
+    from nurec.models.gaussians.interpolated_table_gaussians import (
+        InterpolatedDeformationTable,
+        InterpolatedTableDeformableGaussianModel,
+    )
+
+    model = _Model(4, 1, torch.device("cpu"))
+    model.deformation_table = InterpolatedDeformationTable(
+        reference_positions=torch.zeros(4, 3),
+        gaussian_cuboid_ids=torch.tensor([0, 0, 1, 1]),
+        track_timestamp_ranges_us=torch.tensor([[0, 200_000], [100_000, 300_000]]),
+        start_timestamp_us=0,
+        end_timestamp_us=300_000,
+        frame_period_us=100_000,
+        interpolation="linear_slerp",
+        storage_backend="frame_major",
+    )
+    nodes: TypedModuleDict[BaseGaussianModel] = TypedModuleDict({"tracked": model})
+    model.refresh_mcmc_scene("tracked")
+    selected = SelectedGaussianNodes(nodes, exclude_layer_ids=[])
+    plan = MCMCRowPlan(
+        operation=MCMCOperation.RELOCATION,
+        keep=torch.tensor([True, False, True, False]),
+        source_indices=torch.tensor([2, 0]),
+        revised_opacities=torch.tensor([0.4, 0.4]),
+        revised_scales=torch.ones(2, 3),
+        storage_min_opacity=0.005,
+    )
+    original_parameters = dict(model.named_parameters())
+    original_state = {key: value.clone() for key, value in model.state_dict().items()}
+    with (
+        patch.object(
+            model,
+            "validate_mcmc_row_update",
+            side_effect=lambda rows, **kwargs: InterpolatedTableDeformableGaussianModel.validate_mcmc_row_update(
+                cast(Any, model), rows, **kwargs
+            ),
+        ),
+        patch(f"{_ADAPTER}.plan_relocation", return_value=plan),
+        patch(f"{_ADAPTER}.apply_plan") as apply,
+        pytest.raises(ValueError, match="same actor and lifetime"),
+    ):
+        relocate_gaussians_grouped(
+            selected,
+            groups=[(~plan.keep, torch.tensor([0, 2]))],
+            binoms=torch.ones(1, 1),
+            min_opacity=0.005,
+            generator=torch.Generator(),
+            invisible_steps=None,
+        )
+    apply.assert_not_called()
+    model.raise_if_publication_failed()
+    for key, parameter in model.named_parameters():
+        assert parameter is original_parameters[key]
+    for key, value in model.state_dict().items():
+        torch.testing.assert_close(value, original_state[key])
+
+
+@pytest.mark.parametrize("operation", [MCMCOperation.RELOCATION, MCMCOperation.ADDITION])
+def test_publisher_retains_positional_recycled_rows(operation: MCMCOperation) -> None:
+    first, second, both = _selected(torch.device("cpu"))
+    selected = SelectedGaussianNodes(both.gaussians_nodes, exclude_layer_ids=["second"])
+    owners, snapshots = _build_owners(selected, None)
+    relocate = operation == MCMCOperation.RELOCATION
+    plan = MCMCRowPlan(
+        operation=operation,
+        keep=torch.tensor([not relocate, True]),
+        source_indices=torch.tensor([1]),
+        revised_opacities=torch.tensor([0.4]),
+        revised_scales=torch.ones(1, 3),
+        storage_min_opacity=0.005,
+    )
+    recycled = {"first": torch.tensor([0])} if relocate else None
+    with patch(f"{_ADAPTER}.apply_plan", return_value=()) as apply:
+        assert _apply_and_publish(selected, owners, snapshots, plan, None, recycled) == ()
+    apply.assert_called_once_with(owners, plan)
+    if relocate:
+        torch.testing.assert_close(first.validated_recycled_rows[-1], torch.tensor([0]))
+    else:
+        assert first.validated_recycled_rows[-1] is None
+    assert second.validated_recycled_rows == []
+
+
+@pytest.mark.parametrize("gsplat_has_the_layers_call", [True, False])
+def test_perturbing_no_layers_draws_no_noise(monkeypatch: pytest.MonkeyPatch, gsplat_has_the_layers_call: bool) -> None:
+    if not gsplat_has_the_layers_call:
+        monkeypatch.delattr(gsplat.strategy, "perturb_positions_layers", raising=False)
+    elif not hasattr(gsplat.strategy, "perturb_positions_layers"):
+        pytest.skip("this gsplat build has no layers call")
+    generator = torch.Generator().manual_seed(7)
+    untouched = torch.Generator().manual_seed(7)
+
+    perturb_positions_layers(
+        positions=[], quats=[], scales=[], opacities=[], noise_scales=[], generator=generator, cuboid_dimensions=[]
+    )
+
+    assert torch.equal(torch.randn(3, generator=generator), torch.randn(3, generator=untouched))

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import functools
+import logging
 
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
@@ -167,6 +168,58 @@ class HoldOutFrameSampler(BaseFrameSampler):
 
 
 _COVERAGE_BASE_SEED = 0
+_LOGGER = logging.getLogger(__name__)
+
+
+def _stationary_frame_mask_from_rig_trajectory(
+    pose_timestamps_us: npt.NDArray[np.integer],
+    T_rig_world: npt.NDArray[np.floating],
+    frame_timestamps_us: npt.NDArray[np.integer],
+    speed_threshold_mps: float,
+    transition_buffer_sec: float,
+) -> npt.NDArray[np.bool_]:
+    """Classify frames stationary using nearby MagLev rig-trajectory speed.
+
+    A frame is stationary only when every rig-trajectory segment whose centre
+    falls within ``transition_buffer_sec`` of the frame centre is slower than
+    ``speed_threshold_mps``.  Taking the nearby maximum makes the buffer a
+    moving-side dilation: stop/start transitions retain full sampling weight.
+    """
+    assert speed_threshold_mps > 0, "ego-motion speed threshold must be positive"
+    assert transition_buffer_sec >= 0, "ego-motion transition buffer must be non-negative"
+    pose_timestamps_us = np.asarray(pose_timestamps_us, dtype=np.int64)
+    T_rig_world = np.asarray(T_rig_world, dtype=np.float64)
+    frame_timestamps_us = np.asarray(frame_timestamps_us, dtype=np.int64)
+    assert pose_timestamps_us.ndim == 1 and pose_timestamps_us.shape[0] >= 2
+    assert T_rig_world.shape == (pose_timestamps_us.shape[0], 4, 4)
+    assert frame_timestamps_us.ndim in (1, 2)
+    if frame_timestamps_us.ndim == 2:
+        assert frame_timestamps_us.shape[1] == 2
+        frame_centres_us = frame_timestamps_us.astype(np.float64).mean(axis=1)
+    else:
+        frame_centres_us = frame_timestamps_us.astype(np.float64)
+
+    delta_time_sec = np.diff(pose_timestamps_us.astype(np.float64)) / 1_000_000.0
+    assert np.all(delta_time_sec > 0), "rig-pose timestamps must be strictly increasing"
+    positions_m = T_rig_world[:, :3, 3]
+    segment_speeds_mps = np.linalg.norm(np.diff(positions_m, axis=0), axis=1) / delta_time_sec
+    assert np.all(np.isfinite(segment_speeds_mps)), "rig-pose speed must be finite"
+    segment_centres_us = (pose_timestamps_us[:-1].astype(np.float64) + pose_timestamps_us[1:]) * 0.5
+    buffer_us = transition_buffer_sec * 1_000_000.0
+
+    stationary = np.empty(frame_centres_us.shape[0], dtype=np.bool_)
+    for index, frame_centre_us in enumerate(frame_centres_us):
+        start = int(np.searchsorted(segment_centres_us, frame_centre_us - buffer_us, side="left"))
+        stop = int(np.searchsorted(segment_centres_us, frame_centre_us + buffer_us, side="right"))
+        if start == stop:
+            insertion = int(np.searchsorted(segment_centres_us, frame_centre_us))
+            candidates = np.clip([insertion - 1, insertion], 0, len(segment_speeds_mps) - 1)
+            nearest = int(candidates[np.argmin(np.abs(segment_centres_us[candidates] - frame_centre_us))])
+            nearby_max_speed_mps = segment_speeds_mps[nearest]
+        else:
+            nearby_max_speed_mps = segment_speeds_mps[start:stop].max()
+        stationary[index] = nearby_max_speed_mps < speed_threshold_mps
+    return stationary
 
 
 @functools.lru_cache(maxsize=16)
@@ -195,7 +248,11 @@ class CoverageDecode:
 
 @dataclass(frozen=True, eq=False)
 class CoveragePlanRestriction:
-    """Result of restricting a coverage plan to an eligible set of work items."""
+    """Restricted schedule and counts of unique reachable sensor/frame pairs.
+
+    Counts describe data coverage, independently of any repeated work items
+    used to weight the schedule. ``plan.total`` retains its weighted meaning.
+    """
 
     plan: CoveragePlan
     original_total: int
@@ -203,7 +260,7 @@ class CoveragePlanRestriction:
 
     @property
     def eligible_fraction(self) -> float:
-        """Fraction of the original work items retained by :attr:`plan`."""
+        """Fraction of unique reachable sensor/frame pairs retained by :attr:`plan`."""
         return self.eligible_total / self.original_total
 
 
@@ -212,12 +269,14 @@ class CoveragePlan:
     """Joint ``(sensor, frame)`` coverage schedule, shared by the coverage sensor and frame
     samplers so their choices are coupled by construction.
 
-    A "work item" is one ``(sensor, training-frame)`` pair. The plan enumerates every training frame of
-    every ACTIVE sensor exactly once, so a full pass of ``total`` steps touches every ``(sensor, frame)``
-    pair exactly once, in a fresh per-pass random order. ``decode(batch_idx)`` is deterministic and
-    worker-safe; because BOTH samplers decode the SAME instance, the sensor they pick and the frame they
-    draw are guaranteed to agree. A configured batch-index offset lives in shared memory so map-style
-    dataloader indices can restart at zero each training epoch without restarting this coverage schedule.
+    A "work item" is one ``(sensor, training-frame)`` pair. By default, the plan enumerates every
+    training frame of every ACTIVE sensor exactly once. An explicitly configured ego-motion weighting
+    may repeat work items by deterministic integer multiplicities while retaining every eligible frame.
+    A full pass visits every work item in a fresh random order. For a fixed epoch offset,
+    ``decode(batch_idx)`` is deterministic and worker-safe. Both samplers decode the same plan
+    so they agree on the sensor and frame.
+    A configured batch-index offset lives in shared memory so map-style dataloader
+    indices can restart each epoch without restarting this coverage schedule.
     """
 
     sensor_ids: tuple[str, ...]
@@ -269,15 +328,15 @@ class CoveragePlan:
     def restrict_to_pairs(self, eligible_pairs: Iterable[tuple[str, int]]) -> CoveragePlanRestriction:
         """Return a plan containing exactly *eligible_pairs*.
 
-        Work items retain their original stable order, and the resulting coverage permutation remains
-        uniform over eligible ``(sensor, frame)`` pairs. Sensors with no eligible frames remain represented
+        Work items retain their original stable order and multiplicity, and the coverage permutation remains
+        uniform over retained work items. Sensors with no eligible frames remain represented
         by an empty frame array; only a globally empty eligible set is rejected.
         """
-        original_total = self.total
+        available_pairs = set(self.iter_pairs())
+        original_total = len(available_pairs)
         if original_total == 0:
             raise ValueError("Cannot restrict an empty CoveragePlan.")
 
-        available_pairs = set(self.iter_pairs())
         eligible_set = {(sensor_id, int(frame_idx)) for sensor_id, frame_idx in eligible_pairs}
         unknown_pairs = eligible_set - available_pairs
         if unknown_pairs:
@@ -344,6 +403,26 @@ class CoveragePlan:
             frame_ranges = datasource.lidar_frame_ranges
             unique_ids = datasource.lidar_unique_ids
 
+        weighting = frame_sampler_config.get("ego_motion_weighting", None)
+        weighting_enabled = bool(weighting and weighting.get("enabled", False))
+        if weighting_enabled:
+            stationary_multiplicity = int(weighting.get("stationary_multiplicity", 1))
+            moving_multiplicity = int(weighting.get("moving_multiplicity", 4))
+            speed_threshold_mps = float(weighting.get("speed_threshold_mps", 0.25))
+            transition_buffer_sec = float(weighting.get("transition_buffer_sec", 1.0))
+            assert stationary_multiplicity >= 1, "stationary frames require a non-zero coverage floor"
+            assert moving_multiplicity >= stationary_multiplicity
+            assert speed_threshold_mps > 0
+            assert transition_buffer_sec >= 0
+            sequence_loader = datasource.sequence_loader
+            assert sequence_loader is not None, "ego-motion weighted coverage requires an initialized datasource"
+            rig_world_edge = sequence_loader.pose_graph.get_edge("rig", "world")
+            assert rig_world_edge is not None and rig_world_edge.timestamps_us is not None, (
+                "ego-motion weighted coverage requires a dynamic rig-to-world trajectory"
+            )
+            pose_timestamps_us = rig_world_edge.timestamps_us
+            T_rig_world = rig_world_edge.T_source_target
+
         sensor_ids: list[str] = []
         unique_sensor_ids: list[str] = []
         per_sensor_frame_idxs: list[npt.NDArray[np.int64]] = []
@@ -355,6 +434,39 @@ class CoveragePlan:
                 f"CoveragePlan: {sensor_kind} sensor '{sensor_id}' has no training frames over "
                 f"{len(frame_range)} frames; check the hold-out config."
             )
+            if weighting_enabled:
+                sensor = (
+                    datasource.camera_sensors[sensor_id]
+                    if sensor_kind == "camera"
+                    else datasource.lidar_sensors[sensor_id]
+                )
+                frame_timestamps_us = np.asarray(sensor.frames_timestamps_us)[frame_idxs]
+                stationary = _stationary_frame_mask_from_rig_trajectory(
+                    pose_timestamps_us=pose_timestamps_us,
+                    T_rig_world=T_rig_world,
+                    frame_timestamps_us=frame_timestamps_us,
+                    speed_threshold_mps=speed_threshold_mps,
+                    transition_buffer_sec=transition_buffer_sec,
+                )
+                multiplicities = np.where(stationary, stationary_multiplicity, moving_multiplicity)
+                unweighted_count = int(frame_idxs.shape[0])
+                stationary_count = int(stationary.sum())
+                moving_count = unweighted_count - stationary_count
+                frame_idxs = np.repeat(frame_idxs, multiplicities)
+                _LOGGER.info(
+                    "Ego-motion weighted coverage %s sensor=%s threshold_mps=%.6f "
+                    "transition_buffer_sec=%.3f stationary=%d moving_or_transition=%d "
+                    "stationary_multiplicity=%d moving_multiplicity=%d weighted_items=%d",
+                    sensor_kind,
+                    sensor_id,
+                    speed_threshold_mps,
+                    transition_buffer_sec,
+                    stationary_count,
+                    moving_count,
+                    stationary_multiplicity,
+                    moving_multiplicity,
+                    int(frame_idxs.shape[0]),
+                )
             sensor_ids.append(sensor_id)
             unique_sensor_ids.append(unique_ids[sensor_id].id)
             per_sensor_frame_idxs.append(frame_idxs)
@@ -377,7 +489,7 @@ class CoverageFrameSampler(BaseFrameSampler):
     ~N*ln(N) steps in, which can leave a per-frame parameter (e.g. PPISP exposure) unanchored for
     thousands of steps and free to drift. This sampler instead cycles through a fresh random permutation
     of its eligible frames each pass, so every frame is sampled exactly once per pass and no frame can
-    starve. Deterministic and worker-safe: the sampled frame is a pure function of ``batch_idx``.
+    starve. For a fixed epoch offset, the same ``batch_idx`` selects the same frame across workers.
 
     Hold-out is OPTIONAL (unlike :class:`HoldOutFrameSampler`, which requires it):
 

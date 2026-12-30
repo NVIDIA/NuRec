@@ -18,7 +18,7 @@ SPDX-License-Identifier: Apache-2.0
 This guide covers downloading a bounded Physical AI clip set, converting it to NCore,
 generating auxiliary data, reconstructing with NuRec, and rendering the result.
 For a step-by-step overview, see the [AV quickstart](https://docs.nvidia.com/nurec/av/index.html).
-For the automated end-to-end path, prefer the `physical-ai-av-benchmark` skill when
+For the automated end-to-end path, prefer the [`physical-ai-av-benchmark`](../../../../physical-ai-av-benchmark/SKILL.md) skill when
 available, or the released `//workflows/av_benchmark:run` workflow. Its runner
 options are documented in `$NUREC_SRC/workflows/av_benchmark/README.md`.
 Hosted NuRec links track the latest published docs and may differ from this
@@ -198,7 +198,9 @@ source .venv/bin/activate
 
 </details>
 
-Setup environment variables required for CDS bring up. Edit `deploy/standalone/.env.example` and set:
+Setup environment variables required for CDS bring up. Copy
+`deploy/standalone/.env.example` to `deploy/standalone/.env` and set
+your own values there:
 
 - **NVIDIA_API_KEY** — Only for this optional CDS deployment; follow the public CDS documentation for its service access requirements. This is not a NuRec prerequisite.
 - **DATA_DIR** — Path to your data (e.g. `$(pwd)` if running from the cosmos-dataset-search root, or the absolute path to the directory containing `PhysicalAI-AV-sample`)
@@ -208,11 +210,13 @@ Then run:
 <details><summary>▸ View command</summary>
 
 ```bash
-# Copy template if .env doesn't exist
+# Copy the template once if .env doesn't exist.
 cp deploy/standalone/.env.example deploy/standalone/.env
 
-# Edit deploy/standalone/.env and set:
-#   NVIDIA_API_KEY="nvapi-your-actual-key"
+# Edit deploy/standalone/.env and set your own values. This file
+# holds user-owned credentials: never commit it, and never paste key
+# values into chat or logs.
+#   NVIDIA_API_KEY="<your-key>"
 #   DATA_DIR="/path/to/cosmos-dataset-search"   # or $(pwd) when run from repo root
 
 make test-integration-up
@@ -240,6 +244,10 @@ hf download nvidia/PhysicalAI-Autonomous-Vehicles \
 
 VIDEO_DIR=PhysicalAI-AV-sample/camera/camera_front_wide_120fov/camera_front_wide_120fov.chunk_0001
 unzip -d $VIDEO_DIR PhysicalAI-AV-sample/camera/camera_front_wide_120fov/camera_front_wide_120fov.chunk_0001.zip
+# Optional cleanup: remove the extracted .parquet files from the
+# sample's chunk_0001 directory once they are no longer needed. Only
+# files ending in "parquet" inside that directory are removed; the
+# downloaded zip and the encoded videos stay.
 rm PhysicalAI-AV-sample/camera/camera_front_wide_120fov/camera_front_wide_120fov.chunk_0001/*parquet
 ```
 
@@ -380,7 +388,8 @@ If ingestion fails with `Could not connect to the endpoint URL: "http://localsta
 
    # If using localstack hostname, ensure it resolves (add to /etc/hosts if needed):
    grep localstack /etc/hosts
-   # If missing: echo "127.0.0.1   localstack" | sudo tee -a /etc/hosts
+   # If missing, ask the host owner to add "127.0.0.1 localstack" to
+   # /etc/hosts rather than editing the host file from this workflow.
    ```
 
 </details>

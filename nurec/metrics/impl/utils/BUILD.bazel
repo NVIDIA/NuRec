@@ -23,6 +23,7 @@ py_library(
         "//nurec/benchmark:__subpackages__",
     ],
     deps = [
+        "//nurec/utils:pylib_checkpoint_transfer",
         pip_requirement("numpy"),
         pip_requirement("opencv-python"),
         pip_requirement("pillow"),

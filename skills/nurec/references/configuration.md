@@ -427,9 +427,14 @@ The default loss bundle for AV is `gaussians_av`. Common overrides:
 | `system.test.save_extra_signals`                                  | `false`                                             | Save per-frame extra signals (semantic, intensity, …).                                                                                            |
 | `system.test.save_videos`                                         | `true`                                              | Encode validation MP4s.                                                                                                                           |
 | `system.test.frame_naming`                                        | `batch-index`                                       | Naming scheme for validation frames.                                                                                                              |
-| `system.collect_garbage_mem_usage`                                | `null`                                              | Memory threshold (MiB) at which to call `gc.collect()`.                                                                                           |
+| `system.collect_garbage_mem_usage`                                | `null`                                              | Fraction of the process GPU budget that triggers collection; `null` disables periodic collection.                                                 |
+| `system.collect_garbage_min_free_bytes`                           | `1073741824`                                        | Free-memory floor in bytes. Disable it with `++system.collect_garbage_min_free_bytes=0` in source presets or saved configs.                       |
 | `system.collect_garbage_check_interval`                           | `10000`                                             | Steps between GC checks (ignored when threshold is `null`).                                                                                       |
 | `system.max_split_size_mb`                                        | `null`                                              | Append `max_split_size_mb:N` to `PYTORCH_CUDA_ALLOC_CONF`.                                                                                        |
+
+During scheduled checks with `system.collect_garbage_mem_usage` set, GC also runs when free GPU memory is at or below
+the enabled floor or the process budget is zero.
+A zero floor leaves the memory-usage threshold and zero-budget checks active.
 
 ### Checkpointing
 

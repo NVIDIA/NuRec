@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import copy
 import math
 
 from collections import OrderedDict
@@ -13,6 +14,7 @@ import torch
 
 from python.runfiles import runfiles
 
+from ncore.impl.common.transformations import PoseInterpolator
 from nurec.config.model import CalibConfig
 from nurec.config.nurec import NuRecConfig
 from nurec.config.parse import parse_typed_config
@@ -22,7 +24,13 @@ from nurec.datasets.ncore import NCORETrainDataset
 from nurec.datasets.summary import DataSourceSummary
 from nurec.models.calib import BaseCalib, FreePoseCalib, RigCalib
 from nurec.models.rig_spline import CameraExtrinsicResiduals, PackedRigSpline, residual_vectors_to_transforms
-from nurec.utils.batch import CameraFreePoseViewGeometry, DataBatch, FrameMeta, RectSubsampled
+from nurec.utils.batch import (
+    CameraFreePoseViewGeometry,
+    DataBatch,
+    FrameMeta,
+    LidarFreePoseViewGeometry,
+    RectSubsampled,
+)
 from nurec.utils.misc import unpack_optional
 from nurec.utils.types import FrameConversion, RigTrajectories
 
@@ -333,6 +341,64 @@ def test_calib_interp_with_rig(small_clipgt_dataset: tuple[NCORETrainDataset, Nu
         view_geometry1.T_sensor_world_startend_allviews,
         view_geometry2.T_sensor_world_startend_allviews,
     )
+
+
+@pytest.mark.parametrize("recorded", [False, True])
+def test_view_geometry_matches_framewise_poses(
+    small_clipgt_dataset: tuple[NCORETrainDataset, NuRecConfig], recorded: bool
+) -> None:
+    dataset, _ = small_clipgt_dataset
+    rig = copy.deepcopy(unpack_optional(dataset.datasource.get_rig_trajectories()))
+    if recorded:
+        for trajectory in rig.rig_trajectories:
+            interpolator = PoseInterpolator(trajectory.T_rig_worlds.cpu(), trajectory.T_rig_world_timestamps_us.cpu())
+            trajectory.cameras_frame_T_rig_worlds = {}
+            for sensor_id, times in trajectory.cameras_frame_timestamps_us.items():
+                recorded_poses = torch.from_numpy(interpolator.interpolate_to_timestamps(times.cpu().reshape(-1)))
+                recorded_poses[:, 0, 3] += 0.125
+                trajectory.cameras_frame_T_rig_worlds[sensor_id] = recorded_poses.reshape(-1, 2, 4, 4)
+    for calibrations_key, timestamps_key in (
+        ("camera_calibrations", "cameras_frame_timestamps_us"),
+        ("lidar_calibrations", "lidars_frame_timestamps_us"),
+    ):
+        calibrations = getattr(rig, calibrations_key)
+        sensor_id, calibration = next(iter(calibrations.items()))
+        calibrations["empty_sensor"] = copy.deepcopy(calibration)
+        trajectory = next(t for t in rig.rig_trajectories if sensor_id in getattr(t, timestamps_key))
+        getattr(trajectory, timestamps_key)["empty_sensor"] = torch.empty(0, 2, dtype=torch.int64)
+        if recorded and timestamps_key == "cameras_frame_timestamps_us":
+            assert trajectory.cameras_frame_T_rig_worlds is not None
+            trajectory.cameras_frame_T_rig_worlds["empty_sensor"] = torch.empty(0, 2, 4, 4)
+    for calibrations, timestamps_key, geometry in (
+        (
+            rig.camera_calibrations,
+            "cameras_frame_timestamps_us",
+            CameraFreePoseViewGeometry.from_rig_trajectories(rig, interp_with_rig=not recorded),
+        ),
+        (rig.lidar_calibrations, "lidars_frame_timestamps_us", LidarFreePoseViewGeometry.from_rig_trajectories(rig)),
+    ):
+        poses: list[torch.Tensor] = []
+        timestamps: list[torch.Tensor] = []
+        for sensor_id, calibration in calibrations.items():
+            trajectory = next(t for t in rig.rig_trajectories if sensor_id in getattr(t, timestamps_key))
+            interpolator = PoseInterpolator(trajectory.T_rig_worlds.cpu(), trajectory.T_rig_world_timestamps_us.cpu())
+            sensor_times = getattr(trajectory, timestamps_key)[sensor_id]
+            if isinstance(geometry, CameraFreePoseViewGeometry):
+                assert geometry.get_frame_ranges_per_sensor()[sensor_id] == range(
+                    len(poses), len(poses) + len(sensor_times)
+                )
+            timestamps.append(sensor_times)
+            for index, frame_times in enumerate(sensor_times):
+                if recorded and timestamps_key == "cameras_frame_timestamps_us":
+                    assert trajectory.cameras_frame_T_rig_worlds is not None
+                    frame_poses = trajectory.cameras_frame_T_rig_worlds[sensor_id][index].numpy()
+                else:
+                    frame_poses = interpolator.interpolate_to_timestamps(frame_times.cpu())
+                converted = rig.world_to_nurec.transform_poses(frame_poses @ calibration.T_sensor_rig.cpu().numpy())
+                poses.append(torch.from_numpy(converted).to(torch.float32))
+        torch.testing.assert_close(geometry.T_sensor_world_startend_allviews, torch.stack(poses), rtol=0, atol=0)
+        assert geometry.T_sensor_world_startend_allviews.dtype == torch.float32
+        assert torch.equal(geometry.timestamps_startend_us_allviews, torch.cat(timestamps))
 
 
 def _make_rig_calib_for_unit_test() -> RigCalib:

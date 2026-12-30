@@ -24,6 +24,26 @@ from nurec.utils.trainer import TrainerConfig
 from nurec.utils.types import GaussiansCompositeReturn
 
 
+def require_camera_view_counts(
+    losses: Sequence[BaseLoss], step: int, results: GaussiansCompositeReturn | None, camera_views: int
+) -> None:
+    """Raise if a camera batch (``camera_views`` > 1) lacks the counts that a loss needs.
+
+    Such a loss is exempt from the factor ``camera_views`` (see ``camera_view_total``). Without
+    ``visibility_count`` it would fall back to the binary union and be up to ``camera_views`` times too weak.
+    """
+    if camera_views <= 1:
+        return
+    rendered_cam = None if results is None else results.rendered_cam
+    if rendered_cam is not None and rendered_cam.visibility_count is not None:
+        return
+    missing = [loss.name for loss in losses if loss.requires_camera_view_counts and loss.should_run_fn(step)]
+    if missing:
+        raise ValueError(
+            f"Losses {missing} need rendered_cam.visibility_count for a camera batch of {camera_views} views"
+        )
+
+
 def configure_losses(
     config: LossConfig,
     trainer_config: TrainerConfig,

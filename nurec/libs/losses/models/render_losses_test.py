@@ -8,6 +8,7 @@ import unittest
 from typing import Any, cast
 from unittest.mock import MagicMock
 
+import pytest
 import torch
 import torch.nn.functional as F
 
@@ -17,9 +18,11 @@ import nurec.libs.losses.models.loss_fns  # noqa: F401
 from nurec.config.trainer import TrainerConfig
 from nurec.datasets.ncore import NCOREDataset
 from nurec.libs.losses.models.render_losses import (
+    AnchorLoss,
     BackgroundInTrackGaussianLoss,
     DistanceLoss,
     GaussianFlattenLoss,
+    GaussianScreenFootprintTailLoss,
     GaussianZScaleLoss,
     NodeSemanticGaussiansLoss,
     NormalLoss,
@@ -1533,6 +1536,120 @@ class TestNodeSemanticGaussiansLossNaNGuard(unittest.TestCase):
                 torch.testing.assert_close(grad_poisoned, grad_clean, atol=0.0, rtol=0.0)
 
 
+class TestGaussianScreenFootprintTailLoss(unittest.TestCase):
+    class _Node:
+        def __init__(self, positions: torch.Tensor, scales: torch.Tensor) -> None:
+            self.positions = positions
+            self.scales = scales
+
+        def get_positions(self) -> torch.Tensor:
+            return self.positions
+
+        def get_scales(self) -> torch.Tensor:
+            return self.scales
+
+        def get_num_gaussians(self) -> int:
+            return self.scales.shape[0]
+
+    class _Model:
+        def __init__(self, road: Any, background: Any) -> None:
+            self.gaussians_nodes = {"road": road, "background": background}
+
+        def get_gaussians_node_ids(self) -> list[str]:
+            return list(self.gaussians_nodes)
+
+    def test_exact_pixel_forward_and_angular_straight_through_gradient(self) -> None:
+        for world_backstop_weight in (0.0, 0.25):
+            with self.subTest(world_backstop_weight=world_backstop_weight):
+                self._check_footprint_gradient(world_backstop_weight)
+
+    def _check_footprint_gradient(self, world_backstop_weight: float) -> None:
+        config = LossItemConfig.model_validate(
+            {
+                "fn": "identity",
+                "lambda_": 2.0,
+                "reduce": {"name": "sum"},
+                "visibility_filter": True,
+                "layer_name": "background",
+                "screen_footprint_radius_fraction_cap": 0.01,
+                "screen_footprint_reference_count": 10,
+                "screen_footprint_world_backstop_m": 20.0,
+                "screen_footprint_world_backstop_weight": world_backstop_weight,
+            }
+        )
+        loss = GaussianScreenFootprintTailLoss(config, MockTrainerConfig())
+
+        road = self._Node(torch.tensor([[0.0, 0.0, 10.0]]), torch.tensor([[100.0, 1.0, 1.0]]))
+        positions = torch.tensor(
+            [[0.0, 0.0, 100.0], [0.0, 0.0, 100.0], [0.0, 0.0, 100.0]],
+            requires_grad=True,
+        )
+        scales = torch.tensor(
+            [[1.0, 1.0, 1.0], [60.0, 1.0, 1.0], [40.0, 1.0, 1.0]],
+            requires_grad=True,
+        )
+        model = self._Model(road, self._Node(positions, scales))
+        loss.supported_model_types = cast(Any, (self._Model,))
+
+        rendered = GaussiansRenderReturn(
+            opacity=torch.ones(1),
+            projected_pixel_radius_max=torch.tensor([100.0, 0.5, 8.0, 4.0]),
+            visibility=torch.tensor([True, True, False, True]),
+        )
+        camera = MagicMock()
+        camera.b = 1
+        camera.h = 60
+        camera.w = 80
+        camera.poses_tquat_startend = torch.tensor(
+            [[[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]]]
+        )
+        target = MagicMock()
+        target.rendering.camera = camera
+
+        result = loss.forward(GaussiansCompositeReturn(rendered_cam=rendered), target, cast(Any, model))
+        assert result is not None
+        expected_penalty = (
+            torch.log(torch.tensor(4.0)).square() + world_backstop_weight * torch.log(torch.tensor(2.0)).square()
+        )
+        torch.testing.assert_close(result.reduced_value, 2.0 * expected_penalty / 10.0)
+
+        result.reduced_value.backward()
+        assert scales.grad is not None
+        self.assertEqual(scales.grad[0].abs().sum().item(), 0.0)  # compliant
+        self.assertEqual(scales.grad[1].abs().sum().item(), 0.0)  # projected only onto inactive tiles
+        self.assertGreater(scales.grad[2, 0].item(), 0.0)
+        assert positions.grad is not None
+        self.assertEqual(positions.grad[1].abs().sum().item(), 0.0)
+        self.assertLess(positions.grad[2, 2].item(), 0.0)
+
+    def test_rejects_multi_camera_training_instead_of_changing_the_objective(self) -> None:
+        config = LossItemConfig.model_validate(
+            {
+                "fn": "identity",
+                "lambda_": 0.05,
+                "reduce": {"name": "sum"},
+                "visibility_filter": True,
+                "layer_name": "background",
+                "screen_footprint_radius_fraction_cap": 0.01,
+                "screen_footprint_reference_count": 24000000,
+            }
+        )
+        loss = GaussianScreenFootprintTailLoss(config, MockTrainerConfig())
+        node = self._Node(torch.zeros(1, 3), torch.ones(1, 3))
+        model = self._Model(node, node)
+        loss.supported_model_types = cast(Any, (self._Model,))
+        target = MagicMock()
+        target.rendering.camera.b = 2
+        results = GaussiansCompositeReturn(
+            rendered_cam=GaussiansRenderReturn(
+                opacity=torch.ones(1),
+                projected_pixel_radius_max=torch.ones(2),
+            )
+        )
+        with self.assertRaisesRegex(ValueError, "requires camera batch 1"):
+            loss.forward(results, target, cast(Any, model))
+
+
 class TestNodeSemanticGaussiansLossLabelValidation(unittest.TestCase):
     """Test semantic label validation in NodeSemanticGaussiansLoss.initialize()"""
 
@@ -1683,3 +1800,101 @@ class TestNodeSemanticGaussiansLossLabelValidation(unittest.TestCase):
 
         # Should not raise because lambda_=0 causes early return
         loss.initialize(mock_dataset)
+
+
+class TestAnchorLoss(unittest.TestCase):
+    """Anchored layer "camera" pulled onto anchor layer "lidar" through gaussian_anchor_ids (K=2 per Gaussian)."""
+
+    class _Config:
+        def __init__(self, anchor_layer):
+            self.anchor_layer = anchor_layer
+
+    class _Node:
+        def __init__(self, positions, anchor_layer=None, anchor_ids=None, unique_ids=None):
+            self.config = TestAnchorLoss._Config(anchor_layer)
+            self.positions = positions
+            self.gaussian_anchor_ids = anchor_ids
+            self.gaussian_unique_ids = unique_ids
+
+    class _Model:
+        def __init__(self, nodes):
+            self.gaussians_nodes = nodes
+
+        def get_gaussians_node_ids(self):
+            return list(self.gaussians_nodes.keys())
+
+    def _run(self, anchor_ids: torch.Tensor, camera_positions: torch.Tensor):
+        lidar = self._Node(
+            torch.tensor([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]]), unique_ids=torch.tensor([3, 5], dtype=torch.long)
+        )
+        camera = self._Node(camera_positions, anchor_layer="lidar", anchor_ids=anchor_ids)
+        model = self._Model({"camera": camera, "lidar": lidar})
+        config = LossItemConfig.model_validate({"fn": "abs", "lambda_": 1.0, "reduce": {"name": "mean"}})
+        loss = AnchorLoss(config, MockTrainerConfig())
+        loss.supported_model_types = cast(Any, (self._Model,))
+        return loss(results=cast(Any, None), target=cast(Any, None), model=cast(Any, model))
+
+    def test_all_stale_positive_ids_skip_the_loss(self):
+        # ids 4 and 7 are positive but no longer exist on the anchor layer: no finite distance, no NaN
+        anchor_ids = torch.tensor([[4, 7], [7, -1]], dtype=torch.long)
+        self.assertIsNone(self._run(anchor_ids, torch.zeros(2, 3)))
+
+    def test_partly_stale_ids_use_the_live_anchors_only(self):
+        # Gaussian 0: one live anchor (id 3 at the origin, 1 m away); Gaussian 1: all stale, dropped
+        anchor_ids = torch.tensor([[3, 7], [7, -1]], dtype=torch.long)
+        positions = torch.tensor([[1.0, 0.0, 0.0], [50.0, 0.0, 0.0]])
+        loss_return = self._run(anchor_ids, positions)
+        assert loss_return is not None
+        torch.testing.assert_close(loss_return.reduced_value, torch.tensor(1.0))
+
+    def test_all_missing_ids_skip_the_loss(self):
+        anchor_ids = torch.full((2, 2), -1, dtype=torch.long)
+        self.assertIsNone(self._run(anchor_ids, torch.zeros(2, 3)))
+
+    def test_sparse_minted_ids_resolve(self):
+        # MCMC mints fresh ids far above the initial row indices; they must resolve without a dense table.
+        minted = (1 << 62) | 5
+        lidar = self._Node(
+            torch.tensor([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]]), unique_ids=torch.tensor([minted, 3], dtype=torch.long)
+        )
+        camera = self._Node(
+            torch.tensor([[2.0, 0.0, 0.0]]), anchor_layer="lidar", anchor_ids=torch.tensor([[minted, -1]])
+        )
+        model = self._Model({"camera": camera, "lidar": lidar})
+        config = LossItemConfig.model_validate({"fn": "abs", "lambda_": 1.0, "reduce": {"name": "mean"}})
+        loss = AnchorLoss(config, MockTrainerConfig())
+        loss.supported_model_types = cast(Any, (self._Model,))
+        loss_return = loss(results=cast(Any, None), target=cast(Any, None), model=cast(Any, model))
+        assert loss_return is not None
+        torch.testing.assert_close(loss_return.reduced_value, torch.tensor(2.0))
+
+
+@pytest.mark.parametrize("detach", [False, True])
+def test_anchor_loss_matches_original_values_and_gradients(detach: bool) -> None:
+    positions = torch.tensor([[1.0, 2.0, 0.0], [4.0, 1.0, 0.0], [8.0, 0.0, 0.0]], requires_grad=True)
+    anchors = torch.tensor([[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]], requires_grad=True)
+    ids = torch.tensor([[3, 5], [5, -1], [7, -1]])
+    nodes = {
+        "camera": TestAnchorLoss._Node(positions, anchor_layer="lidar", anchor_ids=ids),
+        "lidar": TestAnchorLoss._Node(anchors, unique_ids=torch.tensor([3, 5])),
+    }
+    config = LossItemConfig.model_validate(
+        {"fn": "abs", "lambda_": 0.3, "reduce": {"name": "mean"}, "anchor_layer_detach": detach}
+    )
+    loss = AnchorLoss(config, MockTrainerConfig())
+    loss.supported_model_types = cast(Any, (TestAnchorLoss._Model,))
+    result = loss(None, None, TestAnchorLoss._Model(nodes))
+    assert result is not None
+    a = anchors.detach() if detach else anchors
+    distances = (positions.unsqueeze(1) - a[torch.tensor([[0, 1], [1, 0], [0, 0]])]).norm(dim=-1)
+    distances = distances.masked_fill(~torch.tensor([[True, True], [True, False], [False, False]]), torch.inf)
+    nearest = distances.min(dim=-1).values
+    expected = nearest[torch.isfinite(nearest)].abs().mean() * 0.3
+    torch.testing.assert_close(result.reduced_value, expected)
+    actual_grads = torch.autograd.grad(result.reduced_value, (positions, anchors), allow_unused=True, retain_graph=True)
+    expected_grads = torch.autograd.grad(expected, (positions, anchors), allow_unused=True)
+    for actual, reference in zip(actual_grads, expected_grads, strict=True):
+        if reference is None:
+            assert actual is None
+        else:
+            torch.testing.assert_close(actual, reference)

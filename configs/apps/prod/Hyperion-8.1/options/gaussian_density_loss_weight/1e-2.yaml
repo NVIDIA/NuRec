@@ -1,0 +1,10 @@
+# @package _global_
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Weight the opacity regulariser (loss gaussian_density) by 1e-2, twice the MCMC mixin's 5e-3. In car2sim_15k's shortened
+# run it lifts the hardest tiles and the tile tails. The rest of the term (layer weights, reduction) is the mixin's.
+
+loss:
+  gaussian_density:
+    lambda_: 0.01

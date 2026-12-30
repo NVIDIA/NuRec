@@ -67,7 +67,7 @@ class CameraFrustum:
 
         local_rays = self.camera_model.pixels_to_camera_rays(
             torch.tensor([[0, 0], [w, h]], dtype=torch.int32, device=self.camera_model.device),
-        )
+        ).camera_rays
         local_rays /= local_rays[:, 2:]
 
         return (

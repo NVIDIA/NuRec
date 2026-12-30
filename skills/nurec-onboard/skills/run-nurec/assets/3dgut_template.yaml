@@ -1,0 +1,60 @@
+# @package _global_
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# App config template for run-nurec's 3DGUT workflows. Write it, filled, to
+# <nurec_output_dir>/<config_filename>, with its filled mixins next to it.
+# See SKILL.md "Author the app config" for how to select the base and mixins.
+#
+# Resolve every FILL IN marker before launch. Unfilled defaults entries name
+# nonexistent configs. Unfilled field values replace inherited defaults and
+# fail when NuRec uses them. Use the validated NCore shard for sensor IDs and
+# video FPS. Fields absent here keep their inherited defaults.
+
+defaults:
+  # FILL IN: absolute Hydra path within NuRec's config tree.
+  - <base_config>
+
+  # NuRec's SQA option blocks (see configs/apps/prod/options/).
+  - /apps/prod/options/artifact: default     # keep checkpoint, parsed_config, rig_trajectories, sequence_tracks
+  - /apps/prod/options/harmonizer/3dgut: disabled # skip diffusion image-quality refiner (training + inference)
+  - /apps/prod/options/mesh: disabled        # skip generic mesh extraction
+  # One step checkpoint and numbered artifact at the last training step.
+  - /apps/prod/Hyperion-8.1/options/checkpoint_interval: end_of_training
+  # MCMC densification under a fixed Gaussian budget; the mixin carries the
+  # regularizers and the strategy config sets the budget and schedule.
+  - /apps/AV/module_mixins/_mcmc_mixin.yaml
+  - /apps/prod/Hyperion-8.1/options/strategy: mcmc
+
+  # FILL IN: dynamic-layer mixin stem. Remove this entry on a static base.
+  - <dynamic_layers_mixin>
+  # FILL IN: workflow mixin stem.
+  - <workflow_mixin>
+
+  # Full resolution for training, validation, and train-sequential decoding.
+  # Hydra requires these overrides to follow the non-override entries.
+  - override /image_resolution/camera@_global_.dataset.samplers.batch_sampler.camera_pixel_sampler.resolution: relative_1
+  - override /image_resolution/camera@_global_.dataset.n_val_image_resolution: relative_1
+  - override /image_resolution/camera@_global_.dataset.n_train_sequential_image_resolution: relative_1
+  - _self_
+
+dataset:
+  camera_ids: [<cam0>, <cam1>] # FILL IN: cameras selected for reconstruction
+  # The inherited defaults derive training and validation cameras from
+  # camera_ids. When enabling generate_static_rigid_cuboid_tracks, repin its
+  # visibility_check_camera_ids to ${dataset.camera_ids} so the visibility
+  # list cannot drift from the selected cameras.
+
+# Under logger=dummy the inherited monitor (train/psnr) is not logged.
+# Clearing it lets the step checkpoint save before validation.
+checkpoint:
+  monitor: null
+
+system:
+  test:
+    video_fps: <val_video_fps> # FILL IN: round(input_camera_fps_hz / val_camera_frame_step)
+    metrics:
+      ssim:
+        enabled: true
+      lpips:
+        enabled: true

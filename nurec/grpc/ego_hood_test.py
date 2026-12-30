@@ -1,6 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import json
+import os
+import stat
+import threading
+import time
+import types
+
 import imageio as iio
 import numpy as np
 import pytest
@@ -11,12 +18,29 @@ from nurec.grpc.ego_hood import EgocarHood, EgocarRig, EgocarRigBank
 from nurec.grpc.protos.sensorsim_pb2 import RGBRenderRequest
 
 
+@pytest.fixture(autouse=True)
+def sleeps(monkeypatch):
+    """Records the sleeps of the module instead of sleeping."""
+    seconds = []
+    monkeypatch.setattr(ego_hood.time, "sleep", seconds.append)
+    return seconds
+
+
 @pytest.fixture
 def decoded_paths(monkeypatch):
     """Records the path of every hood image the module decodes."""
     paths = []
     imread = ego_hood.iio.imread
     monkeypatch.setattr(ego_hood.iio, "imread", lambda path: paths.append(path) or imread(path))
+    return paths
+
+
+@pytest.fixture
+def listed_dirs(monkeypatch):
+    """Records every directory the module lists."""
+    paths = []
+    scandir = ego_hood.os.scandir
+    monkeypatch.setattr(ego_hood.os, "scandir", lambda path: paths.append(str(path)) or scandir(path))
     return paths
 
 
@@ -166,30 +190,239 @@ class TestEgocarRig:
             assert camera_id in camera_ids_in_metadata
 
 
+def _age(bank_dir, seconds=60):
+    """Moves the bank's mtime into the past, so the bank is old enough to index."""
+    mtime_ns = time.time_ns() - seconds * 10**9
+    os.utime(bank_dir, ns=(mtime_ns, mtime_ns))
+
+
 class TestEgocarRigBank:
-    def test_from_dir(self, test_rig_bank_dir):
-        # Test creating an EgocarRigBank from a directory
-        bank_dir = test_rig_bank_dir["base_dir"]
-        rig_ids = test_rig_bank_dir["rig_ids"]
-        bank = EgocarRigBank.from_dir(bank_dir)
+    def test_from_dir_does_not_list_the_bank(self, test_rig_bank_dir, listed_dirs):
+        bank = EgocarRigBank.from_dir(str(test_rig_bank_dir["base_dir"]))
 
-        assert len(bank._rigs) == len(rig_ids)
-        for rig_id in rig_ids:
-            assert rig_id in bank._rigs
+        assert listed_dirs == []
+        assert repr(bank) == f"EgocarRigBank(path='{test_rig_bank_dir['base_dir']}', cache_size=32)"
 
-    def test_from_dir_ignores_root_files(self, test_rig_bank_dir):
+    def test_get_rig_lists_only_the_requested_rig_once(self, test_rig_bank_dir, listed_dirs):
         bank_dir = test_rig_bank_dir["base_dir"]
-        rig_ids = test_rig_bank_dir["rig_ids"]
+        bank = EgocarRigBank.from_dir(str(bank_dir))
+
+        rig = bank.get_rig("rig1")
+        assert rig is not None
+        assert rig.get("front") == EgocarHood("front", "rig1", str(bank_dir / "rig1" / "front.png"))
+        assert bank.get_rig("rig1") is rig
+        assert listed_dirs == [str(bank_dir / "rig1")]
+
+    def test_get_rig_remembers_a_missing_rig(self, test_rig_bank_dir, listed_dirs):
+        bank = EgocarRigBank.from_dir(str(test_rig_bank_dir["base_dir"]))
+
+        assert bank.get_rig("nonexistent") is None
+        assert bank.get_rig("nonexistent") is None
+        assert len(listed_dirs) == 1
+
+    def test_get_rig_does_not_remember_a_read_error(self, test_rig_bank_dir, monkeypatch):
+        bank = EgocarRigBank.from_dir(str(test_rig_bank_dir["base_dir"]))
+        scandir = ego_hood.os.scandir
+
+        def failing_scandir(path):
+            raise OSError(5, "Input/output error", path)
+
+        monkeypatch.setattr(ego_hood.os, "scandir", failing_scandir)
+        with pytest.raises(OSError, match="Input/output error"):
+            bank.get_rig("rig1")
+        monkeypatch.setattr(ego_hood.os, "scandir", scandir)
+        assert bank.get_rig("rig1") is not None
+
+    def test_from_dir_rejects_a_missing_bank(self, tmp_path):
+        with pytest.raises(FileNotFoundError, match="is not a directory"):
+            EgocarRigBank.from_dir(str(tmp_path / "missing"))
+        assert not (tmp_path / "missing").exists()
+
+    @pytest.mark.parametrize("rig_id", ["", ".", "..", "../rig1", "rig1/front.png", "README.txt", ".egocar_hood_index"])
+    def test_get_rig_accepts_only_directories_below_the_bank(self, test_rig_bank_dir, rig_id):
+        (test_rig_bank_dir["base_dir"] / "README.txt").write_text("not a rig")
+        (test_rig_bank_dir["base_dir"] / ".egocar_hood_index").mkdir()
+        bank = EgocarRigBank.from_dir(str(test_rig_bank_dir["base_dir"]))
+
+        assert bank.get_rig(rig_id) is None
+
+    def test_available_metadata_ignores_root_files(self, test_rig_bank_dir):
+        bank_dir = test_rig_bank_dir["base_dir"]
         (bank_dir / ".nvcf_manifest.json").write_text("{}")
         (bank_dir / "README.txt").write_text("ignore me")
 
-        bank = EgocarRigBank.from_dir(bank_dir)
+        bank = EgocarRigBank.from_dir(str(bank_dir))
 
-        assert len(bank._rigs) == len(rig_ids)
-        for rig_id in rig_ids:
-            assert rig_id in bank._rigs
-        assert ".nvcf_manifest.json" not in bank._rigs
-        assert "README.txt" not in bank._rigs
+        rig_ids = {m.ego_mask_id.rig_config_id for m in bank.available_metadata()}
+        assert rig_ids == set(test_rig_bank_dir["rig_ids"])
+
+    def test_available_metadata_writes_the_index_and_the_next_bank_reuses_it(self, test_rig_bank_dir, listed_dirs):
+        bank_dir = test_rig_bank_dir["base_dir"]
+        (bank_dir / ".egocar_hood_index").mkdir()
+        _age(bank_dir)
+        first = EgocarRigBank.from_dir(str(bank_dir)).available_metadata()
+
+        assert sorted(listed_dirs) == [str(bank_dir), str(bank_dir / "rig1"), str(bank_dir / "rig2")]
+        index = json.loads((bank_dir / ".egocar_hood_index" / "index.json").read_text())
+        assert index == {
+            "bank_mtime_ns": bank_dir.stat().st_mtime_ns,
+            "rigs": {"rig1": ["front", "left", "right"], "rig2": ["front", "left", "right"]},
+        }
+        assert (bank_dir / ".egocar_hood_index" / "index.json").stat().st_mode & 0o777 == 0o644
+
+        listed_dirs.clear()
+        bank = EgocarRigBank.from_dir(str(bank_dir))
+        assert bank.available_metadata() == first
+        assert bank.available_metadata() is bank.available_metadata()
+        assert listed_dirs == []
+        # Renders read the rig directory, not the index, as in a process that never read the index.
+        assert bank.get_rig("rig1").get("front") == EgocarHood("front", "rig1", str(bank_dir / "rig1" / "front.png"))
+        assert listed_dirs == [str(bank_dir / "rig1")]
+
+    def test_available_metadata_writes_the_index_of_a_bank_without_an_index_directory(
+        self, test_rig_bank_dir, listed_dirs, sleeps
+    ):
+        bank_dir = test_rig_bank_dir["base_dir"]
+        bank_dir.chmod(0o2775)  # A shared bank: group-writable and setgid.
+        _age(bank_dir)
+        first = EgocarRigBank.from_dir(str(bank_dir)).available_metadata()
+
+        # Creating the index directory is not a change that blocks the index.
+        index = json.loads((bank_dir / ".egocar_hood_index" / "index.json").read_text())
+        assert index["bank_mtime_ns"] == bank_dir.stat().st_mtime_ns
+        # The index directory has the bank's mode, and the listing waited past the mtime tick of its mkdir.
+        assert stat.S_IMODE((bank_dir / ".egocar_hood_index").stat().st_mode) == 0o2775
+        assert sleeps == [ego_hood.INDEX_MKDIR_WAIT_S]
+        listed_dirs.clear()
+        assert EgocarRigBank.from_dir(str(bank_dir)).available_metadata() == first
+        assert listed_dirs == []
+        assert sleeps == [ego_hood.INDEX_MKDIR_WAIT_S]  # An existing index directory needs no wait.
+
+    def test_available_metadata_takes_the_bank_age_before_the_listing(self, test_rig_bank_dir, monkeypatch):
+        bank_dir = test_rig_bank_dir["base_dir"]
+        (bank_dir / ".egocar_hood_index").mkdir()  # The bank changed just now.
+        clock_ns = [time.time_ns()]
+        list_hood_cameras = ego_hood._list_hood_cameras
+
+        def slow_list_hood_cameras(rig_path):
+            clock_ns[0] += 60 * 10**9  # Each rig takes a minute to list.
+            return list_hood_cameras(rig_path)
+
+        monkeypatch.setattr(
+            ego_hood, "time", types.SimpleNamespace(time_ns=lambda: clock_ns[0], perf_counter=time.perf_counter)
+        )
+        monkeypatch.setattr(ego_hood, "_list_hood_cameras", slow_list_hood_cameras)
+
+        assert len(EgocarRigBank.from_dir(str(bank_dir)).available_metadata()) == 6
+        assert not (bank_dir / ".egocar_hood_index" / "index.json").exists()
+
+    def test_start_listing_lists_the_bank_in_the_background(self, test_rig_bank_dir, listed_dirs):
+        bank_dir = test_rig_bank_dir["base_dir"]
+        bank = EgocarRigBank.from_dir(str(bank_dir))
+
+        bank.start_listing()
+        for thread in threading.enumerate():
+            if thread.name == "egocar-hood-listing":
+                thread.join()
+
+        assert str(bank_dir) in listed_dirs
+        listed_dirs.clear()
+        assert len(bank.available_metadata()) == 6
+        assert listed_dirs == []
+
+    def test_available_metadata_waits_for_a_running_background_listing(self, test_rig_bank_dir, monkeypatch):
+        started, release, listings = threading.Event(), threading.Event(), []
+        read_rig_cameras = EgocarRigBank._read_rig_cameras
+
+        def blocked_read_rig_cameras(path):
+            listings.append(path)
+            started.set()
+            assert release.wait(timeout=10)
+            return read_rig_cameras(path)
+
+        monkeypatch.setattr(EgocarRigBank, "_read_rig_cameras", staticmethod(blocked_read_rig_cameras))
+        bank = EgocarRigBank.from_dir(str(test_rig_bank_dir["base_dir"]))
+        bank.start_listing()
+        assert started.wait(timeout=10)
+
+        results = []
+        caller = threading.Thread(target=lambda: results.append(bank.available_metadata()))
+        caller.start()
+        caller.join(timeout=0.2)
+        assert caller.is_alive() and results == []  # The call waits for the background listing.
+        release.set()
+        caller.join(timeout=10)
+        assert len(results[0]) == 6
+        assert len(listings) == 1  # The call reused the background listing.
+
+    def test_start_listing_logs_a_failure_and_the_next_call_raises(self, tmp_path, caplog):
+        bank_dir = tmp_path / "bank"
+        bank_dir.mkdir()
+        bank = EgocarRigBank.from_dir(str(bank_dir))
+        bank_dir.rmdir()
+
+        with caplog.at_level("ERROR", logger="nurec.grpc.serve"):
+            bank.start_listing()
+            for thread in threading.enumerate():
+                if thread.name == "egocar-hood-listing":
+                    thread.join()
+        assert "listing" in caplog.text and "failed" in caplog.text
+        with pytest.raises(FileNotFoundError):
+            bank.available_metadata()
+
+    def test_start_listing_of_an_empty_bank_starts_no_thread(self):
+        EgocarRigBank.empty().start_listing()
+
+        assert not any(thread.name == "egocar-hood-listing" for thread in threading.enumerate())
+
+    def test_available_metadata_ignores_and_rewrites_a_stale_index(self, test_rig_bank_dir, test_image_rgba):
+        bank_dir = test_rig_bank_dir["base_dir"]
+        index_path = bank_dir / ".egocar_hood_index" / "index.json"
+        (bank_dir / ".egocar_hood_index").mkdir()
+        _age(bank_dir, seconds=120)
+        EgocarRigBank.from_dir(str(bank_dir)).available_metadata()
+        (bank_dir / "rig3").mkdir()
+        iio.imwrite(bank_dir / "rig3" / "rear.png", test_image_rgba)
+
+        def rigs_and_cameras():
+            metadata = EgocarRigBank.from_dir(str(bank_dir)).available_metadata()
+            return {(m.ego_mask_id.rig_config_id, m.ego_mask_id.camera_logical_id) for m in metadata}
+
+        # The bank just changed: it is listed, but the index is not rewritten yet.
+        assert ("rig3", "rear") in rigs_and_cameras()
+        assert "rig3" not in json.loads(index_path.read_text())["rigs"]
+
+        _age(bank_dir)
+        assert ("rig3", "rear") in rigs_and_cameras()
+        index = json.loads(index_path.read_text())
+        assert index["bank_mtime_ns"] == bank_dir.stat().st_mtime_ns
+        assert index["rigs"]["rig3"] == ["rear"]
+
+    def test_available_metadata_lists_a_read_only_bank(self, test_rig_bank_dir, monkeypatch, caplog):
+        def read_only(*args, **kwargs):
+            raise PermissionError("read-only bank")
+
+        monkeypatch.setattr(ego_hood.os, "mkdir", read_only)
+        monkeypatch.setattr(ego_hood.tempfile, "mkstemp", read_only)
+        bank_dir = test_rig_bank_dir["base_dir"]
+        _age(bank_dir)
+
+        with caplog.at_level("WARNING", logger="nurec.grpc.serve"):
+            assert len(EgocarRigBank.from_dir(str(bank_dir)).available_metadata()) == 6
+        assert not (bank_dir / ".egocar_hood_index").exists()
+        assert [record.levelname for record in caplog.records] == ["WARNING"]
+        assert "cannot write the hood index" in caplog.records[0].getMessage()
+
+    @pytest.mark.parametrize("rigs", [[], {"rig1": "front"}, {"rig1": [1]}])
+    def test_available_metadata_relists_a_malformed_index(self, test_rig_bank_dir, rigs):
+        bank_dir = test_rig_bank_dir["base_dir"]
+        index_path = bank_dir / ".egocar_hood_index" / "index.json"
+        (bank_dir / ".egocar_hood_index").mkdir()
+        _age(bank_dir)
+        index_path.write_text(json.dumps({"bank_mtime_ns": bank_dir.stat().st_mtime_ns, "rigs": rigs}))
+
+        assert len(EgocarRigBank.from_dir(str(bank_dir)).available_metadata()) == 6
+        assert json.loads(index_path.read_text())["rigs"]["rig1"] == ["front", "left", "right"]
 
     def test_from_dir_does_not_decode(self, test_rig_bank_dir, decoded_paths):
         bank = EgocarRigBank.from_dir(test_rig_bank_dir["base_dir"])
@@ -209,15 +442,39 @@ class TestEgocarRigBank:
         bank.overlay_on_image(hood, torch.zeros(20, 20, 3, dtype=torch.float32))
         assert len(decoded_paths) == 2
 
+    def test_center_crop_crops_the_hood_instead_of_stretching_it(self, test_rig_bank_dir):
+        hood = EgocarHood("front", "rig1", str(test_rig_bank_dir["hood_image_path"]))
+        render = torch.zeros(100, 50, 3, dtype=torch.float32)
+
+        stretched = EgocarRigBank.empty().overlay_on_image(hood, render)
+        cropped = EgocarRigBank.empty().overlay_on_image(hood, render, crop_anchor="center")
+
+        # The 100x100 hood's red square spans columns 25:75; the center 50 columns are 25:75.
+        assert cropped[50, :, 0].min() > 0.9
+        assert stretched[50, 0, 0] < 0.1 and stretched[50, 25, 0] > 0.9
+
+    def test_start_and_end_anchors_crop_expected_hood_rows(self, test_rig_bank_dir):
+        hood = EgocarHood("front", "rig1", str(test_rig_bank_dir["hood_image_path"]))
+        render = torch.zeros(50, 100, 3, dtype=torch.float32)
+        bank = EgocarRigBank.empty()
+
+        start = bank.overlay_on_image(hood, render, crop_anchor="start")
+        end = bank.overlay_on_image(hood, render, crop_anchor="end")
+
+        assert start[10, 50, 0] < 0.1
+        assert start[30, 50, 0] > 0.9
+        assert end[10, 50, 0] > 0.9
+        assert end[30, 50, 0] < 0.1
+
     def test_cache_size_evicts_least_recently_used(self, test_rig_bank_dir, decoded_paths):
         rig_ids = test_rig_bank_dir["rig_ids"]
         camera_ids = test_rig_bank_dir["camera_ids"]
         bank = EgocarRigBank.from_dir(test_rig_bank_dir["base_dir"], cache_size=2)
         render = torch.zeros(20, 20, 3, dtype=torch.float32)
 
-        first = bank._rigs[rig_ids[0]].get(camera_ids[0])
-        second = bank._rigs[rig_ids[0]].get(camera_ids[1])
-        third = bank._rigs[rig_ids[1]].get(camera_ids[0])
+        first = bank.get_rig(rig_ids[0]).get(camera_ids[0])
+        second = bank.get_rig(rig_ids[0]).get(camera_ids[1])
+        third = bank.get_rig(rig_ids[1]).get(camera_ids[0])
 
         bank.overlay_on_image(first, render)
         bank.overlay_on_image(second, render)
@@ -233,13 +490,14 @@ class TestEgocarRigBank:
 
     def test_cache_size_must_be_positive(self):
         with pytest.raises(AssertionError):
-            EgocarRigBank({}, cache_size=0)
+            EgocarRigBank(None, cache_size=0)
 
     def test_empty(self):
         # Test creating an empty EgocarRigBank
         bank = EgocarRigBank.empty()
 
-        assert len(bank._rigs) == 0
+        assert bank.available_metadata() == []
+        assert bank.get_rig("rig1") is None
 
     def test_available_metadata(self, test_rig_bank_dir):
         # Test that available_metadata returns the correct list
@@ -281,7 +539,7 @@ class TestEgocarRigBank:
         request.ego_mask_id.camera_logical_id = camera_ids[0]
         request.ego_mask_id.rig_config_id = "nonexistent"
 
-        with pytest.raises(KeyError):
+        with pytest.raises(KeyError, match="No egocar rig found"):
             bank.select_from_request(request)
 
     def test_select_from_request_nonexistent_camera(self, test_rig_bank_dir):

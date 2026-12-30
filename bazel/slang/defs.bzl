@@ -19,7 +19,8 @@ def slangtorch_library(name, srcs, extra_cmd_args = "", deps = [], use_fast_math
         **kwargs: Additional arguments to pass to all generated targets.
     """
 
-    # CUDA module source generation
+    # The driver loads the compiler from a shared library. Declare slangc_runfiles
+    # as a tool so changes to that library invalidate generated sources.
     module_src_str = " ".join(["$(location " + s + ")" for s in srcs])
     slangc_cmd_base = "$(location //deps/slang:slangc) " + extra_cmd_args + " " + module_src_str
     slangc_cmd_coverage = slangc_cmd_base + " -g -line-directive-mode standard -O0 -o $@"
@@ -49,7 +50,7 @@ def slangtorch_library(name, srcs, extra_cmd_args = "", deps = [], use_fast_math
             "//bazel/conditions:coverage_mode": slangc_cmd_coverage + " -target cuda" + sed_fix_prelude,
             "//conditions:default": slangc_cmd_prod + " -target cuda" + sed_fix_prelude,
         }),
-        tools = ["//deps/slang:slangc"],
+        tools = ["//deps/slang:slangc", "//deps/slang:slangc_runfiles"],
         **kwargs
     )
 
@@ -59,10 +60,11 @@ def slangtorch_library(name, srcs, extra_cmd_args = "", deps = [], use_fast_math
         copts = [
             # Flags to be consistent with torch-cuda-extensions.
             # __CUDA_NO_HALF_OPERATORS__ and __CUDA_NO_HALF_CONVERSIONS__ are intentionally NOT set to allow fp16
-            "-D__CUDA_NO_BFLOAT16_CONVERSIONS__",
+            "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
             "-D__CUDA_NO_HALF2_OPERATORS__",
-            # Enable Slang's fp16 prelude so generated CUDA code can resolve __half / half.
+            # Slang-generated half and BF16 casts require the matching prelude and conversions.
             "-DSLANG_CUDA_ENABLE_HALF=1",
+            "-DSLANG_CUDA_ENABLE_BF16=1",
             "-w",
             "--generate-line-info",
         ] + (["--use_fast_math"] if use_fast_math else []),
@@ -83,7 +85,7 @@ def slangtorch_library(name, srcs, extra_cmd_args = "", deps = [], use_fast_math
             "//bazel/conditions:coverage_mode": slangc_cmd_coverage + " -target torch-binding",
             "//conditions:default": slangc_cmd_prod + " -target torch-binding",
         }),
-        tools = ["//deps/slang:slangc"],
+        tools = ["//deps/slang:slangc", "//deps/slang:slangc_runfiles"],
         **kwargs
     )
 

@@ -11,6 +11,7 @@ import unittest
 from collections import namedtuple
 from dataclasses import fields, is_dataclass, replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Literal, cast
 from unittest import mock
 
@@ -25,12 +26,14 @@ from nurec.config.trainer import TrainerConfig
 from nurec.datasets.tracks import CuboidTracks, TrackFlags
 from nurec.libs.slang_gaussians.collector import CollectorConfiguration, get_slang_kernels, load_prebuilt_configs
 from nurec.libs.slang_gaussians.collector import collector as collector_module
-from nurec.libs.slang_utils.utils import profile
+from nurec.libs.slang_utils.utils import add_ninja_to_path, profile
 from nurec.models.gaussians.collect import (
     CollectorResult,
     CreateGaussianParameterCollector,
     DensityActivation,
     DirectTracksCalibData,
+    EmbeddingConfig,
+    HolisticRemapTimeInputEmbeddingConfig,
     IndividualRemapTimeInputEmbeddingConfig,
     IndividualRemapTimeInputEmbeddingData,
     IndividualStepTimeInputEmbeddingConfig,
@@ -65,6 +68,9 @@ device = torch.device("cuda")
 torch.manual_seed(123)
 
 _generate_collector_code_for_jit = collector_module.generate_collector_code
+
+# How the lidar collect of the geometry-only parity tests runs.
+_LidarMode = Literal["full", "geometry_only"]
 
 
 class TestCollector(unittest.TestCase):
@@ -505,6 +511,112 @@ class TestCollector(unittest.TestCase):
                 self.assertIsNotNone(layer_data.features_specular.grad)
                 self.assertEqual(layer_data.features_specular.grad.dtype, torch.float32)
                 self.assertTrue(torch.isfinite(layer_data.features_specular.grad).all())
+
+    def test_sh0_empty_storage_forward_backward(self):
+        """SH degree 0 gives features_specular shape [N, 0] with a null data pointer.
+
+        Regression test for make_tensor_view in nurec-wide-tensorview.patch: a tensor
+        with any zero-size dim must count as empty instead of hitting the null-data error.
+        Checks exact forward output and gradients, and that the empty gradient stays zero-byte.
+        """
+        # Initialize runtime PATH before the per-dtype environment snapshots.
+        add_ninja_to_path()
+        layer_sizes = [1, 33, 127, 128, 129, 257]
+        for sh_features_dtype, output_dtype in (("fp32", torch.float32), ("fp16", torch.float16)):
+            with self.subTest(sh_features_dtype=sh_features_dtype), tempfile.TemporaryDirectory() as temp_dir:
+                layers_config = LayersConfig(
+                    layers=[
+                        LayerConfigSH(
+                            rotation_activation=RotationActivation.NORMALIZE,
+                            scale_activation=ScaleActivation.EXP,
+                            density_activation=DensityActivation.SIGMOID,
+                            fourier_features_dim=1,
+                            embed_config=None,
+                        )
+                    ]
+                    * len(layer_sizes),
+                    extra_signal_dim=0,
+                    camera_extra_signal_dim=0,
+                    lidar_extra_signal_dim=0,
+                    albedo_dim=3,
+                    specular_dim=0,
+                    sh_features_dtype=sh_features_dtype,
+                )
+                layers_data = LayersData(
+                    layers=[
+                        LayerDataSH(
+                            positions=nn.Parameter(torch.randn(count, 3, device=device)),
+                            rotations=nn.Parameter(torch.randn(count, 4, device=device)),
+                            scales=nn.Parameter(torch.randn(count, 3, device=device)),
+                            densities=nn.Parameter(torch.randn(count, 1, device=device)),
+                            extra_signal=nn.Parameter(torch.empty(count, 0, device=device)),
+                            camera_extra_signal=nn.Parameter(torch.empty(count, 0, device=device)),
+                            lidar_extra_signal=nn.Parameter(torch.empty(count, 0, device=device)),
+                            features_albedo=nn.Parameter(torch.randn(count, 3, device=device)),
+                            features_specular=nn.Parameter(torch.empty(count, 0, device=device)),
+                            embed_data=None,
+                        )
+                        for count in layer_sizes
+                    ],
+                    frame_timestamp_us=None,
+                )
+                references = [
+                    (
+                        layer.features_albedo.detach().clone().requires_grad_(),
+                        layer.features_specular.detach().clone().requires_grad_(),
+                    )
+                    for layer in layers_data.layers
+                ]
+                for count, layer, (albedo_ref, specular_ref) in zip(layer_sizes, layers_data.layers, references):
+                    self.assertNotEqual(albedo_ref.data_ptr(), layer.features_albedo.data_ptr())
+                    self.assertIsNot(specular_ref, layer.features_specular)
+                    for empty in (layer.features_specular, specular_ref):
+                        self.assertEqual(empty.shape, (count, 0))
+                        self.assertEqual(empty.dtype, torch.float32)
+                        self.assertEqual(empty.numel(), 0)
+                        self.assertEqual(empty.data_ptr(), 0)
+                        self.assertEqual(empty.untyped_storage().nbytes(), 0)
+                expected = torch.cat([torch.cat(pair, dim=1) for pair in references], dim=0).to(output_dtype)
+                # Dyadic seeds are exactly representable in both output dtypes.
+                seed = ((torch.arange(expected.numel(), device=device) % 31) - 15).reshape(expected.shape).to(
+                    output_dtype
+                ) / 1024
+                saved_seed = seed.clone()
+                # Compute the reference gradients before the collector's backward runs.
+                expected.backward(seed.clone())
+                reference_grads = [(albedo.grad.clone(), specular.grad.clone()) for albedo, specular in references]
+
+                # Isolate the in-process cache and restore it afterwards. Empty tensors must
+                # reach newly emitted make_tensor_view calls, including the forward differential alias.
+                with (
+                    mock.patch.object(collector_module, "_cached_kernels", {}),
+                    mock.patch.object(
+                        collector_module, "generate_collector_code", wraps=_generate_collector_code_for_jit
+                    ) as generate,
+                    mock.patch.object(collector_module.tempfile, "gettempdir", return_value=temp_dir),
+                    mock.patch.dict(os.environ, {"NUREC_SLANG_JIT_CACHE_DIR": temp_dir}),
+                ):
+                    collector = CreateGaussianParameterCollector(layers_config)
+                    results = collector.collect(layers_data)
+                    generate.assert_called_once()
+                    self.assertEqual(results.features.dtype, output_dtype)
+                    self.assertEqual(results.features.shape, (sum(layer_sizes), 3))
+                    torch.testing.assert_close(results.features, expected.detach(), rtol=0, atol=0)
+                    results.features.backward(seed)
+
+                torch.testing.assert_close(seed, saved_seed, rtol=0, atol=0)
+                for count, layer, (albedo_grad, specular_grad) in zip(layer_sizes, layers_data.layers, reference_grads):
+                    self.assertIsNotNone(layer.features_albedo.grad)
+                    self.assertEqual(layer.features_albedo.grad.dtype, torch.float32)
+                    torch.testing.assert_close(layer.features_albedo.grad, albedo_grad, rtol=0, atol=0)
+                    self.assertIsNotNone(layer.features_specular.grad)
+                    torch.testing.assert_close(layer.features_specular.grad, specular_grad, rtol=0, atol=0)
+                    for empty in (layer.features_specular, layer.features_specular.grad):
+                        self.assertEqual(empty.shape, (count, 0))
+                        self.assertEqual(empty.dtype, torch.float32)
+                        self.assertEqual(empty.numel(), 0)
+                        self.assertEqual(empty.data_ptr(), 0)
+                        self.assertEqual(empty.untyped_storage().nbytes(), 0)
 
     def test_fp16_jit_compilation_smoke(self):
         """A unique fp16 collector specialization compiled via JIT to make sure the JIT path works."""
@@ -2147,68 +2259,220 @@ class TestCollector(unittest.TestCase):
         self.assertEqual(inside.device, interpolation_data.tracks_poses.device)
         self.assertEqual(resolved_timestamps.device, interpolation_data.tracks_poses.device)
 
-    def test_zero_disabled_track_grads_matches_row_zero(self):
-        from nurec.models.gaussians.collect.collector_slang import (
-            launch_zero_gradients_for_disabled_tracks,
-        )
+    def test_disabled_track_gradients_follow_writer_ownership(self):
+        """Mask all nine buffers without masking other losses, deformations, or time embeddings."""
+        from nurec.models.gaussians.collect.collector_slang import CollectorFunction
 
-        configuration = CollectorConfiguration(
-            parameters=(
-                "Collector_Copy<3>",
-                "RotationsCollector_Normalize",
-                "ScalesCollector_Exp",
-                "DensitiesCollector_Sigmoid",
-                "SphericalFeaturesCollector_Copy<3,45>",
+        original_backward_parameter = CollectorFunction._bwd_param_raw
+
+        def poisoned_backward_parameter(tensor: torch.Tensor, zero_gradients: bool):
+            result = original_backward_parameter(tensor, zero_gradients)
+            if not zero_gradients:
+                result[1][0].fill_(float("nan"))
+            return result
+
+        nb_tracks = 4
+        ranges = torch.tensor([[0, 1_000_000]] * nb_tracks, dtype=torch.int64, device=device)
+        variants: list[tuple[bool, int, Literal["fp32", "fp16"]]] = [
+            (False, 1, "fp32"),
+            (False, 1, "fp16"),
+            (False, 5, "fp16"),
+            (True, 1, "fp32"),
+            (True, 1, "fp16"),
+            (True, 5, "fp32"),
+        ]
+        for deformable, fourier_dim, sh_dtype in variants:
+            layer_type = LayerConfigDeformable if deformable else LayerConfigRigid
+            layers_config = LayersConfig(
+                layers=[
+                    layer_type(
+                        rotation_activation=RotationActivation.NORMALIZE,
+                        scale_activation=ScaleActivation.EXP,
+                        density_activation=DensityActivation.SIGMOID,
+                        fourier_features_dim=fourier_dim,
+                        embed_config=(
+                            IndividualStepTimeInputEmbeddingConfig(timestamps_us_ranges=ranges, n_steps=15, n_dims=1)
+                            if fourier_dim > 1
+                            else None
+                        ),
+                    )
+                ],
+                extra_signal_dim=3,
+                camera_extra_signal_dim=20,
+                lidar_extra_signal_dim=2,
+                albedo_dim=3,
+                specular_dim=45,
+                sh_features_dtype=sh_dtype,
             )
-        )
-        slang_module = get_slang_kernels([configuration])[0].slang_module
-        torch.manual_seed(0)
-        n = 97
-        n_tracks = 7
-        tracks_ids = torch.randint(0, n_tracks, (n,), device=device, dtype=torch.int32)
-        keep_mask = torch.tensor([True, False, True, False, True, False, True], device=device)
-        widths = (3, 4, 3, 1, 0, 20, 0, 3, 45)
-        grads = []
-        refs = []
-        for width in widths:
-            if width == 0:
-                empty = torch.empty(0, device=device, dtype=torch.float32)
-                grads.append(empty)
-                refs.append(empty)
-                continue
-            tensor = torch.randn(n, width, device=device)
-            grads.append(tensor)
-            refs.append(tensor.clone())
+            collector = CreateGaussianParameterCollector(layers_config)
+            for n in (127, 128, 129, 257):
+                # Interleaved, repeated track IDs cross warp and block boundaries.
+                tracks_ids = (torch.arange(n, device=device, dtype=torch.int32) * 3 + 1) % nb_tracks
+                parameters = {
+                    "positions": torch.nn.Parameter(torch.randn(n, 3, device=device)),
+                    "rotations": torch.nn.Parameter(torch.randn(n, 4, device=device)),
+                    "scales": torch.nn.Parameter(torch.randn(n, 3, device=device) * 0.1),
+                    "densities": torch.nn.Parameter(torch.randn(n, 1, device=device)),
+                    "extra_signal": torch.nn.Parameter(torch.randn(n, 3, device=device)),
+                    "camera_extra_signal": torch.nn.Parameter(torch.randn(n, 20, device=device)),
+                    "lidar_extra_signal": torch.nn.Parameter(torch.randn(n, 2, device=device)),
+                    "features_albedo": torch.nn.Parameter(
+                        torch.randn((n, fourier_dim, 3) if fourier_dim > 1 else (n, 3), device=device)
+                    ),
+                    "features_specular": torch.nn.Parameter(torch.randn(n, 45, device=device)),
+                }
+                poses = torch.zeros(nb_tracks, 7, device=device)
+                poses[:, 6] = 1
+                poses.requires_grad_()
+                embed_data = (
+                    IndividualStepTimeInputEmbeddingData(
+                        instance_idx=tracks_ids,
+                        u=torch.nn.Parameter(torch.rand(nb_tracks, 1, 15, device=device)),
+                        beta=torch.tensor(50_000.0, device=device),
+                    )
+                    if fourier_dim > 1
+                    else None
+                )
+                layer = LayerDataDeformable(
+                    positions=parameters["positions"],
+                    rotations=parameters["rotations"],
+                    scales=parameters["scales"],
+                    densities=parameters["densities"],
+                    extra_signal=parameters["extra_signal"],
+                    camera_extra_signal=parameters["camera_extra_signal"],
+                    lidar_extra_signal=parameters["lidar_extra_signal"],
+                    features_albedo=parameters["features_albedo"],
+                    features_specular=parameters["features_specular"],
+                    poses=poses,
+                    tracks_ids=tracks_ids,
+                    keep_mask=torch.ones(nb_tracks, dtype=torch.bool, device=device),
+                    embed_data=embed_data,
+                    deform_positions=torch.nn.Parameter(torch.randn(n, 3, device=device)) if deformable else None,
+                    deform_rotations=torch.nn.Parameter(torch.randn(n, 4, device=device)) if deformable else None,
+                )
+                unmasked_parameters = {}
+                if layer.deform_positions is not None and layer.deform_rotations is not None:
+                    unmasked_parameters.update(
+                        deform_positions=layer.deform_positions, deform_rotations=layer.deform_rotations
+                    )
+                if embed_data is not None:
+                    unmasked_parameters["embedding_u"] = embed_data.u
+                all_parameters = {**parameters, **unmasked_parameters, "poses": poses}
+                data = LayersData(layers=[layer], frame_timestamp_us=500_000)
+                reference_outputs = collector.collect(data)
+                upstream = [
+                    torch.randn_like(getattr(reference_outputs, field.name)) for field in fields(reference_outputs)
+                ]
 
-        disabled = ~keep_mask[tracks_ids.long()]
-        for ref, width in zip(refs, widths):
-            if width == 0:
-                continue
-            ref[disabled] = 0
+                def run():
+                    for tensor in all_parameters.values():
+                        tensor.grad = None
+                    outputs = collector.collect(data)
+                    buffers = [getattr(outputs, field.name) for field in fields(outputs)]
+                    # This contribution must survive for disabled rows of every masked buffer.
+                    other_loss = torch.stack([tensor.sum() for tensor in parameters.values()]).sum()
+                    # Detect missing writes, particularly disabled density gradients.
+                    with mock.patch.object(
+                        CollectorFunction, "_bwd_param_raw", side_effect=poisoned_backward_parameter
+                    ):
+                        torch.autograd.backward([*buffers, other_loss], [*upstream, torch.ones_like(other_loss)])
+                    gradients = {}
+                    for name, tensor in all_parameters.items():
+                        self.assertIsNotNone(tensor.grad, msg=name)
+                        assert tensor.grad is not None
+                        gradients[name] = tensor.grad.detach().clone()
+                    return buffers, gradients
 
-        launch_zero_gradients_for_disabled_tracks(slang_module, tracks_ids, keep_mask, tuple(grads))
-        for got, expected, width in zip(grads, refs, widths):
-            if width == 0:
-                continue
-            torch.testing.assert_close(got, expected, rtol=0, atol=0)
+                reference_buffers, reference_gradients = run()
+                for mask in ([True] * nb_tracks, [True, False, False, True], [False] * nb_tracks):
+                    with self.subTest(deformable=deformable, fourier=fourier_dim, dtype=sh_dtype, n=n, mask=mask):
+                        layer.keep_mask = torch.tensor(mask, dtype=torch.bool, device=device)
+                        kept = layer.keep_mask[tracks_ids]
+                        buffers, gradients = run()
+                        for i, (actual, reference) in enumerate(zip(buffers, reference_buffers)):
+                            expected = reference.clone()
+                            if i == 3:  # Only the density primal is masked.
+                                expected[~kept] = 0
+                            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                        for name in parameters:
+                            expected = reference_gradients[name].clone()
+                            expected[~kept] = 1  # The independent loss still contributes.
+                            torch.testing.assert_close(gradients[name], expected, rtol=1e-5, atol=1e-6)
+                            self.assertTrue(torch.all(gradients[name][~kept] == 1), msg=name)
+                        for name in unmasked_parameters:
+                            torch.testing.assert_close(gradients[name], reference_gradients[name], rtol=1e-5, atol=1e-6)
+                        self.assertTrue(torch.all(gradients["poses"][~layer.keep_mask] == 0))
 
-        with self.assertRaises(ValueError):
-            launch_zero_gradients_for_disabled_tracks(slang_module, tracks_ids, keep_mask, tuple(grads[:-1]))
-
-        empty_tracks_ids = tracks_ids[:0]
-        empty_grads = tuple(grad[:0] for grad in grads)
-        with self.assertRaises(ValueError):
-            launch_zero_gradients_for_disabled_tracks(
-                slang_module,
-                empty_tracks_ids,
-                keep_mask,
-                empty_grads[:-1],
+    def test_track_pose_gradients_match_torch_reference(self):
+        """Pose gradients of the mixed-index warp reduction match per-track sums computed in torch."""
+        for deformable in (False, True):
+            layer_type = LayerConfigDeformable if deformable else LayerConfigRigid
+            layers_config = LayersConfig(
+                layers=[
+                    layer_type(
+                        rotation_activation=RotationActivation.NORMALIZE,
+                        scale_activation=ScaleActivation.EXP,
+                        density_activation=DensityActivation.SIGMOID,
+                        fourier_features_dim=1,
+                        embed_config=None,
+                    )
+                ],
+                extra_signal_dim=3,
+                camera_extra_signal_dim=20,
+                lidar_extra_signal_dim=2,
+                albedo_dim=3,
+                specular_dim=45,
+                sh_features_dtype="fp32",
             )
+            collector = CreateGaussianParameterCollector(layers_config)
+            # 5 tracks give a few groups per warp. 40 tracks give 32 distinct ids in every warp.
+            for nb_tracks, n in ((5, 257), (40, 1000)):
+                with self.subTest(deformable=deformable, nb_tracks=nb_tracks):
+                    rows = torch.arange(n, device=device)
+                    tracks_ids = ((rows * 3 + 1) % nb_tracks).to(torch.int32)
+                    keep_mask = torch.ones(nb_tracks, dtype=torch.bool, device=device)
+                    keep_mask[2] = False
+                    poses = torch.zeros(nb_tracks, 7, device=device)
+                    poses[:, 6] = 1  # Identity rotation, xyzw.
+                    poses.requires_grad_()
 
-        mismatched = list(grads)
-        mismatched[0] = torch.randn(n + 1, widths[0], device=device)
-        with self.assertRaises(ValueError):
-            launch_zero_gradients_for_disabled_tracks(slang_module, tracks_ids, keep_mask, tuple(mismatched))
+                    def param(*shape: int) -> torch.nn.Parameter:
+                        return torch.nn.Parameter(torch.randn(n, *shape, device=device))
+
+                    layer = LayerDataDeformable(
+                        positions=param(3),
+                        rotations=param(4),
+                        scales=param(3),
+                        densities=param(1),
+                        extra_signal=param(3),
+                        camera_extra_signal=param(20),
+                        lidar_extra_signal=param(2),
+                        features_albedo=param(3),
+                        features_specular=param(45),
+                        poses=poses,
+                        tracks_ids=tracks_ids,
+                        keep_mask=keep_mask,
+                        embed_data=None,
+                        deform_positions=param(3) if deformable else None,
+                        deform_rotations=param(4) if deformable else None,
+                    )
+                    outputs = collector.collect(LayersData(layers=[layer], frame_timestamp_us=500_000))
+                    grad_positions = torch.randn_like(outputs.positions)
+                    # Zero rows, lane 0 of every warp included, put non-pending lanes ahead of the group leader.
+                    grad_positions[rows % 5 == 0] = 0
+                    torch.autograd.backward(outputs.positions, grad_positions)
+                    assert poses.grad is not None
+
+                    ids = tracks_ids.long()
+                    kept_grad = grad_positions * keep_mask[ids].unsqueeze(1)
+                    expected_translation = torch.zeros(nb_tracks, 3, device=device).index_add_(0, ids, kept_grad)
+                    torch.testing.assert_close(poses.grad[:, :3], expected_translation, rtol=1e-5, atol=1e-5)
+                    if not deformable:
+                        # At the identity, d(R p)/d(q.xyz) . g = 2 (p x g), and the w gradient is zero.
+                        cross = 2 * torch.cross(layer.positions.detach(), kept_grad, dim=1)
+                        expected_rotation = torch.zeros(nb_tracks, 4, device=device)
+                        expected_rotation[:, :3].index_add_(0, ids, cross)
+                        torch.testing.assert_close(poses.grad[:, 3:], expected_rotation, rtol=1e-5, atol=1e-5)
 
     def test_rigid_layer(self):
         nb_tracks = 2
@@ -2496,6 +2760,44 @@ class TestCollector(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, "segmented collect requires.*multiple of 32"):
                 collector.collect(layers_data, segments=[windows])
 
+    def test_rows_beyond_uint32_are_rejected_before_allocation(self):
+        """Dense and segmented collects fail on their row count, not on an allocation of that size."""
+        from nurec.models.gaussians.collect.collector_slang import CollectorFunction
+
+        layers_data = SimpleNamespace(layers=[SimpleNamespace(positions=SimpleNamespace(shape=(2**32, 3)))])
+        windows = windowed_layer_segments(
+            starts=torch.tensor([0], dtype=torch.int32),
+            window_size_prefix=torch.tensor([0, 1], dtype=torch.int32),
+            active_count=1,
+        )
+        for segments in (None, [windows]):
+            with self.subTest(segmented=segments is not None), mock.patch.object(torch, "empty") as empty:
+                with self.assertRaisesRegex(ValueError, "uint32"):
+                    CollectorFunction.forward(
+                        mock.Mock(), mock.Mock(), layers_data, None, None, segments, False, torch.zeros(1)
+                    )
+                empty.assert_not_called()
+
+    def test_segmented_launch_goes_through_the_uint32_check(self):
+        """A windowed collect validates its launch like a dense one."""
+        from nurec.models.gaussians.collect import collector_slang
+
+        collector, layers_data = self._rigid_windows_fixture()
+        windows = windowed_layer_segments(
+            starts=torch.tensor([0, 5], dtype=torch.int32, device=device),
+            window_size_prefix=torch.tensor([0, 3, 6], dtype=torch.int32, device=device),
+            active_count=6,
+        )
+        with (
+            torch.no_grad(),
+            mock.patch.object(collector_slang, "checked_launch", wraps=collector_slang.checked_launch) as checked,
+        ):
+            collector.collect(layers_data, segments=[windows])
+        checked.assert_called_once()
+        offset, launched, total_rows = checked.call_args.args[:3]
+        self.assertEqual((offset, launched), (0, 6))
+        self.assertEqual(total_rows, layers_data.layers[0].positions.shape[0])
+
     def test_windowed_and_caller_owned_collects_require_no_grad(self):
         """Both preconditions are read in `collect`, since a Function's forward never sees grad mode."""
         collector, layers_data = self._rigid_windows_fixture()
@@ -2639,6 +2941,423 @@ class TestCollector(unittest.TestCase):
 
         self.assertTrue(torch.all(positions.grad[keep_mask[tracks_ids]] == gradients[0][keep_mask[tracks_ids]]))
         self.assertTrue(torch.all(deform_positions.grad[keep_mask[tracks_ids]] == gradients[0][keep_mask[tracks_ids]]))
+
+    # Geometry-only lidar collect parity. A training step collects every layer twice, once per
+    # sensor; the lidar render reads geometry only. These tests run both collects in one graph
+    # the way training does and compare every input gradient between the historical full lidar
+    # collect and the geometry-only one. Every rigid or deformable Gaussian has a track of its
+    # own: the pose and step-embedding gradients are accumulated with atomics, which are only
+    # reproducible from run to run with one add per address.
+    _PARITY_TEST_CAMERA_EXTRA_DIM = 20
+    _PARITY_TEST_N_STEPS = 15
+
+    def _parity_layers_config(self, sh_features_dtype: Literal["fp32", "fp16"]) -> LayersConfig:
+        """Layer mixes whose kernels are all prebuilt: the production car2sim set (fp16) or the
+        test set (fp32). Static copy and Fourier layers, rigid layers with remap and step time
+        embeddings, and a deformable layer."""
+
+        def ranges(layer_index: int) -> torch.Tensor:
+            nb_tracks = self._parity_test_rows(layer_index)
+            return torch.tensor([[0, 1_000_000]] * nb_tracks, dtype=torch.int64, device=device)
+
+        def remap(layer_index: int) -> IndividualRemapTimeInputEmbeddingConfig:
+            return IndividualRemapTimeInputEmbeddingConfig(
+                timestamps_us_ranges=ranges(layer_index), remap_min=0.0, remap_max=1.0
+            )
+
+        def layer(
+            layer_type: type[LayerConfigSH], fourier_features_dim: int, embed_config: EmbeddingConfig | None
+        ) -> LayerConfigSH:
+            return layer_type(
+                rotation_activation=RotationActivation.NORMALIZE,
+                scale_activation=ScaleActivation.EXP,
+                density_activation=DensityActivation.SIGMOID,
+                fourier_features_dim=fourier_features_dim,
+                embed_config=embed_config,
+            )
+
+        layers: list[LayerConfigSH]
+        if sh_features_dtype == "fp16":
+            holistic = HolisticRemapTimeInputEmbeddingConfig(
+                timestamps_us_min=0, timestamps_us_max=1_000_000, remap_min=0.0, remap_max=1.0
+            )
+            step = IndividualStepTimeInputEmbeddingConfig(
+                timestamps_us_ranges=ranges(4), n_steps=self._PARITY_TEST_N_STEPS, n_dims=1
+            )
+            layers = [
+                layer(LayerConfigSH, 5, holistic),
+                layer(LayerConfigSH, 1, None),
+                layer(LayerConfigRigid, 20, remap(2)),
+                layer(LayerConfigDeformable, 1, None),
+                layer(LayerConfigRigid, 20, step),
+            ]
+        else:
+            layers = [
+                layer(LayerConfigSH, 20, remap(0)),
+                layer(LayerConfigSH, 1, None),
+                layer(LayerConfigRigid, 1, None),
+                layer(LayerConfigDeformable, 1, None),
+            ]
+        return LayersConfig(
+            layers=list(layers),
+            extra_signal_dim=0,
+            camera_extra_signal_dim=self._PARITY_TEST_CAMERA_EXTRA_DIM,
+            lidar_extra_signal_dim=0,
+            albedo_dim=3,
+            specular_dim=45,
+            sh_features_dtype=sh_features_dtype,
+        )
+
+    @staticmethod
+    def _parity_test_rows(layer_index: int) -> int:
+        """Rows of a layer, and tracks of a rigid or deformable one (one Gaussian per track)."""
+        return 37 + 11 * layer_index
+
+    def _parity_leaves(self, layers_config: LayersConfig, seed: int) -> list[dict[str, torch.Tensor]]:
+        """Fresh trainable leaves per layer, from a fixed seed so every call sees the same values.
+        ``tracks_ids`` (int32, no gradient) rides along for the rigid and deformable layers."""
+        generator = torch.Generator(device=device).manual_seed(seed)
+
+        def randn(*shape: int) -> torch.Tensor:
+            return torch.randn(*shape, device=device, generator=generator).requires_grad_(True)
+
+        leaves: list[dict[str, torch.Tensor]] = []
+        for layer_index, layer_config in enumerate(layers_config.layers):
+            assert isinstance(layer_config, LayerConfigSH)
+            n = self._parity_test_rows(layer_index)
+            nb_tracks = n
+            fourier = layer_config.fourier_features_dim
+            layer: dict[str, torch.Tensor] = {
+                "positions": randn(n, 3),
+                "rotations": randn(n, 4),
+                "scales": randn(n, 3),
+                "densities": randn(n, 1),
+                "camera_extra_signal": randn(n, layers_config.camera_extra_signal_dim),
+                "features_albedo": randn(n, fourier, 3) if fourier > 1 else randn(n, 3),
+                "features_specular": randn(n, 45),
+            }
+            if isinstance(layer_config.embed_config, IndividualStepTimeInputEmbeddingConfig):
+                layer["u"] = randn(nb_tracks, 1, self._PARITY_TEST_N_STEPS)
+            if isinstance(layer_config, LayerConfigRigid):
+                poses = torch.cat(
+                    [
+                        torch.randn(nb_tracks, 3, device=device, generator=generator),
+                        torch.nn.functional.normalize(
+                            torch.randn(nb_tracks, 4, device=device, generator=generator), dim=1
+                        ),
+                    ],
+                    dim=1,
+                )
+                layer["poses"] = poses.requires_grad_(True)
+                # Gaussian i belongs to track (13 i) mod n: a permutation (13 divides no row count), one Gaussian per track.
+                layer["tracks_ids"] = ((torch.arange(n, device=device) * 13) % nb_tracks).to(torch.int32)
+                assert torch.equal(
+                    torch.sort(layer["tracks_ids"]).values, torch.arange(n, device=device, dtype=torch.int32)
+                )
+            if isinstance(layer_config, LayerConfigDeformable):
+                layer["deform_positions"] = randn(n, 3)
+                layer["deform_rotations"] = randn(n, 4)
+            leaves.append(layer)
+        return leaves
+
+    def _parity_layers_data(self, layers_config: LayersConfig, leaves: list[dict[str, torch.Tensor]]) -> LayersData:
+        """One collect's layer data, built afresh from the shared leaves (as each sensor's collect
+        does in training)."""
+        layers: list[LayerDataSH] = []
+        for layer_config, leaf in zip(layers_config.layers, leaves, strict=True):
+            assert isinstance(layer_config, LayerConfigSH)
+            n = leaf["positions"].shape[0]
+            # Every third track hidden, so the disabled-track gradient zeroing is exercised.
+            keep_mask = torch.arange(n, device=device) % 3 != 1
+            empty = torch.zeros(n, 0, device=device)
+            embed_config = layer_config.embed_config
+            instance_idx = (
+                leaf["tracks_ids"] if "tracks_ids" in leaf else torch.zeros(n, dtype=torch.int32, device=device)
+            )
+            embed_data: IndividualRemapTimeInputEmbeddingData | IndividualStepTimeInputEmbeddingData | None = None
+            if isinstance(embed_config, IndividualRemapTimeInputEmbeddingConfig):
+                embed_data = IndividualRemapTimeInputEmbeddingData(instance_idx=instance_idx)
+            elif isinstance(embed_config, IndividualStepTimeInputEmbeddingConfig):
+                embed_data = IndividualStepTimeInputEmbeddingData(
+                    instance_idx=instance_idx, u=leaf["u"], beta=torch.tensor(50000.0, device=device)
+                )
+            sh = LayerDataSH(
+                positions=leaf["positions"],
+                rotations=leaf["rotations"],
+                scales=leaf["scales"],
+                densities=leaf["densities"],
+                extra_signal=empty,
+                camera_extra_signal=leaf["camera_extra_signal"],
+                lidar_extra_signal=empty,
+                features_albedo=leaf["features_albedo"],
+                features_specular=leaf["features_specular"],
+                embed_data=embed_data,
+            )
+            if isinstance(layer_config, LayerConfigDeformable):
+                layers.append(
+                    LayerDataDeformable(
+                        **{field.name: getattr(sh, field.name) for field in fields(sh)},
+                        poses=leaf["poses"],
+                        keep_mask=keep_mask,
+                        tracks_ids=leaf["tracks_ids"],
+                        deform_positions=leaf["deform_positions"],
+                        deform_rotations=leaf["deform_rotations"],
+                    )
+                )
+            elif isinstance(layer_config, LayerConfigRigid):
+                layers.append(
+                    LayerDataRigid(
+                        **{field.name: getattr(sh, field.name) for field in fields(sh)},
+                        poses=leaf["poses"],
+                        keep_mask=keep_mask,
+                        tracks_ids=leaf["tracks_ids"],
+                    )
+                )
+            else:
+                layers.append(sh)
+        return LayersData(layers=list(layers), frame_timestamp_us=400_000)
+
+    @staticmethod
+    def _weighted_sum(outputs: list[torch.Tensor], weights: list[torch.Tensor]) -> torch.Tensor:
+        return torch.stack(
+            [(output.float() * weight).sum() for output, weight in zip(outputs, weights, strict=True)]
+        ).sum()
+
+    # The lidar collect runs two ways: the historical full collect and the geometry-only collect.
+    # The geometry-only kernels of both layer mixes come from the production prebuilt set (the JIT
+    # guard of setUpClass fails otherwise).
+    def _camera_and_lidar_step(
+        self, sh_features_dtype: Literal["fp32", "fp16"], lidar_mode: _LidarMode
+    ) -> tuple[dict[str, torch.Tensor | None], list[torch.Tensor]]:
+        """One camera + lidar step (lidar collect first, as forward_gaussians runs them); returns every
+        trainable leaf's gradient and the lidar collect's four geometry outputs."""
+        layers_config = self._parity_layers_config(sh_features_dtype)
+        collector = CreateGaussianParameterCollector(layers_config)
+        leaves = self._parity_leaves(layers_config, seed=2026)
+
+        lidar = collector.collect(
+            self._parity_layers_data(layers_config, leaves),
+            geometry_only=lidar_mode == "geometry_only",
+        )
+        camera = collector.collect(self._parity_layers_data(layers_config, leaves))
+
+        camera_outputs = [getattr(camera, field.name) for field in fields(camera)]
+        lidar_geometry = [lidar.positions, lidar.rotations, lidar.scales, lidar.densities]
+        weight_generator = torch.Generator(device=device).manual_seed(7)
+        camera_weights = [
+            torch.randn(output.shape, device=device, generator=weight_generator) for output in camera_outputs
+        ]
+        lidar_weights = [
+            torch.randn(output.shape, device=device, generator=weight_generator) for output in lidar_geometry
+        ]
+        loss = self._weighted_sum(camera_outputs, camera_weights) + self._weighted_sum(lidar_geometry, lidar_weights)
+        loss.backward()
+        torch.cuda.synchronize()
+        grads = {
+            f"layer{layer_index}.{name}": tensor.grad
+            for layer_index, leaf in enumerate(leaves)
+            for name, tensor in leaf.items()
+            if tensor.requires_grad
+        }
+        return grads, [output.detach() for output in lidar_geometry]
+
+    @staticmethod
+    def _bits(tensor: torch.Tensor) -> torch.Tensor:
+        """The raw bits of a float32 tensor (so -0.0 and +0.0, and NaN payloads, compare as different)."""
+        assert tensor.dtype == torch.float32, tensor.dtype
+        return tensor.contiguous().view(torch.int32)
+
+    # The parity rule of the geometry-only collect, the same on every GPU; the leaf's description, the
+    # collect docstring and the car2sim_15k header point here.
+    # - The forward outputs (positions, rotations, scales, densities) are bitwise those of the full collect.
+    # - The static layers' gradients (per-row copies and activations) are bitwise.
+    # - The posed layers' gradients (rigid and deformable: quaternion products with the track pose and the
+    #   deformation) differ by at most _POSED_LAYER_GRAD_MAX_ULPS: the largest absolute difference, in
+    #   float32 ULP of the tensor's largest magnitude (64 ULP = a relative 7.6e-6 of that magnitude).
+    # Why a bound: the geometry-only kernel is another instantiation of the same task code (its kernel body
+    # has no spherical-features task), so the compiler may contract the floating-point operations of its
+    # autodiff backward differently from the full kernel's and round an intermediate product differently.
+    # Whether the two kernels agree bit for bit depends on the compiler and the GPU, not on this code, so
+    # it is not part of the rule. A wrong gradient differs by millions of ULP of the tensor's magnitude.
+    # Observed (the test prints these lines): bitwise on a GB10 (CI's aarch64 runner) and an RTX PRO 6000
+    # (Blackwell); at most 1.0 ULP on CI's L40S (Ada, sm_89). Measured per element instead, a
+    # near-cancelling sum can differ by thousands of ULP of itself (8, 128 and 2048 on an L40S), which is
+    # why the distance is taken against the tensor's largest magnitude.
+    _POSED_LAYER_GRAD_MAX_ULPS = 64
+
+    @staticmethod
+    def _posed_layer_indices(layers_config: LayersConfig) -> set[int]:
+        """The layers whose collect composes the rows with a track pose (rigid and deformable)."""
+        return {
+            index
+            for index, layer_config in enumerate(layers_config.layers)
+            if isinstance(layer_config, (LayerConfigRigid, LayerConfigDeformable))
+        }
+
+    @classmethod
+    def _gradient_distance(cls, reference: torch.Tensor, got: torch.Tensor) -> tuple[bool, float]:
+        """Whether two float32 tensors are bitwise equal, and their largest absolute difference in float32
+        ULP of the reference's largest magnitude (0 without bitwise equality means only the sign of zeros
+        differs)."""
+        bitwise = bool(torch.equal(cls._bits(reference), cls._bits(got)))
+        if bitwise or reference.numel() == 0:
+            return bitwise, 0.0
+        difference = float((reference.double() - got.double()).abs().max())
+        if difference == 0.0:
+            return False, 0.0
+        scale = max(float(reference.abs().max()), float(got.abs().max()))
+        return False, difference / (scale * torch.finfo(torch.float32).eps)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "the collector kernels need a CUDA device")
+    def test_geometry_only_collect_outputs_match_full_collect(self):
+        """The geometry-only collect's positions, rotations, scales and densities equal the full collect's
+        bit for bit; the appearance fields are zero stand-ins of the full collect's shapes and dtypes,
+        with no gradient and no memory of their own."""
+        for sh_features_dtype in ("fp16", "fp32"):
+            with self.subTest(sh_features_dtype=sh_features_dtype):
+                layers_config = self._parity_layers_config(sh_features_dtype)
+                collector = CreateGaussianParameterCollector(layers_config)
+                leaves = self._parity_leaves(layers_config, seed=11)
+                full = collector.collect(self._parity_layers_data(layers_config, leaves))
+                geometry = collector.collect(self._parity_layers_data(layers_config, leaves), geometry_only=True)
+                torch.cuda.synchronize()
+                nb_rows = sum(self._parity_test_rows(i) for i in range(len(layers_config.layers)))
+                for name in ("positions", "rotations", "scales", "densities"):
+                    reference = getattr(full, name)
+                    got = getattr(geometry, name)
+                    self.assertEqual(reference.shape[0], nb_rows, msg=name)
+                    self.assertEqual(reference.shape, got.shape, msg=name)
+                    self.assertTrue(got.requires_grad, msg=name)
+                    self.assertTrue(torch.equal(self._bits(reference), self._bits(got)), msg=name)
+                for name in ("extra_signal", "camera_extra_signal", "lidar_extra_signal", "features"):
+                    reference = getattr(full, name)
+                    stand_in = getattr(geometry, name)
+                    self.assertEqual(stand_in.shape, reference.shape, msg=name)
+                    self.assertEqual(stand_in.dtype, reference.dtype, msg=name)
+                    self.assertEqual(stand_in.device, reference.device, msg=name)
+                    self.assertFalse(stand_in.requires_grad, msg=name)
+                    self.assertEqual(stand_in.stride(), (0, 0), msg=name)
+                    self.assertTrue(bool((stand_in == 0).all()), msg=name)
+                self.assertEqual(
+                    geometry.features.dtype, torch.float16 if sh_features_dtype == "fp16" else torch.float32
+                )
+                self.assertEqual(geometry.camera_extra_signal.shape[1], self._PARITY_TEST_CAMERA_EXTRA_DIM)
+                for handler in collector.layer_handlers:
+                    assert handler.geometry_kernels is not None
+                    self.assertEqual(len(handler.geometry_kernels), len(handler.kernels))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "the collector kernels need a CUDA device")
+    def test_geometry_only_lidar_collect_gradients_match(self):
+        """Every input gradient of a camera + lidar step with the geometry-only lidar collect equals the
+        one with the historical full lidar collect: bit for bit on the static layers, within
+        _POSED_LAYER_GRAD_MAX_ULPS on the pose-composed layers (see the note there), where a bitwise
+        difference at distance 0 is the sign of exact zeros (the historical path adds the lidar collect's
+        zero appearance gradients, which turns a -0.0 into +0.0). The lidar geometry outputs are bitwise."""
+        for sh_features_dtype in ("fp16", "fp32"):
+            with self.subTest(sh_features_dtype=sh_features_dtype):
+                posed = self._posed_layer_indices(self._parity_layers_config(sh_features_dtype))
+                historical, historical_geometry = self._camera_and_lidar_step(sh_features_dtype, "full")
+                geometry, geometry_outputs = self._camera_and_lidar_step(sh_features_dtype, "geometry_only")
+                self.assertEqual(sorted(historical), sorted(geometry))
+                for reference, got in zip(historical_geometry, geometry_outputs, strict=True):
+                    self.assertTrue(torch.equal(self._bits(reference), self._bits(got)))
+                if sh_features_dtype == "fp16":
+                    self.assertTrue(any(name.endswith(".u") for name in geometry), "step embedding u not covered")
+                    self.assertTrue(any(name.endswith(".deform_positions") for name in geometry))
+                    self.assertTrue(any(name.endswith(".poses") for name in geometry))
+                nb_bitwise = 0
+                nb_sign_only = 0
+                ulps: dict[str, float] = {}
+                for name, got in geometry.items():
+                    reference = historical[name]
+                    assert reference is not None and got is not None, name
+                    self.assertEqual(got.shape, reference.shape, msg=name)
+                    self.assertTrue(bool((reference != 0).any()), msg=f"{name}: test gives this input no signal")
+                    layer_index = int(name.split(".")[0].removeprefix("layer"))
+                    max_ulps = self._POSED_LAYER_GRAD_MAX_ULPS if layer_index in posed else 0
+                    bitwise, distance = self._gradient_distance(reference, got)
+                    self.assertLessEqual(
+                        distance,
+                        max_ulps,
+                        msg=f"{name}: {distance:.1f} ULP of the largest magnitude from the historical step",
+                    )
+                    if bitwise:
+                        nb_bitwise += 1
+                    elif distance == 0:
+                        nb_sign_only += 1
+                    else:
+                        ulps[name] = round(distance, 1)
+                print(
+                    f"[geometry_only {sh_features_dtype}] {len(geometry)} input gradients against the historical "
+                    f"step: {nb_bitwise} bitwise equal, {nb_sign_only} differing only in the sign of zeros; "
+                    f"largest differences in ULP of the tensor's largest magnitude {ulps or 'none'}; lidar "
+                    "geometry outputs bitwise equal"
+                )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "the collector kernels need a CUDA device")
+    def test_geometry_only_lidar_only_graph_leaves_appearance_without_grad(self):
+        """Alone in its graph, the geometry-only collect gives the geometry inputs (with the track poses
+        and deformations) the full collect's gradients, bit for bit on the static layers and within
+        _POSED_LAYER_GRAD_MAX_ULPS on the pose-composed ones, and takes no appearance input."""
+        layers_config = self._parity_layers_config("fp16")
+        posed = self._posed_layer_indices(layers_config)
+        collector = CreateGaussianParameterCollector(layers_config)
+        appearance = ("camera_extra_signal", "features_albedo", "features_specular", "u")
+        grads: dict[bool, list[dict[str, torch.Tensor | None]]] = {}
+        for geometry_only in (False, True):
+            leaves = self._parity_leaves(layers_config, seed=99)
+            lidar = collector.collect(self._parity_layers_data(layers_config, leaves), geometry_only=geometry_only)
+            (lidar.positions.sum() + lidar.rotations.sum() + lidar.scales.sum() + lidar.densities.sum()).backward()
+            torch.cuda.synchronize()
+            grads[geometry_only] = [
+                {name: tensor.grad for name, tensor in leaf.items() if tensor.requires_grad} for leaf in leaves
+            ]
+        ulps: dict[str, float] = {}
+        for layer_index, (historical, geometry) in enumerate(zip(grads[False], grads[True], strict=True)):
+            for name, reference in historical.items():
+                got = geometry[name]
+                label = f"layer{layer_index}.{name}"
+                assert reference is not None, label
+                if name in appearance:
+                    self.assertTrue(bool((reference == 0).all()), msg=label)
+                    self.assertIsNone(got, msg=label)
+                else:
+                    assert got is not None, label
+                    max_ulps = self._POSED_LAYER_GRAD_MAX_ULPS if layer_index in posed else 0
+                    bitwise, distance = self._gradient_distance(reference, got)
+                    self.assertLessEqual(
+                        distance,
+                        max_ulps,
+                        msg=f"{label}: {distance:.1f} ULP of the largest magnitude from the full collect",
+                    )
+                    if not bitwise:
+                        ulps[label] = round(distance, 1)
+        print(
+            "[geometry_only lidar-only graph] gradients not bitwise, with their largest difference in ULP of the "
+            f"tensor's largest magnitude: {ulps or 'none'}"
+        )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "the collector kernels need a CUDA device")
+    def test_geometry_only_argument_checks(self):
+        layers_config = self._parity_layers_config("fp32")
+        collector = CreateGaussianParameterCollector(layers_config)
+        leaves = self._parity_leaves(layers_config, seed=5)
+        with self.assertRaises(TypeError):
+            collector.collect(self._parity_layers_data(layers_config, leaves), geometry_only=cast(bool, 1))
+        with torch.no_grad():
+            full = collector.collect(self._parity_layers_data(layers_config, leaves))
+            with self.assertRaisesRegex(ValueError, "caller-owned destination"):
+                collector.collect(self._parity_layers_data(layers_config, leaves), out=full, geometry_only=True)
+            nb_rows = sum(self._parity_test_rows(i) for i in range(len(layers_config.layers)))
+            with self.assertRaisesRegex(ValueError, "takes no segments plan"):
+                collector.collect(
+                    self._parity_layers_data(layers_config, leaves),
+                    segments=[
+                        whole_layer_segments(self._parity_test_rows(i)) for i in range(len(layers_config.layers))
+                    ],
+                    geometry_only=True,
+                )
+            self.assertEqual(full.positions.shape[0], nb_rows)
 
     def test_performance(self):
         layers_nb_gaussians = [303609, 57965, 102079]

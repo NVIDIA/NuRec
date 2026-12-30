@@ -35,6 +35,7 @@ from nurec.config.trainer import TrainerConfig
 from nurec.models.background_sampling import (
     cubemap_coverage_seamless,
     pad_cubemap_for_seamless_sampling,
+    sample_camera_env_map,
     sample_cubemap_seamless,
     seamless_face_coordinate_scale,
 )
@@ -43,7 +44,7 @@ from nurec.models.nn_extensions import module_call_type
 from nurec.models.utils import eval_tcnn_network, get_activation
 from nurec.utils.cuda_rng import get_cuda_generator
 from nurec.utils.geometry import cartesian_to_spherical
-from nurec.utils.misc import linear_to_srgb, srgb_to_linear, unpack_optional
+from nurec.utils.misc import get_world_size, linear_to_srgb, srgb_to_linear, unpack_optional
 from nurec.utils.tcnn_allocator import use_torch_allocator_for_tcnn
 from nurec.utils.trainer import adjust_step_for_world_size
 from nurec.utils.types import ExtraSignal, GaussiansCompositeReturn, GaussiansRenderReturn
@@ -295,6 +296,19 @@ class SkyEnvMapBackground(BaseBackground, GsplatEnvMapBackground):  # type: igno
         self._track_texture_grads(background, rays_d, rendered.opacity, mask, is_training)
         self._store_composite(rendered, rgb, background)
 
+    def forward_camera_rays(
+        self, directions: torch.Tensor, rotations: torch.Tensor, results: GaussiansCompositeReturn
+    ) -> None:
+        """Composite the sky from one camera-local direction grid and per-view rotations.
+
+        Call with gradients disabled. Rotations are unit (x, y, z, w) camera-to-NuRec quaternions.
+        """
+        cubemap = self.envmap_type is EnvMapType.CUBEMAP
+        textures = self._padded_textures() if cubemap else self.textures
+        scale = seamless_face_coordinate_scale(self.height) if cubemap else 1.0
+        raw_rgb = sample_camera_env_map(textures, directions, rotations, cubemap=cubemap, face_coordinate_scale=scale)
+        self.combine_rgb_colors(results, self.activation(raw_rgb))
+
     def _track_texture_grads(
         self,
         raw_rgb: torch.Tensor,
@@ -315,9 +329,9 @@ class SkyEnvMapBackground(BaseBackground, GsplatEnvMapBackground):  # type: igno
         only counters that advance identically on every rank, so all ranks enter the
         ``all_reduce`` on the same steps.
         """
-        # ``raw_rgb`` can still require gradients through trainable rays when the texture is
-        # frozen, so check the texture explicitly before either tracking path.
-        if not (is_training and self.textures.requires_grad and raw_rgb.requires_grad):
+        # An empty cubemap view can retain requires_grad under no_grad. Trainable rays
+        # can also give raw_rgb gradients when the texture is frozen.
+        if not (is_training and torch.is_grad_enabled() and self.textures.requires_grad and raw_rgb.requires_grad):
             return
         warmed_up = self.n_grad_updates >= self.min_grad_updates
         due = self.n_grad_updates % self.grad_track_interval == 0
@@ -336,15 +350,27 @@ class SkyEnvMapBackground(BaseBackground, GsplatEnvMapBackground):  # type: igno
                     grad_outputs = weights[:, None].expand_as(raw_rgb)
                     texture_grad = torch.autograd.grad(raw_rgb, self.textures, grad_outputs, retain_graph=True)[0]
                     coverage = texture_grad.squeeze(0).mean(dim=-1)
-            if (
-                torch.distributed.is_available()
-                and torch.distributed.is_initialized()
-                and torch.distributed.get_world_size() > 1
-            ):
-                coverage.div_(torch.distributed.get_world_size())
+            world_size = get_world_size()
+            if world_size > 1:
+                coverage.div_(world_size)
                 torch.distributed.all_reduce(coverage, op=torch.distributed.ReduceOp.SUM)
             torch.maximum(coverage, self.texture_grads, out=self.texture_grads)
         self.n_grad_updates += 1
+
+    def participate_in_empty_training_gradient_tracking(self) -> None:
+        """Join sky-coverage tracking with a zero local contribution.
+
+        Camera and LiDAR samples can be distributed unevenly across ranks.
+        Empty sampling follows the same tracking cadence and full per-texel
+        coverage layout as a rendered camera, so every rank participates in
+        the WORLD collective and advances ``n_grad_updates`` together.
+        """
+        if not torch.is_grad_enabled() or get_world_size() == 1:
+            return
+        empty_rays_d = self.textures.new_empty((0, 3))
+        empty_raw_rgb = self._sample_raw(empty_rays_d)
+        empty_opacity = self.textures.new_empty((0,))
+        self._track_texture_grads(empty_raw_rgb, empty_rays_d, empty_opacity, None, is_training=True)
 
     def sample(self, rays_d: torch.Tensor) -> torch.Tensor:
         """Return background RGB ``[N, 3]`` for OpenGL-frame ray directions ``[N, 3]``.

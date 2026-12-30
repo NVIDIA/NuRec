@@ -36,3 +36,7 @@ scheduler_warmup_steps: 500
 scheduler_start_factor: 0.01
 scheduler_decay_max_steps: 30000
 scheduler_final_factor: 0.01
+
+# One-shot temporal filter of the per-frame exposure and colour parameters (PPISPTemporalFilterConfig in
+# nurec/config/model.py): null never filters.
+temporal_filter: null

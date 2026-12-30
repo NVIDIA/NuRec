@@ -113,6 +113,7 @@ class MockBaseGaussianModel:
         self.config.particle.extra_signal_dim = extra_signal_dim
         self.config.particle.camera_extra_signal_dim = camera_extra_signal_dim
         self.config.particle.lidar_extra_signal_dim = lidar_extra_signal_dim
+        self.config.particle.lidar_extra_signal_sph_degree = 0
         self.config.rotation_activation = "normalize"
         self.config.scale_activation = "exp"
         self.config.density_activation = "sigmoid"
@@ -411,6 +412,31 @@ class TestLidarSHExport(unittest.TestCase):
         np.testing.assert_allclose(attributes.lidar_intensity, expected[:, :1])
         np.testing.assert_allclose(attributes.lidar_raydrop_logits, expected[:, 1:])
         torch.testing.assert_close(model.lidar_extra_signal, coefficients.reshape(2, -1))
+
+    def test_collector_accepts_sh_expanded_lidar_signals(self):
+        model = MockSHGaussianModel(
+            n_gaussians=2,
+            lidar_extra_signal_dim=3,
+            lidar_extra_signal_names={"intensity": (0, 1), "raydrop": (1, 2)},
+        )
+        # Degree 1, as in the test above, so the collector reuses its compiled kernel instead of compiling another.
+        model.config.particle.lidar_extra_signal_sph_degree = 1
+        accessor = GaussianExportAccessor(model)
+        self.assertEqual(accessor.collector.layers_config.lidar_extra_signal_dim, 3 * 4)
+        layer_data = collect.LayerDataSH(
+            positions=torch.zeros(2, 3),
+            rotations=torch.zeros(2, 4),
+            scales=torch.zeros(2, 3),
+            densities=torch.zeros(2, 1),
+            extra_signal=torch.zeros(2, 0),
+            camera_extra_signal=torch.zeros(2, 0),
+            lidar_extra_signal=torch.zeros(2, 3 * 4),
+            features_albedo=torch.zeros(2, model.get_albedo_sh_dim()),
+            features_specular=torch.zeros(2, model.get_specular_sh_dim()),
+            embed_data=None,
+        )
+        # The collector validates the layer data the model hands it before collecting.
+        accessor.collector.layer_handlers[0].validate(None, layer_data)
 
 
 class TestAccessorBasicInfo(unittest.TestCase):

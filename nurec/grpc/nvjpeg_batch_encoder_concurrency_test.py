@@ -21,6 +21,7 @@ from multiprocessing.connection import Connection
 import torch
 
 from nurec.grpc.nvjpeg_batch_encoder import NvjpegBatchEncoder
+from nurec.utils.tests import wait_for_cuda_context
 
 
 def _run_concurrent_encodes(result_tx: Connection) -> None:
@@ -29,6 +30,8 @@ def _run_concurrent_encodes(result_tx: Connection) -> None:
         if not torch.cuda.is_available():
             result_tx.send(("SKIP", "native nvJPEG encoding requires a CUDA GPU"))
             return
+
+        wait_for_cuda_context()
 
         encoder = NvjpegBatchEncoder()
         rows = torch.arange(512, dtype=torch.int16, device="cuda")[:, None, None]

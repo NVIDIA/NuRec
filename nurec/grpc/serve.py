@@ -19,7 +19,7 @@ import uuid
 
 from collections import OrderedDict
 from concurrent import futures
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from pathlib import Path
 from typing import Any, Callable, Dict, Generator, List, NoReturn, Optional, Sequence, Tuple
@@ -32,7 +32,9 @@ import torch
 
 from einops import rearrange
 from grpc_health.v1 import health, health_pb2, health_pb2_grpc  # type: ignore
+from gsplat.sensors.functional import camera_rays_to_world_rays_batch, generate_image_points
 from PIL import Image
+from pydantic import ValidationError
 
 import ncore.data
 import ncore.impl.common.transformations as ncore_transformations
@@ -53,7 +55,7 @@ from nurec.asset_edits.runtime import (
     load_schedule_from_path,
     validate_aspect_gain,
 )
-from nurec.config.model import RendererBackend
+from nurec.config.model import CameraTilingMode, RendererBackend
 from nurec.config.version import get_version
 from nurec.datasets.summary import DataSourceSummary
 from nurec.datasets.tracks import CuboidTracks, TrackFlags
@@ -139,7 +141,7 @@ from nurec.grpc.scene_cache import SceneCache, SceneCacheLease
 from nurec.grpc.scene_prefetch import SinglePrefetch
 from nurec.grpc.trajectory import QVec, Trajectory
 from nurec.harmonizer.model import HarmonizerModelFactory, HarmonizerSessionClosedError, HarmonizerState
-from nurec.libs.sensors.kernels.cameras import camera_rays_to_world_rays_batch, generate_image_points
+from nurec.libs.cuda_ipc_transport.batch import IpcBatch, IpcSlot
 from nurec.libs.vren.interface import image_points_to_world_rays_shutter_pose
 from nurec.lidar.firing_patterns.io import load_firing_patterns
 from nurec.lidar.firing_patterns.templates import LidarFiringPatternTemplate, LidarFiringPatternTemplateSet
@@ -156,13 +158,12 @@ from nurec.render import (
     RenderableModel,
     frame_transform_poses,
     overlay_bounding_boxes,
-    transform_intrinsics_to_resolution,
 )
 from nurec.render.actors import ActorTracks
 from nurec.render.render import CpuPreparationUnsupportedError
 from nurec.utils.batch import FrameMeta, RenderingData
 from nurec.utils.cli import SettingsCollector
-from nurec.utils.image_resolution import ImageResolutionTransform
+from nurec.utils.image_resolution import CropAnchor, ImageResolutionTransform
 from nurec.utils.lidar_model import LidarModelBundle
 from nurec.utils.metrics import MetricsCollector, create_metric_sample
 from nurec.utils.misc import unpack_optional
@@ -182,6 +183,12 @@ from nurec.utils.visualize import (
 
 
 log = logging.getLogger("nurec.grpc.serve")
+
+_CROP_ANCHORS: dict[int, CropAnchor] = {
+    sensorsim_types.RESOLUTION_FIT_CROP_CENTER: "center",
+    sensorsim_types.RESOLUTION_FIT_CROP_START: "start",
+    sensorsim_types.RESOLUTION_FIT_CROP_END: "end",
+}
 
 # Service name before the proto package became nurec.grpc.protos in 26.10. The messages are wire-compatible, so clients
 # built from earlier protos (e.g. released AlpaSim) are served by the same handlers under this name.
@@ -318,9 +325,68 @@ def collect_cuda_worker_diagnostics() -> dict[str, str]:
     return diagnostics
 
 
+def _render_request_has_actor_snapshot(
+    request: RGBRenderRequest | CameraRenderRequest | LidarRenderRequest,
+) -> bool:
+    """Distinguish a complete empty snapshot from an omitted/default request."""
+    explicit_marker = request.HasField("actor_snapshot_present")
+    if explicit_marker and not request.actor_snapshot_present and request.dynamic_objects:
+        raise ValueError("actor_snapshot_present=false cannot accompany dynamic_objects")
+    has_snapshot = request.actor_snapshot_present if explicit_marker else bool(request.dynamic_objects)
+    if request.HasField("actor_snapshot_scope") and not has_snapshot:
+        raise ValueError("actor_snapshot_scope requires an actor snapshot")
+    return has_snapshot
+
+
+ACTOR_SNAPSHOT_APPLIED_VERSION = "owned-candidates-v1"
+
+
+def _actor_snapshot_applied_version(
+    request: RGBRenderRequest | CameraRenderRequest | LidarRenderRequest,
+    snapshot: Optional[ActorsSnapshot],
+) -> str:
+    """Receipt for an explicit or scoped snapshot resolved by the selected backend."""
+    if snapshot is not None and (request.actor_snapshot_present or request.HasField("actor_snapshot_scope")):
+        return ACTOR_SNAPSHOT_APPLIED_VERSION
+    return ""
+
+
 def actors_snapshot_from_render_request(
     request: RGBRenderRequest | CameraRenderRequest | LidarRenderRequest,
-) -> ActorsSnapshot:
+    owner_track_ids: Optional[set[str]] = None,
+) -> Optional[ActorsSnapshot]:
+    """Parse request poses and any wire scope; backend resolves unscoped explicit snapshots."""
+    if not _render_request_has_actor_snapshot(request):
+        return None
+
+    scope: Optional[List[str]] = None
+    if request.HasField("actor_snapshot_scope"):
+
+        def normalized_ids(values, field_name: str) -> list[str]:
+            result: list[str] = []
+            seen: set[str] = set()
+            for raw_id in values:
+                track_id = DataSourceSummary._clean_track_id_str(raw_id)
+                if not track_id or track_id in seen:
+                    raise ValueError(
+                        f"actor_snapshot_scope.{field_name} has empty or duplicate normalized ID {track_id!r}"
+                    )
+                seen.add(track_id)
+                result.append(track_id)
+            return result
+
+        candidates = normalized_ids(request.actor_snapshot_scope.track_ids, "track_ids")
+        required = normalized_ids(request.actor_snapshot_scope.required_track_ids, "required_track_ids")
+        missing_candidates = sorted(set(required) - set(candidates))
+        if missing_candidates:
+            raise ValueError(f"actor_snapshot_scope required IDs are not candidates: {missing_candidates}")
+        if owner_track_ids is None:
+            raise ValueError("actor_snapshot_scope requires the active model's owner track IDs")
+        missing_required = sorted(set(required) - owner_track_ids)
+        if missing_required:
+            raise ValueError(f"actor_snapshot_scope required track IDs absent from the model: {missing_required}")
+        scope = [track_id for track_id in candidates if track_id in owner_track_ids]
+
     raw_track_ids: dict[str, str] = {}
     track_poses = []
 
@@ -350,9 +416,11 @@ def actors_snapshot_from_render_request(
         )
 
     if not raw_track_ids:
-        return ActorsSnapshot.empty()
+        return ActorsSnapshot.empty(scope_actor_ids=scope)
 
-    return ActorsSnapshot(actor_ids=list(raw_track_ids), actor_poses=torch.stack(track_poses, dim=0))
+    return ActorsSnapshot(
+        actor_ids=list(raw_track_ids), actor_poses=torch.stack(track_poses, dim=0), scope_actor_ids=scope
+    )
 
 
 def _dynamic_actor_state_map(request: CameraRenderRequest) -> Optional[Dict[str, tuple[bytes, Optional[bytes]]]]:
@@ -372,6 +440,7 @@ def _dynamic_actor_state_map(request: CameraRenderRequest) -> Optional[Dict[str,
 
 class _CameraBatchDispatch(Enum):
     NATIVE_BATCHED_RAYS = "native/batched_rays"
+    NATIVE_TILE_LOCAL_RAYS = "native/tile_local_rays"
     NATIVE_PER_CAMERA_RAYS = "native/per_camera_rays"
     SEQUENTIAL_HINT_DISABLED = "sequential/hint_disabled"
     SEQUENTIAL_RENDERER_UNSUPPORTED = "sequential/renderer_unsupported"
@@ -379,6 +448,7 @@ class _CameraBatchDispatch(Enum):
     SEQUENTIAL_SCENE_MISMATCH = "sequential/scene_mismatch"
     SEQUENTIAL_FRAME_INTERVAL_MISMATCH = "sequential/frame_interval_mismatch"
     SEQUENTIAL_INTRINSICS_MISMATCH = "sequential/intrinsics_mismatch"
+    SEQUENTIAL_RESOLUTION_MISMATCH = "sequential/resolution_mismatch"
     SEQUENTIAL_ACTOR_OVERRIDES_MISMATCH = "sequential/actor_overrides_mismatch"
     SEQUENTIAL_ACTOR_EDITING_DISABLED = "sequential/actor_editing_disabled"
     SEQUENTIAL_ROLLING_ACTORS = "sequential/rolling_shutter_actor_state"
@@ -393,7 +463,19 @@ def _camera_batch_incompatibility(
     if len(requests) < 2:
         return _CameraBatchDispatch.SEQUENTIAL_SINGLE_ITEM
     first = requests[0]
+    first_has_snapshot = _render_request_has_actor_snapshot(first)
+    first_scope = (
+        frozenset(DataSourceSummary._clean_track_id_str(t) for t in first.actor_snapshot_scope.track_ids)
+        if first.HasField("actor_snapshot_scope")
+        else None
+    )
     first_actor_state = _dynamic_actor_state_map(first)
+    if first_has_snapshot and first.HasField("actor_snapshot_scope"):
+        first_scope_required = frozenset(
+            DataSourceSummary._clean_track_id_str(t) for t in first.actor_snapshot_scope.required_track_ids
+        )
+    else:
+        first_scope_required = None
     if first_actor_state is None or not set(first_actor_state).issubset(dynamic_actor_ids):
         return _CameraBatchDispatch.SEQUENTIAL_ACTOR_OVERRIDES_MISMATCH
     intrinsics = first.camera_intrinsics.SerializeToString(deterministic=True)
@@ -404,7 +486,32 @@ def _camera_batch_incompatibility(
             return _CameraBatchDispatch.SEQUENTIAL_FRAME_INTERVAL_MISMATCH
         if request.camera_intrinsics.SerializeToString(deterministic=True) != intrinsics:
             return _CameraBatchDispatch.SEQUENTIAL_INTRINSICS_MISMATCH
+        if _render_request_has_actor_snapshot(request) != first_has_snapshot:
+            return _CameraBatchDispatch.SEQUENTIAL_ACTOR_OVERRIDES_MISMATCH
+        scope = (
+            frozenset(DataSourceSummary._clean_track_id_str(t) for t in request.actor_snapshot_scope.track_ids)
+            if request.HasField("actor_snapshot_scope")
+            else None
+        )
+        if scope != first_scope:
+            return _CameraBatchDispatch.SEQUENTIAL_ACTOR_OVERRIDES_MISMATCH
+        if scope is None and request.actor_snapshot_present != first.actor_snapshot_present:
+            # An unscoped explicit snapshot controls every owner, unlike a legacy edit.
+            return _CameraBatchDispatch.SEQUENTIAL_ACTOR_OVERRIDES_MISMATCH
+        if (request.resolution_h, request.resolution_w, request.resolution_fit) != (
+            first.resolution_h,
+            first.resolution_w,
+            first.resolution_fit,
+        ):
+            return _CameraBatchDispatch.SEQUENTIAL_RESOLUTION_MISMATCH
         if _dynamic_actor_state_map(request) != first_actor_state:
+            return _CameraBatchDispatch.SEQUENTIAL_ACTOR_OVERRIDES_MISMATCH
+        required = (
+            frozenset(DataSourceSummary._clean_track_id_str(t) for t in request.actor_snapshot_scope.required_track_ids)
+            if request.HasField("actor_snapshot_scope")
+            else None
+        )
+        if required != first_scope_required:
             return _CameraBatchDispatch.SEQUENTIAL_ACTOR_OVERRIDES_MISMATCH
     return None
 
@@ -447,6 +554,12 @@ def actor_tracks_from_grpc(grpc_tracks: List[sensorsim_types.DynamicObjectTrack]
         interpolator_list.append(interpolator)
 
     return ActorTracks(_cuboid_tracks_list=cuboid_tracks_list, _interpolator_list=interpolator_list)
+
+
+@functools.lru_cache(maxsize=4)
+def _image_points_for_stream(width: int, height: int, stream: torch.cuda.Stream) -> torch.Tensor:
+    """Return the pixel-centre grid for one resolution, shared by every camera rendering on ``stream``."""
+    return generate_image_points((width, height), device=stream.device).flatten(0, 1)
 
 
 def _trajectory_on_nonnegative_timeline(
@@ -514,6 +627,52 @@ def actor_tracks_to_grpc(
     return grpc_objects
 
 
+@functools.lru_cache(maxsize=256)
+def _warn_crop_once(
+    camera_id: str,
+    source: tuple[int, int],
+    requested: tuple[int, int],
+    uncropped: tuple[int, int],
+    anchor: CropAnchor,
+) -> None:
+    log.warning(
+        f"RESOLUTION_FIT_CROP_{anchor.upper()}: cropping camera {camera_id} ({source[0]}x{source[1]}) from "
+        f"{uncropped[0]}x{uncropped[1]} to the requested {requested[0]}x{requested[1]}; request "
+        f"{uncropped[0]}x{uncropped[1]} to keep the native aspect ratio without cropping; anchor={anchor}"
+    )
+
+
+@functools.lru_cache(maxsize=256)
+def _info_fit_mismatch_once(
+    camera_id: str,
+    source: tuple[int, int],
+    requested: tuple[int, int],
+    output: tuple[int, int],
+) -> None:
+    log.info(
+        f"camera {camera_id} ({source[0]}x{source[1]}): asked {requested[0]}x{requested[1]}, "
+        f"rendering {output[0]}x{output[1]} (RESOLUTION_FIT_KEEP_ASPECT_RATIO); "
+        f"use RESOLUTION_FIT_CROP_* for exactly {requested[0]}x{requested[1]}"
+    )
+
+
+@functools.lru_cache(maxsize=256)
+def _warn_ipc_crop_once(camera_id: str, requested: tuple[int, int], rendered: tuple[int, int]) -> None:
+    log.warning(
+        f"CUDA IPC camera batch: camera {camera_id} rendered {rendered[0]}x{rendered[1]} for a "
+        f"{requested[0]}x{requested[1]} request; dropping the extra row or column. "
+        "Use RESOLUTION_FIT_CROP_* to choose what is cropped"
+    )
+
+
+def _ipc_frame_fits(mgr, session_id: str, height: int, width: int) -> bool:
+    try:
+        mgr.require_fit(session_id, height, width)
+    except ValueError:
+        return False
+    return True
+
+
 @dataclass
 class TorchCamera:
     """Camera state whose mutable caches are protected by exclusive backend checkout."""
@@ -524,12 +683,13 @@ class TorchCamera:
     time_range_us: HalfClosedInterval
     world_to_nurec: FrameConversion
     T_camera_rig: torch.Tensor
-    _render_cache: Optional[Tuple[Tuple[int, int], ncore.data.ConcreteCameraModelParametersUnion]] = field(
+    _render_cache: Optional[Tuple[Tuple[int, int, int], ncore.data.ConcreteCameraModelParametersUnion]] = field(
         default=None, init=False, repr=False
     )
     _camera_rays: Optional[Tuple[ncore.data.ConcreteCameraModelParametersUnion, torch.device, torch.Tensor]] = field(
         default=None, init=False, repr=False
     )
+    _local_ray_grid: torch.Tensor | None = field(default=None, init=False, repr=False)
 
     def __repr__(self):
         return (
@@ -541,8 +701,17 @@ class TorchCamera:
     def _pose_range(self, request: RGBRenderRequest | CameraRenderRequest) -> PoseRange:
         start_timestamp_us = request.frame_start_us
         end_timestamp_us = request.frame_end_us
-        start_pose = grpc_pose_to_tquat(request.sensor_pose.start_pose)
-        end_pose = grpc_pose_to_tquat(request.sensor_pose.end_pose)
+        start_pose = grpc_pose_to_tquat(request.sensor_pose.start_pose, normalize_rotation=True)
+        end = request.sensor_pose.end_pose
+        if self.camera_model_parameters.shutter_type == ncore.data.ShutterType.GLOBAL:
+            if not request.sensor_pose.HasField("end_pose"):
+                end_pose = start_pose
+            elif not any((end.quat.x, end.quat.y, end.quat.z, end.quat.w)):
+                end_pose = torch.cat((grpc_pose_to_tquat(end)[:3], start_pose[3:]))
+            else:
+                end_pose = grpc_pose_to_tquat(end, normalize_rotation=True)
+        else:
+            end_pose = grpc_pose_to_tquat(end, normalize_rotation=True)
 
         request_interval = HalfClosedInterval(start_timestamp_us, end_timestamp_us)
 
@@ -558,23 +727,46 @@ class TorchCamera:
             )
         return PoseRange(start_pose, end_pose, start_timestamp_us, end_timestamp_us)
 
+    def image_transform(self, resolution_w: int, resolution_h: int, resolution_fit: int) -> ImageResolutionTransform:
+        source_width, source_height = self.camera_model_parameters.resolution.tolist()
+        source_resolution = (int(source_width), int(source_height))
+        requested_resolution = (resolution_w, resolution_h)
+        image_transform = ImageResolutionTransform.fit_keep_aspect_ratio(source_resolution, requested_resolution)
+        if resolution_fit == sensorsim_types.RESOLUTION_FIT_KEEP_ASPECT_RATIO:
+            if resolution_w and resolution_h and image_transform.output_resolution != requested_resolution:
+                _info_fit_mismatch_once(
+                    self.logical_camera_id,
+                    source_resolution,
+                    requested_resolution,
+                    image_transform.output_resolution,
+                )
+            return image_transform
+        try:
+            anchor = _CROP_ANCHORS[resolution_fit]
+        except KeyError as exc:
+            raise ValueError(f"Unknown resolution_fit value: {resolution_fit}") from exc
+        if resolution_w and resolution_h and image_transform.output_resolution != requested_resolution:
+            _warn_crop_once(
+                self.logical_camera_id,
+                source_resolution,
+                requested_resolution,
+                image_transform.output_resolution,
+                anchor,
+            )
+            return ImageResolutionTransform.cover_and_crop(source_resolution, requested_resolution, anchor)
+        return image_transform
+
     def _camera_parameters(
         self, request: RGBRenderRequest | CameraRenderRequest
     ) -> ncore.data.ConcreteCameraModelParametersUnion:
-        resolution_hw = (request.resolution_h, request.resolution_w)
-        if self._render_cache is not None and self._render_cache[0] == resolution_hw:
+        cache_key = (request.resolution_h, request.resolution_w, request.resolution_fit)
+        if self._render_cache is not None and self._render_cache[0] == cache_key:
             return self._render_cache[1]
-        req_resolution_h, req_resolution_w = resolution_hw
-        source_width, source_height = self.camera_model_parameters.resolution.tolist()
-        source_resolution = (int(source_width), int(source_height))
-        image_transform = ImageResolutionTransform.fit_keep_aspect_ratio(
-            source_resolution,
-            (req_resolution_w, req_resolution_h),
-        )
+        image_transform = self.image_transform(request.resolution_w, request.resolution_h, request.resolution_fit)
 
         with ScopedTimer("camera_model_parameters.transform"):
             camera_params = image_transform.apply_to_camera_parameters(self.camera_model_parameters)
-        self._render_cache = resolution_hw, camera_params
+        self._render_cache = cache_key, camera_params
         return camera_params
 
     @ScopedTimer()
@@ -587,7 +779,13 @@ class TorchCamera:
             camera_to_world=camera_to_world,
             world_to_nurec=self.world_to_nurec,
             unique_sensor_idx=self.unique_sensor_idx,
+            image_points=self._get_image_points(camera_params),
         )
+
+    @staticmethod
+    def _get_image_points(camera_params: ncore.data.ConcreteCameraModelParametersUnion) -> torch.Tensor:
+        width, height = camera_params.resolution.tolist()
+        return _image_points_for_stream(width, height, torch.cuda.current_stream())
 
     def _get_camera_rays(
         self,
@@ -598,7 +796,7 @@ class TorchCamera:
             return self._camera_rays[2]
 
         width, height = camera_params.resolution.tolist()
-        image_points = generate_image_points((width, height), device=device)
+        image_points = generate_image_points((width, height), device=device).flatten(0, 1)
         # Identity poses produce camera-local directions. Every ray starts at the
         # camera origin; build_ray_batch rotates and translates them per view.
         poses = torch.tensor(
@@ -614,6 +812,7 @@ class TorchCamera:
         )
         rays = world_rays.world_rays[:, 3:].contiguous()
         self._camera_rays = camera_params, device, rays
+        self._local_ray_grid = None
         return rays
 
     @ScopedTimer()
@@ -621,8 +820,10 @@ class TorchCamera:
         self,
         requests: List[CameraRenderRequest],
         device: torch.device,
+        *,
+        tile_local_rays: bool = False,
     ) -> tuple[RenderingData, List[FrameMeta]]:
-        """Build global-shutter camera rays in NRE coordinates.
+        """Build global-shutter camera rays in NuRec or camera coordinates.
 
         Use each view's start pose and timestamp. Retain both endpoint poses and
         timestamps in the returned rendering data.
@@ -631,6 +832,8 @@ class TorchCamera:
             requests: Nonempty requests for this camera's intrinsics, sharing an
                 output resolution and nonempty ``[start, end)`` interval.
             device: CUDA device for ray, pose, and timestamp tensors.
+            tile_local_rays: Return one cached camera-local grid for all views
+                instead of per-view world rays.
 
         Returns:
             Rendering data and frame metadata in request order, including CPU
@@ -645,9 +848,12 @@ class TorchCamera:
         if not requests:
             raise ValueError("Camera batch must not be empty")
         first = requests[0]
-        resolution = (first.resolution_h, first.resolution_w)
-        if any((request.resolution_h, request.resolution_w) != resolution for request in requests[1:]):
-            raise ValueError("Camera batch requests must share one output resolution")
+        resolution = (first.resolution_h, first.resolution_w, first.resolution_fit)
+        if any(
+            (request.resolution_h, request.resolution_w, request.resolution_fit) != resolution
+            for request in requests[1:]
+        ):
+            raise ValueError("Camera batch requests must share one output resolution and resolution_fit")
         interval = (first.frame_start_us, first.frame_end_us)
         if any((request.frame_start_us, request.frame_end_us) != interval for request in requests[1:]):
             raise ValueError("Camera batch requests must share one frame interval")
@@ -667,11 +873,19 @@ class TorchCamera:
 
         width, height = camera_params.resolution.tolist()
         camera_rays = self._get_camera_rays(camera_params, device)
-        world_rays = camera_rays_to_world_rays_batch(
-            camera_rays,
-            poses[:, 0, :3].contiguous(),
-            poses[:, 0, 3:].contiguous(),
-        ).reshape(len(requests), height, width, 6)
+        if tile_local_rays:
+            if self._local_ray_grid is None:
+                self._local_ray_grid = torch.cat((torch.zeros_like(camera_rays), camera_rays), dim=-1).reshape(
+                    1, height, width, 6
+                )
+            rays = self._local_ray_grid.expand(len(requests), -1, -1, -1)
+        else:
+            with torch.no_grad():
+                rays = camera_rays_to_world_rays_batch(
+                    camera_rays,
+                    poses[:, 0, :3].contiguous(),
+                    poses[:, 0, 3:].roll(1, dims=-1),  # XYZW to WXYZ
+                ).reshape(len(requests), height, width, 6)
         timestamps_cpu = torch.tensor(
             [[pose.start_timestamp_us, pose.end_timestamp_us] for pose in pose_ranges],
             dtype=torch.int64,
@@ -679,7 +893,8 @@ class TorchCamera:
         timestamps = timestamps_cpu.to(device=device, non_blocking=True)
         ray_timestamps = timestamps[:, :1, None, None].expand(-1, height, width, -1)
         rendering_data = RenderingData(
-            rays=world_rays,
+            rays=rays,
+            rays_in_camera_space=tile_local_rays,
             sensor_model_parameters=[camera_params] * len(requests),
             poses_tquat_startend=poses,
             timestamps_startend_us=timestamps,
@@ -948,11 +1163,23 @@ def _classify_ipc_runtime_error(exc: RuntimeError) -> Optional[grpc.StatusCode]:
         return grpc.StatusCode.INVALID_ARGUMENT
     if message.startswith("session not found"):
         return grpc.StatusCode.NOT_FOUND
-    if message.startswith(("no free CUDA IPC buffer available", "render size (", "render output is on CUDA device")):
+    if message.startswith(("no free CUDA IPC buffer available", "render output is on CUDA device")):
         return grpc.StatusCode.FAILED_PRECONDITION
     if message.startswith("insufficient free CUDA IPC buffers"):
         return grpc.StatusCode.RESOURCE_EXHAUSTED
     return None
+
+
+def _ipc_slots(requests: Sequence[RGBRenderRequest | CameraRenderRequest]) -> dict[int, IpcSlot]:
+    """Where the requests delivered over CUDA IPC go, by request index."""
+    return {
+        index: IpcSlot(
+            request.ipc_session_id,
+            request.released_buffer_id if request.HasField("released_buffer_id") else None,
+        )
+        for index, request in enumerate(requests)
+        if request.use_cuda_ipc
+    }
 
 
 def allowed_image_format_values(value: Optional[str]) -> Optional[frozenset[int]]:
@@ -2625,12 +2852,19 @@ class Backend:
         return self.backend_cache_key.scene_key.scene_id
 
     @staticmethod
-    def _config_overrides(artifact: Artifact, renderer: Backend.RendererType) -> tuple[str, ...]:
+    def _config_overrides(
+        artifact: Artifact, renderer: Backend.RendererType, camera_tiling_mode: CameraTilingMode = "plain"
+    ) -> tuple[str, ...]:
         config_overrides: tuple[str, ...] = ()
         if renderer == Backend.RendererType.GSPLAT:
-            config_overrides = ("model.renderer.name=3dgut-gsplat",)
+            config_overrides = (
+                "model.renderer.name=3dgut-gsplat",
+                f"model.renderer.camera_tiling_mode={camera_tiling_mode}",
+            )
 
-        # Keep distance enabled: a cached backend serves both color and distance requests.
+        # These gates say what a cached backend can serve, not what a frame blends: a Gaussian
+        # composite renders only the products a request lists (see
+        # RenderableModel.render_camera_frame_from_ray_bundle).
         config_overrides += ("model.renderer.outputs.camera.enable_distance=True",)
         if artifact.semantic_class_names is not None:
             config_overrides += (
@@ -2647,6 +2881,7 @@ class Backend:
         *,
         backend_cache_key: BackendCacheKey,
         camera_only: bool = False,
+        camera_tiling_mode: CameraTilingMode = "plain",
     ) -> Backend:
         """Load a renderable scene and its calibrated sensor banks from an artifact.
 
@@ -2657,6 +2892,7 @@ class Backend:
                 per-track timestamps during inference.
             backend_cache_key: Exact scene and artifact identity used by the backend cache.
             camera_only: If true, skip lidar setup.
+            camera_tiling_mode: Camera tiling that replaces the artifact's when `renderer` is GSPLAT.
 
         Returns:
             A loaded backend with camera, lidar, and asset banks and the scene time interval.
@@ -2678,6 +2914,7 @@ class Backend:
                 tracks_timestamp_ray_stride,
                 backend_cache_key=backend_cache_key,
                 camera_only=camera_only,
+                camera_tiling_mode=camera_tiling_mode,
             )
 
     @staticmethod
@@ -2688,13 +2925,14 @@ class Backend:
         *,
         backend_cache_key: BackendCacheKey,
         camera_only: bool,
+        camera_tiling_mode: CameraTilingMode,
     ) -> Backend:
         """Build the backend while automatic garbage collection is paused by the caller."""
         try:
             with ScopedTimer("Backend.from_artifact/load_from_artifact"):
                 renderable_model = RenderableModel.load_from_artifact(
                     artifact,
-                    config_overrides=Backend._config_overrides(artifact, renderer),
+                    config_overrides=Backend._config_overrides(artifact, renderer, camera_tiling_mode),
                     tracks_timestamp_ray_stride=tracks_timestamp_ray_stride,
                 )
         except (TypeError, ValueError) as exc:
@@ -2738,10 +2976,12 @@ class Backend:
 
         return backend
 
-    def _validate_dynamic_object_updates_request(self, num_dynamic_objects: int, enable_editing_actors: bool) -> None:
-        """Validate whether dynamic object updates are allowed for the current request."""
-        if num_dynamic_objects == 0:
-            return
+    def _validate_dynamic_object_updates_request(
+        self, request: RGBRenderRequest | CameraRenderRequest | LidarRenderRequest, enable_editing_actors: bool
+    ) -> bool:
+        """Validate a complete actor snapshot, including an explicitly empty one."""
+        if not _render_request_has_actor_snapshot(request):
+            return False
 
         if not enable_editing_actors:
             raise ValueError(
@@ -2751,6 +2991,28 @@ class Backend:
 
         if not self.renderable_model.supports_edit_actors():
             raise ValueError("Got render request with DynamicObject updates but model does not support actor updates")
+        return True
+
+    def _actors_snapshot_for_request(
+        self, request: RGBRenderRequest | CameraRenderRequest | LidarRenderRequest, enable_editing_actors: bool
+    ) -> Optional[ActorsSnapshot]:
+        """Resolve candidates against this backend while the caller holds its render lock."""
+        if not self._validate_dynamic_object_updates_request(request, enable_editing_actors):
+            return None
+        has_scope = request.HasField("actor_snapshot_scope")
+        owner_ids = None
+        if has_scope or request.actor_snapshot_present:
+            try:
+                owner_ids = self.renderable_model.actor_track_ids()
+            except NotImplementedError as exc:
+                raise ModelIncompatibilityError(f"Actor snapshot owner resolution is unsupported: {exc}") from exc
+        snapshot = actors_snapshot_from_render_request(request, owner_ids)
+        if request.actor_snapshot_present and not has_scope:
+            assert snapshot is not None and owner_ids is not None
+            # Legacy None-scope edits retain owners with no matching poses. A full
+            # snapshot explicitly controls every owner of this selected backend.
+            return replace(snapshot, scope_actor_ids=sorted(owner_ids))
+        return snapshot
 
     @staticmethod
     def _stream_on_device(existing: Optional[torch.cuda.Stream], device: torch.device) -> torch.cuda.Stream:
@@ -2856,20 +3118,12 @@ class Backend:
     @ScopedTimer()
     def render_rgb_request(
         self, request: RGBRenderRequest, enable_editing_actors: bool = False
-    ) -> Tuple[torch.Tensor, Tuple[int, int]]:
-        self._validate_dynamic_object_updates_request(
-            num_dynamic_objects=len(request.dynamic_objects),
-            enable_editing_actors=enable_editing_actors,
-        )
+    ) -> Tuple[torch.Tensor, Tuple[int, int], str]:
+        actors_snapshot = self._actors_snapshot_for_request(request, enable_editing_actors)
         self._update_aspect_states(request)
 
         camera = self.camera_bank._get_camera(request.camera_intrinsics)
         ray_bundle = camera.build_ray_bundle(request)
-
-        if enable_editing_actors and self.renderable_model.supports_edit_actors():
-            actors_snapshot = actors_snapshot_from_render_request(request)
-        else:
-            actors_snapshot = None
 
         rendered = self.renderable_model.render_camera_frame_from_ray_bundle(
             ray_bundle,
@@ -2881,7 +3135,7 @@ class Backend:
 
         assert rendered.color_image is not None, "Renderer did not return a color image"
 
-        return rendered.color_image, (h, w)
+        return rendered.color_image, (h, w), _actor_snapshot_applied_version(request, actors_snapshot)
 
     def _get_artifact_actor_tracks(self) -> ActorTracks:
         if self._artifact_actor_tracks is not None:
@@ -2906,21 +3160,13 @@ class Backend:
         self,
         request: CameraRenderRequest,
         enable_editing_actors: bool = False,
-    ) -> Tuple[CameraFrame, Tuple[int, int], Optional[ActorsSnapshot]]:
-        """Render requested products and return a MODEL overlay snapshot captured under the render lock."""
-        self._validate_dynamic_object_updates_request(
-            num_dynamic_objects=len(request.dynamic_objects),
-            enable_editing_actors=enable_editing_actors,
-        )
+    ) -> Tuple[CameraFrame, Tuple[int, int], Optional[ActorsSnapshot], str]:
+        """Return the frame, MODEL overlay snapshot and the receipt captured under the render lock."""
+        actors_snapshot = self._actors_snapshot_for_request(request, enable_editing_actors)
         self._update_aspect_states(request)
 
         camera = self.camera_bank._get_camera(request.camera_intrinsics)
         ray_bundle = camera.build_ray_bundle(request)
-
-        if enable_editing_actors and self.renderable_model.supports_edit_actors():
-            actors_snapshot = actors_snapshot_from_render_request(request)
-        else:
-            actors_snapshot = None
 
         products = list(request.render_products) or [CameraRenderProduct.CAMERA_RENDER_PRODUCT_COLOR]
         render_options = CameraRenderOptions(
@@ -2943,15 +3189,15 @@ class Backend:
             if not self.renderable_model.supports_edit_actors():
                 raise ValueError("OVERLAY_BOUNDING_BOX_SOURCE_MODEL requested but model does not support actor tracks.")
             model_tracks = self.renderable_model.get_actor_tracks()
-            if model_tracks.num_tracks() == 0:
+            if model_tracks.num_tracks() == 0 and (actors_snapshot is None or actors_snapshot.num_actors() > 0):
                 raise ValueError(
                     "Bounding box overlay requested with source OVERLAY_BOUNDING_BOX_SOURCE_MODEL "
                     "but the resolved actor tracks contain no tracks."
                 )
-            if request.dynamic_objects:
-                # The renderer used request-derived poses; use the same so boxes track the rendered
-                # actors. Cuboid dims are not in the request, so look them up from the model tracks.
-                req_snapshot = actors_snapshot_from_render_request(request)
+            if actors_snapshot is not None:
+                # Explicit scopes preserve unlisted tracks outside the scope;
+                # unscoped legacy overlays retain their listed-only behavior.
+                req_snapshot = actors_snapshot
                 known_ids = set(model_tracks.known_track_ids())
                 unknown_ids = [aid for aid in req_snapshot.actor_ids if aid not in known_ids]
                 if unknown_ids:
@@ -2969,17 +3215,28 @@ class Backend:
                         f"{unknown_ids} are not among the model's actor tracks. Known model track ids: "
                         f"[{known_str}]."
                     )
+                actor_ids = list(req_snapshot.actor_ids)
+                pose_parts = [req_snapshot.actor_poses]
+                if req_snapshot.scope_actor_ids is not None:
+                    default_snapshot = model_tracks.get_snapshot_at_frame(request.frame_start_us, request.frame_end_us)
+                    overridden = set(req_snapshot.scope_actor_ids) | set(req_snapshot.actor_ids)
+                    default_indices = [
+                        i for i, track_id in enumerate(default_snapshot.actor_ids) if track_id not in overridden
+                    ]
+                    actor_ids.extend(default_snapshot.actor_ids[i] for i in default_indices)
+                    if default_indices:
+                        pose_parts.append(default_snapshot.actor_poses[default_indices])
                 model_overlay_snapshot = ActorsSnapshot(
-                    actor_ids=req_snapshot.actor_ids,
-                    actor_poses=req_snapshot.actor_poses,
-                    cuboid_dims=model_tracks.get_cuboid_dims(req_snapshot.actor_ids),
+                    actor_ids=actor_ids,
+                    actor_poses=torch.cat(pose_parts, dim=0),
+                    cuboid_dims=model_tracks.get_cuboid_dims(actor_ids),
                 )
             else:
                 model_overlay_snapshot = model_tracks.get_snapshot_at_frame(
                     request.frame_start_us, request.frame_end_us
                 )
 
-        return frame, (h, w), model_overlay_snapshot
+        return frame, (h, w), model_overlay_snapshot, _actor_snapshot_applied_version(request, actors_snapshot)
 
     @with_render_lock()
     @ScopedTimer()
@@ -2987,55 +3244,70 @@ class Backend:
         self,
         requests: List[CameraRenderRequest],
         enable_editing_actors: bool = False,
-    ) -> tuple[Optional[List[CameraFrame]], _CameraBatchDispatch]:
+        *,
+        tile_local_rays: bool = False,
+    ) -> tuple[Optional[List[CameraFrame]], _CameraBatchDispatch, List[str]]:
         """Render compatible camera requests from one collected Gaussian scene.
 
         Args:
-            requests: Camera requests already limited to color-only output and a
-                fixed CUDA IPC layout.
+            requests: Camera requests already limited to color-only output for
+                CUDA IPC delivery.
             enable_editing_actors: Whether request actor overrides may be applied.
+            tile_local_rays: Prefer ray generation inside gsplat raster tiles.
+                Unsupported models retain stored world rays.
 
         Returns:
-            Rendered frames and the batching outcome, or ``None`` and the
-            reason for sequential rendering.
+            Rendered frames, batching outcome and per-request receipts, or ``None``,
+            the reason for sequential rendering and an empty receipt list.
         """
         if not self.renderable_model.supports_shared_camera_batch():
-            return None, _CameraBatchDispatch.SEQUENTIAL_RENDERER_UNSUPPORTED
+            return None, _CameraBatchDispatch.SEQUENTIAL_RENDERER_UNSUPPORTED, []
         dynamic_actor_ids = self.renderable_model.dynamic_actor_ids()
         incompatibility = _camera_batch_incompatibility(requests, dynamic_actor_ids)
         if incompatibility is not None:
-            return None, incompatibility
+            return None, incompatibility, []
         first = requests[0]
-        if first.dynamic_objects and not enable_editing_actors:
-            return None, _CameraBatchDispatch.SEQUENTIAL_ACTOR_EDITING_DISABLED
+        if _render_request_has_actor_snapshot(first) and not enable_editing_actors:
+            return None, _CameraBatchDispatch.SEQUENTIAL_ACTOR_EDITING_DISABLED, []
 
         camera = self.camera_bank._get_camera(first.camera_intrinsics)
         if camera.camera_model_parameters.shutter_type != ncore.data.ShutterType.GLOBAL and dynamic_actor_ids:
-            return None, _CameraBatchDispatch.SEQUENTIAL_ROLLING_ACTORS
+            return None, _CameraBatchDispatch.SEQUENTIAL_ROLLING_ACTORS, []
 
-        self._validate_dynamic_object_updates_request(
-            num_dynamic_objects=len(first.dynamic_objects),
-            enable_editing_actors=enable_editing_actors,
-        )
+        actors_snapshot = self._actors_snapshot_for_request(first, enable_editing_actors)
+        receipts = [_actor_snapshot_applied_version(first, actors_snapshot)]
+        # Every item is validated independently, even if the fast path shares one
+        # collected scene. Equal sets can still hide malformed duplicate raw IDs.
+        for request in requests[1:]:
+            item_snapshot = self._actors_snapshot_for_request(request, enable_editing_actors)
+            receipts.append(_actor_snapshot_applied_version(request, item_snapshot))
         self._update_aspect_states(first)
-        actors_snapshot = (
-            actors_snapshot_from_render_request(first) if enable_editing_actors and first.dynamic_objects else None
-        )
         if camera.camera_model_parameters.shutter_type == ncore.data.ShutterType.GLOBAL:
-            rendering_data, frame_meta = camera.build_ray_batch(requests, self.renderable_model.device)
+            use_local_rays = tile_local_rays and self.renderable_model.supports_tile_local_camera_rays()
+            rendering_data, frame_meta = camera.build_ray_batch(
+                requests, self.renderable_model.device, tile_local_rays=use_local_rays
+            )
             frames = self.renderable_model.render_camera_color_batch(
                 rendering_data,
                 frame_meta,
                 actors_snapshot=actors_snapshot,
             )
-            return frames, _CameraBatchDispatch.NATIVE_BATCHED_RAYS
+            return (
+                frames,
+                (
+                    _CameraBatchDispatch.NATIVE_TILE_LOCAL_RAYS
+                    if use_local_rays
+                    else _CameraBatchDispatch.NATIVE_BATCHED_RAYS
+                ),
+                receipts,
+            )
 
         ray_bundles = [camera.build_ray_bundle(request) for request in requests]
         frames = self.renderable_model.render_camera_color_batch_from_ray_bundles(
             ray_bundles,
             actors_snapshot=actors_snapshot,
         )
-        return frames, _CameraBatchDispatch.NATIVE_PER_CAMERA_RAYS
+        return frames, _CameraBatchDispatch.NATIVE_PER_CAMERA_RAYS, receipts
 
     def get_available_cameras(self) -> AvailableCamerasReturn:
         return AvailableCamerasReturn(available_cameras=list(self.camera_bank.get_available_cameras()))
@@ -3247,10 +3519,7 @@ class Backend:
                 count disagrees with the selected pattern.
         """
 
-        self._validate_dynamic_object_updates_request(
-            num_dynamic_objects=len(request.dynamic_objects),
-            enable_editing_actors=enable_editing_actors,
-        )
+        actors_snapshot = self._actors_snapshot_for_request(request, enable_editing_actors)
         # An empty lidar_id means "the artifact's only lidar"; on a
         # multi-lidar artifact get_lidar rejects the ambiguity.
         lidar_entry = self.lidar_bank.get_entry(getattr(request, "lidar_id", "") or None)
@@ -3282,11 +3551,6 @@ class Backend:
 
         scale = self._validated_lidar_scale()
         self._update_aspect_states(request)
-
-        # Update dynamic tracks
-        actors_snapshot: Optional[ActorsSnapshot] = None
-        if enable_editing_actors and self.renderable_model.supports_edit_actors():
-            actors_snapshot = actors_snapshot_from_render_request(request)
 
         # generate lidar rays from a nominal Lidar model
         with ScopedTimer("LidarRayBundle.build"):
@@ -3380,13 +3644,15 @@ class Backend:
                     f"{firing_pattern_template.n_rays} rays"
                 )
             embedded = firing_pattern_template if request.include_firing_pattern else None
-            return self._lidar_ray_frame_to_grpc(
+            result = self._lidar_ray_frame_to_grpc(
                 ray_frame,
                 return_types=return_types,
                 firing_pattern=embedded,
                 firing_pattern_id=firing_pattern_template.pattern_id(pattern_set.frame_period_us),
                 frame_period_us=pattern_set.frame_period_us,
             )
+            result.actor_snapshot_applied = _actor_snapshot_applied_version(request, actors_snapshot)
+            return result
 
         with ScopedTimer("render_lidar_frame_from_ray_bundle"):
             lidar_frame = self.renderable_model.render_lidar_frame_from_ray_bundle(
@@ -3427,6 +3693,7 @@ class Backend:
             else:
                 log.debug("The model loaded has no intensity prediction")
 
+        final_result.actor_snapshot_applied = _actor_snapshot_applied_version(request, actors_snapshot)
         return final_result
 
     def get_lidar_firing_pattern(self, request: LidarFiringPatternRequest) -> LidarFiringPatternReturn:
@@ -3584,6 +3851,7 @@ class PreparedBackend:
         *,
         backend_cache_key: BackendCacheKey,
         camera_only: bool = False,
+        camera_tiling_mode: CameraTilingMode = "plain",
     ) -> PreparedBackend:
         """Prepare a Gaussian scene on CPU for later CUDA activation.
 
@@ -3604,7 +3872,7 @@ class PreparedBackend:
         """
         renderable_model = RenderableModel.load_from_artifact(
             artifact,
-            config_overrides=Backend._config_overrides(artifact, renderer),
+            config_overrides=Backend._config_overrides(artifact, renderer, camera_tiling_mode),
             tracks_timestamp_ray_stride=tracks_timestamp_ray_stride,
             device="cpu",
         )
@@ -4201,6 +4469,7 @@ class PendingBatchRGBEncode:
     camera_name: str
     image_u8: torch.Tensor
     request: RGBRenderRequest
+    actor_snapshot_applied: str = ""
 
 
 @dataclass
@@ -4210,6 +4479,7 @@ class PendingCameraRenderOutput:
     product: CameraRenderProduct
     semantics_class_mapping: Optional[List[Tuple[int, str, Tuple[int, ...]]]]
     distance_colormap_vmax_m: Optional[float]
+    actor_snapshot_applied: str = ""
 
 
 BATCH_RENDER_REQUEST_CHUNK_SIZE = 16
@@ -4234,6 +4504,7 @@ class SensorSimService(SensorsimServiceServicer):
         *,
         allow_automatic_backend_eviction: bool = True,
         fatal_worker_interceptor: FatalWorkerExceptionInterceptor | None = None,
+        list_egocar_hoods_at_startup: bool = False,
     ) -> None:
         self.server = server
         self.downloader = downloader
@@ -4246,6 +4517,14 @@ class SensorSimService(SensorsimServiceServicer):
         self._tracks_timestamp_ray_stride = tracks_timestamp_ray_stride
         self.version_id = self._create_version_id()
         self.server_config_map = self.build_server_config_map(server_config)
+        # The actual service flag is authoritative even when no config object was supplied
+        # (multiprocess workers), or a caller constructed an inconsistent config.
+        if self.enable_editing_actors:
+            self.server_config_map["actor_snapshot.present"] = "stateless-v1"
+            self.server_config_map["actor_snapshot.scope"] = ACTOR_SNAPSHOT_APPLIED_VERSION
+        else:
+            self.server_config_map.pop("actor_snapshot.present", None)
+            self.server_config_map.pop("actor_snapshot.scope", None)
         # Surface the active ray-stride in the reported config (it is popped before
         # GrpcServerConfig, so it would otherwise be invisible to get_server_config).
         self.server_config_map["tracks_timestamp_ray_stride"] = str(self._tracks_timestamp_ray_stride)
@@ -4255,6 +4534,12 @@ class SensorSimService(SensorsimServiceServicer):
         self.server_config_map["serving.mode"] = "single_process"
         self.server_config_map["cuda_ipc.camera_batch"] = str(_CUDA_IPC_AVAILABLE)
         self.server_config_map["cuda_ipc.event_ordered"] = str(_CUDA_IPC_AVAILABLE)
+        self._gsplat_camera_tiling = server_config.gsplat_camera_tiling if server_config is not None else "plain"
+        self.server_config_map["gsplat.camera_tiling"] = self._gsplat_camera_tiling
+        self._gsplat_tile_local_rays = server_config.gsplat_tile_local_rays if server_config is not None else False
+        self.server_config_map["gsplat.tile_local_rays"] = str(self._gsplat_tile_local_rays)
+        self.server_config_map["cuda_ipc.multi_session_batch"] = str(_CUDA_IPC_AVAILABLE)
+        self.server_config_map["cuda_ipc.fit_within"] = str(_CUDA_IPC_AVAILABLE)
         self.server_config_map["scene_prefetch.enabled"] = "True"
         self.server_config_map["scene_prefetch.blocking_admission"] = str(
             server_config is not None and server_config.max_workers >= 2
@@ -4312,7 +4597,11 @@ class SensorSimService(SensorsimServiceServicer):
             if egocar_hoods_dir
             else EgocarRigBank.empty()
         )
-        log.info(f"Available egocar masks: {self.egocar_rig_bank}.")
+        # The bank is listed in the background, so a large bank does not delay serving, and
+        # get_available_ego_masks, which needs every hood, usually finds the listing done.
+        if list_egocar_hoods_at_startup:
+            self.egocar_rig_bank.start_listing()
+        log.info(f"Egocar masks: {self.egocar_rig_bank}.")
 
         self.nvjpeg_batch_encoder: Any = None
         self.nvjpeg_batch_encoder_lock = threading.Lock()
@@ -4412,6 +4701,8 @@ class SensorSimService(SensorsimServiceServicer):
         # DynamicObject, which is rejected outright without that flag.
         if server_config.enable_editing_actors:
             config_map["asset_edits.aspect_state"] = "stateless-v1"
+            config_map["actor_snapshot.present"] = "stateless-v1"
+            config_map["actor_snapshot.scope"] = ACTOR_SNAPSHOT_APPLIED_VERSION
         return config_map
 
     @ScopedTimer()
@@ -4563,6 +4854,7 @@ class SensorSimService(SensorsimServiceServicer):
 
             try:
                 encoded = self.encode_image(pending_result.image_u8, pending_result.request)
+                encoded.actor_snapshot_applied = pending_result.actor_snapshot_applied
                 results.append(
                     BatchRGBRenderReturnItem(
                         camera_name=pending_result.camera_name,
@@ -4602,6 +4894,7 @@ class SensorSimService(SensorsimServiceServicer):
                 if isinstance(encoded_outcome, Exception):
                     results[result_index] = self._batch_rgb_error_item(pending_jpeg.camera_name, encoded_outcome)
                 else:
+                    encoded_outcome.actor_snapshot_applied = pending_jpeg.actor_snapshot_applied
                     results[result_index] = BatchRGBRenderReturnItem(
                         camera_name=pending_jpeg.camera_name,
                         result=encoded_outcome,
@@ -4721,7 +5014,9 @@ class SensorSimService(SensorsimServiceServicer):
         img_size = (int(raster_f32.shape[0]), int(raster_f32.shape[1]))
         raster_f32 = self._maybe_apply_harmonizer(raster_f32, img_size, request, harmonizer_state, context)
         if (egocar_mask := self.egocar_rig_bank.select_from_request(request)) is not None:
-            raster_f32 = self.egocar_rig_bank.overlay_on_image(egocar_mask, raster_f32)
+            raster_f32 = self.egocar_rig_bank.overlay_on_image(
+                egocar_mask, raster_f32, _CROP_ANCHORS.get(request.resolution_fit)
+            )
         return raster_f32
 
     def _apply_bounding_box_overlay_if_requested(
@@ -4770,11 +5065,7 @@ class SensorSimService(SensorsimServiceServicer):
         if actors_snapshot.cuboid_dims is None:
             return image_u8
         camera = backend.camera_bank._get_camera(request.camera_intrinsics)
-        img_size = (int(image_u8.shape[0]), int(image_u8.shape[1]))
-        cam_params = transform_intrinsics_to_resolution(
-            camera.camera_model_parameters,
-            (int(img_size[1]), int(img_size[0])),
-        )
+        cam_params = camera._camera_parameters(request)
         camera_to_world_tquat = torch.stack(
             [
                 grpc_pose_to_tquat(request.sensor_pose.start_pose),
@@ -4924,7 +5215,7 @@ class SensorSimService(SensorsimServiceServicer):
         if request.insert_ego_mask and not is_color_requested:
             raise ValueError("insert_ego_mask requires CAMERA_RENDER_PRODUCT_COLOR among render_products.")
 
-        frame, _, model_overlay_snapshot = backend.render_camera_request(
+        frame, _, model_overlay_snapshot, actor_snapshot_applied = backend.render_camera_request(
             request, enable_editing_actors=enable_editing_actors
         )
         semantic_colors = backend.source_artifact.semantic_class_colors
@@ -4978,6 +5269,7 @@ class SensorSimService(SensorsimServiceServicer):
                     request=request,
                     product=product,
                     semantics_class_mapping=semantics_mapping,
+                    actor_snapshot_applied=actor_snapshot_applied,
                     distance_colormap_vmax_m=(
                         distance_colormap_vmax_m
                         if product == CameraRenderProduct.CAMERA_RENDER_PRODUCT_DISTANCE_COLORIZED
@@ -5004,17 +5296,22 @@ class SensorSimService(SensorsimServiceServicer):
             # delivery can produce, since the fused pack kernel writes straight from the float32
             # raster with no host-visible image for a second, differently-typed product or an
             # overlay to draw onto.
-            frame, _, _ = backend.render_camera_request(request, enable_editing_actors=enable_editing_actors)
+            frame, _, _, actor_snapshot_applied = backend.render_camera_request(
+                request, enable_editing_actors=enable_editing_actors
+            )
             if frame.color_image is None:
                 raise ValueError("Renderer did not return a color image.")
             raster_f32 = self._apply_color_postprocessing_f32(frame.color_image, request, harmonizer_state, context)
             if request.use_rdma:
-                return CameraRenderReturn(camera_render_outputs=[self._rdma_write_camera_color(raster_f32, request)])
+                return CameraRenderReturn(
+                    camera_render_outputs=[self._rdma_write_camera_color(raster_f32, request)],
+                    actor_snapshot_applied=actor_snapshot_applied,
+                )
             ipc_start = time.perf_counter()
             with _nvtx_range("serve_grpc.render_camera.ipc_write"):
                 output = self._ipc_write_camera_color(raster_f32, request)
             self._metrics_manager.record_ipc_write_time((time.perf_counter() - ipc_start) * 1000.0)
-            return CameraRenderReturn(camera_render_outputs=[output])
+            return CameraRenderReturn(camera_render_outputs=[output], actor_snapshot_applied=actor_snapshot_applied)
 
         pending_outputs = self._prepare_camera_render_outputs_from_request(
             backend,
@@ -5023,7 +5320,10 @@ class SensorSimService(SensorsimServiceServicer):
             harmonizer_state=harmonizer_state,
             context=context,
         )
-        return CameraRenderReturn(camera_render_outputs=self._finish_pending_camera_render_outputs(pending_outputs))
+        return CameraRenderReturn(
+            camera_render_outputs=self._finish_pending_camera_render_outputs(pending_outputs),
+            actor_snapshot_applied=pending_outputs[0].actor_snapshot_applied,
+        )
 
     def set_harmonizer(
         self,
@@ -5367,7 +5667,11 @@ class SensorSimService(SensorsimServiceServicer):
             # preserving the point-cloud default. It also corrects scaled-scene units
             # and tightens request/status validation; see the LiDAR migration guide.
             # Clients need new bindings to use the added per-ray interface.
-            grpc_api_version=grpc_types.VersionId.APIVersion(major=0, minor=1, patch=0),
+            # 0.1.0 -> 0.1.1: CameraRenderRequest/RGBRenderRequest.resolution_fit crop modes.
+            # 0.1.1 -> 0.1.2: CUDA IPC batches may name one session per item, and a session may
+            # opt into FIT_WITHIN to take any frame that fits its buffers. A frame that does not
+            # fit its session is INVALID_ARGUMENT on every path. Additive, wire-compatible.
+            grpc_api_version=grpc_types.VersionId.APIVersion(major=0, minor=1, patch=2),
         )
 
     def get_version(self, request: grpc_types.Empty, context: grpc.ServicerContext) -> grpc_types.VersionId:
@@ -5599,6 +5903,8 @@ class SensorSimService(SensorsimServiceServicer):
         )
         if request.completion_mode not in (ipc_types.COMPLETION_ON_RETURN, ipc_types.EVENT_ORDERED):
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "Unknown CUDA IPC completion mode")
+        if request.fit_policy not in (ipc_types.FIT_EXACT, ipc_types.FIT_WITHIN):
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "Unknown CUDA IPC fit policy")
         event_ordered = request.completion_mode == ipc_types.EVENT_ORDERED
         # Bounds the GPU memory a single co-located client (or several) can pin via this
         # transport. NRE_CUDA_IPC_MAX_SESSIONS alone doesn't do this meaningfully: each session
@@ -5648,6 +5954,7 @@ class SensorSimService(SensorsimServiceServicer):
                 request.requested_height,
                 request.requested_buffer_count,
                 event_ordered=event_ordered,
+                fit_within=request.fit_policy == ipc_types.FIT_WITHIN,
             )
             response = ipc_types.OpenIpcSessionResponse(
                 session_id=session_id,
@@ -5660,6 +5967,7 @@ class SensorSimService(SensorsimServiceServicer):
                 cuda_ipc_ready_event_handles=mgr.ready_event_handles(session_id),
                 linux_boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
                 cuda_runtime_version=mgr.runtime_version,
+                fit_policy=request.fit_policy,
             )
             with self._ipc_mgr_lock:
                 self._ipc_session_bytes[session_id] = requested_bytes
@@ -5726,10 +6034,12 @@ class SensorSimService(SensorsimServiceServicer):
         Return (manager, contiguous raster, height, width).
         """
         raster_f32, height, width = self._prepare_raw_frame(raster_f32, "CUDA IPC")
-        # Buffers are fixed-size for the session (set at open_ipc_session); a request
-        # that renders a different resolution can't be delivered into them.
+        # RGBRenderReturn carries no frame size, so that frame must be the size the client
+        # asked for. A camera reply reports its size, so that frame only has to fit its
+        # session, which the native write checks.
         if (
-            request.resolution_h
+            isinstance(request, RGBRenderRequest)
+            and request.resolution_h
             and request.resolution_w
             and (height != request.resolution_h or width != request.resolution_w)
         ):
@@ -6006,13 +6316,17 @@ class SensorSimService(SensorsimServiceServicer):
 
         try:
             with self.get_backend(self._request_scene_cache_key(request.scene_id, context), context) as backend:
-                raster_f32, img_size = backend.render_rgb_request(request, self.enable_editing_actors)
+                raster_f32, img_size, actor_snapshot_applied = backend.render_rgb_request(
+                    request, self.enable_editing_actors
+                )
 
             raster_f32 = self._maybe_apply_harmonizer(raster_f32, img_size, request, harmonizer_state, context)
 
             # inpaint the egocar mask
             if (egocar_mask := self.egocar_rig_bank.select_from_request(request)) is not None:
-                raster_f32 = self.egocar_rig_bank.overlay_on_image(egocar_mask, raster_f32)
+                raster_f32 = self.egocar_rig_bank.overlay_on_image(
+                    egocar_mask, raster_f32, _CROP_ANCHORS.get(request.resolution_fit)
+                )
 
             # Calculate render time and collect metrics
             render_time_ms = (time.perf_counter() - render_start_time) * 1000.0
@@ -6026,12 +6340,17 @@ class SensorSimService(SensorsimServiceServicer):
                 with _nvtx_range("serve_grpc.rgb_render.ipc_write"):
                     result = self._ipc_write_rgb(raster_f32, request)
                 self._metrics_manager.record_ipc_write_time((time.perf_counter() - ipc_start) * 1000.0)
+                result.actor_snapshot_applied = actor_snapshot_applied
                 return result
 
             if request.use_rdma:
-                return self._rdma_write_rgb(raster_f32, request)
+                result = self._rdma_write_rgb(raster_f32, request)
+                result.actor_snapshot_applied = actor_snapshot_applied
+                return result
 
-            return self.encode_image((raster_f32 * 255).clamp(0, 255).to(torch.uint8), request)
+            result = self.encode_image((raster_f32 * 255).clamp(0, 255).to(torch.uint8), request)
+            result.actor_snapshot_applied = actor_snapshot_applied
+            return result
         except Exception as exc:
             self._raise_if_fatal_cuda(exc)
             _abort_with_classified_exception(context, exc, "render_rgb")
@@ -6092,9 +6411,10 @@ class SensorSimService(SensorsimServiceServicer):
         """Render camera requests for one scene, preserving item order.
 
         Return image bytes, or buffer IDs for an IPC batch. IPC requires 1–8 color-only
-        requests sharing a session and its dimensions, RGB_UINT8_PLANAR format, and no
-        bounding-box overlays. Pixels are ready on return unless the session uses
-        EVENT_ORDERED; clients must then wait on each buffer's producer-ready event.
+        requests in RGB_UINT8_PLANAR format without bounding-box overlays. Each item names
+        its own session and its frame must fit that session; the reply reports the frame
+        size. Pixels are ready on return unless the item's session uses EVENT_ORDERED;
+        clients must then wait on that buffer's producer-ready event.
 
         An item render error becomes a failed item; GPU OOM or batch-level failures
         abort the call. Invalid requests abort with INVALID_ARGUMENT, unknown sessions
@@ -6221,7 +6541,10 @@ class SensorSimService(SensorsimServiceServicer):
                             )
                         results[result_index] = BatchCameraRenderReturnItem(
                             camera_name=item.camera_name,
-                            result=CameraRenderReturn(camera_render_outputs=camera_outputs),
+                            result=CameraRenderReturn(
+                                camera_render_outputs=camera_outputs,
+                                actor_snapshot_applied=item_pending_outputs[0].actor_snapshot_applied,
+                            ),
                             success=True,
                         )
                     except (torch.OutOfMemoryError, torch.cuda.OutOfMemoryError):
@@ -6249,7 +6572,7 @@ class SensorSimService(SensorsimServiceServicer):
     def _batch_render_camera_ipc(
         self, request: BatchCameraRenderRequest, context: grpc.ServicerContext
     ) -> BatchCameraRenderReturn:
-        """Render a fixed-size color batch into the existing session's buffer pool."""
+        """Render a color batch into the buffer pools of the sessions its items name."""
         if self.harmonizer_temporal_enabled and any(
             item.request.apply_harmonizer or item.request.HasField("harmonizer_session_id") for item in request.items
         ):
@@ -6259,47 +6582,38 @@ class SensorSimService(SensorsimServiceServicer):
             )
         if not 1 <= len(request.items) <= 8:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "CUDA IPC camera batches require 1 to 8 items")
-        first = request.items[0].request
-        session_id = first.ipc_session_id
-        outstanding: set[int] = set()
+        requests = [item.request for item in request.items]
+        first = requests[0]
         started = time.perf_counter()
         try:
-            for item in request.items:
-                camera = item.request
-                if not camera.use_cuda_ipc or camera.ipc_session_id != session_id:
-                    raise ValueError("All IPC camera batch items must use one IPC session")
+            mgr = self._get_ipc_mgr()
+            for camera in requests:
+                if not camera.use_cuda_ipc:
+                    raise ValueError("All IPC camera batch items must set use_cuda_ipc")
                 if camera.scene_id != first.scene_id:
                     raise ValueError("All IPC camera batch items must use one scene_id")
-            mgr = self._get_ipc_mgr()
-            width, height, _ = mgr.layout(session_id)
-            for item in request.items:
-                camera = item.request
-                if (camera.resolution_h, camera.resolution_w) != (height, width):
-                    raise ValueError("IPC camera batch dimensions must match the session")
-            released = [
-                item.request.released_buffer_id for item in request.items if item.request.HasField("released_buffer_id")
-            ]
-            reserved = mgr.reserve_buffers(session_id, released, len(request.items))
-            outstanding.update(reserved)
+                mgr.require_fit(camera.ipc_session_id, camera.resolution_h, camera.resolution_w)
             results = []
-            rasters = []
-            written = []
-            with torch.cuda.device(self._ipc_device_index):
+            with (
+                IpcBatch(mgr, _ipc_slots(requests), self._raise_if_fatal_cuda) as ipc_batch,
+                torch.cuda.device(self._ipc_device_index),
+            ):
                 stream = torch.cuda.current_stream()
                 with self.get_backend(self._request_scene_cache_key(first.scene_id, context), context) as backend:
                     batched_frames = None
+                    batched_receipts: List[str] = []
                     dispatch = _CameraBatchDispatch.SEQUENTIAL_HINT_DISABLED
                     if request.prefer_camera_batching:
                         try:
-                            batched_frames, dispatch = backend.render_camera_batch_shared_scene(
+                            batched_frames, dispatch, batched_receipts = backend.render_camera_batch_shared_scene(
                                 [item.request for item in request.items],
                                 enable_editing_actors=bool(self.enable_editing_actors),
+                                tile_local_rays=self._gsplat_tile_local_rays,
                             )
-                            if batched_frames is not None and len(batched_frames) != len(request.items):
-                                raise RuntimeError(
-                                    f"batched camera render returned {len(batched_frames)} frames "
-                                    f"for {len(request.items)} requests"
-                                )
+                            if batched_frames is not None and (
+                                len(batched_frames) != len(request.items) or len(batched_receipts) != len(request.items)
+                            ):
+                                raise RuntimeError("batched camera render returned mismatched frame or receipt counts")
                         except (torch.OutOfMemoryError, torch.cuda.OutOfMemoryError):
                             self._metrics_manager.record_cuda_ipc_camera_dispatch(
                                 _CameraBatchDispatch.FAILED_OOM,
@@ -6322,36 +6636,42 @@ class SensorSimService(SensorsimServiceServicer):
                         first.scene_id,
                         len(request.items),
                     )
-                    for index, (item, buffer_id) in enumerate(zip(request.items, reserved)):
+                    for index, item in enumerate(request.items):
                         try:
                             if batched_frames is None:
-                                frame, _, _ = backend.render_camera_request(
+                                frame, _, _, actor_snapshot_applied = backend.render_camera_request(
                                     item.request, enable_editing_actors=bool(self.enable_editing_actors)
                                 )
                             else:
                                 frame = batched_frames[index]
+                                actor_snapshot_applied = batched_receipts[index]
                             if frame.color_image is None:
                                 raise ValueError("Renderer did not return a color image")
                             raster = self._apply_color_postprocessing_f32(
                                 frame.color_image, item.request, None, context
                             )
-                            if tuple(raster.shape) not in (
-                                (height, width, 3),
-                                (height + 1, width, 3),
-                                (height, width + 1, 3),
-                            ):
+                            if len(raster.shape) != 3 or raster.shape[2] != 3:
                                 raise ValueError(
                                     f"Renderer returned incompatible IPC raster shape {tuple(raster.shape)}"
                                 )
                             if raster.dtype != torch.float32 or raster.device != stream.device:
                                 raise ValueError("IPC packing requires float32 rasters on the session's CUDA device")
-                            raster = raster[:height, :width]
+                            height, width = item.request.resolution_h, item.request.resolution_w
+                            rendered = (raster.shape[1], raster.shape[0])
+                            if (rendered[0] - width, rendered[1] - height) in ((0, 1), (1, 0)):
+                                # Keep the full raster when it fits a larger session.
+                                if not _ipc_frame_fits(
+                                    mgr, item.request.ipc_session_id, raster.shape[0], raster.shape[1]
+                                ):
+                                    _warn_ipc_crop_once(
+                                        item.request.camera_intrinsics.logical_id, (width, height), rendered
+                                    )
+                                    raster = raster[:height, :width]
                             if raster.stride(2) != 1 or raster.stride(1) != 3:
                                 raster = raster.contiguous()
                             # Native packing uses the pointer after this function may return.
                             raster.record_stream(stream)
-                            rasters.append(raster)
-                            written.append(buffer_id)
+                            ipc_batch.stage(index, raster)
                             results.append(
                                 BatchCameraRenderReturnItem(
                                     camera_name=item.camera_name,
@@ -6359,35 +6679,27 @@ class SensorSimService(SensorsimServiceServicer):
                                     result=CameraRenderReturn(
                                         camera_render_outputs=[
                                             CameraRenderOutput(
-                                                image_height=height,
-                                                image_width=width,
+                                                image_height=raster.shape[0],
+                                                image_width=raster.shape[1],
                                                 render_product=CameraRenderProduct.CAMERA_RENDER_PRODUCT_COLOR,
                                                 format="rgb_uint8_planar",
-                                                buffer_id=buffer_id,
+                                                buffer_id=ipc_batch.buffer_ids[index],
                                             )
-                                        ]
+                                        ],
+                                        actor_snapshot_applied=actor_snapshot_applied,
                                     ),
                                 )
                             )
                         except (torch.OutOfMemoryError, torch.cuda.OutOfMemoryError):
                             raise
                         except Exception as exc:
+                            ipc_batch.release(index)
                             results.append(self._batch_camera_error_item(item.camera_name, exc))
-                    response = BatchCameraRenderReturn(items=results)
-                    mgr.write_reserved_buffers(
-                        session_id,
-                        written,
-                        [raster.data_ptr() for raster in rasters],
-                        [raster.stride(0) for raster in rasters],
-                        height,
-                        width,
-                        stream.cuda_stream,
-                    )
-            self._metrics_manager.record_batch_camera_render_time(
-                (time.perf_counter() - started) * 1000, len(results), first.scene_id
-            )
-            outstanding.difference_update(written)
-            return response
+                    ipc_batch.flush(stream.cuda_stream)
+                self._metrics_manager.record_batch_camera_render_time(
+                    (time.perf_counter() - started) * 1000, len(results), first.scene_id
+                )
+            return BatchCameraRenderReturn(items=results)
         except Exception as exc:
             self._raise_if_fatal_cuda(exc)
             status, message = _classify_render_exception(exc)
@@ -6395,12 +6707,6 @@ class SensorSimService(SensorsimServiceServicer):
                 status = grpc.StatusCode.INTERNAL
             context.abort(status, message)
             raise
-        finally:
-            for buffer_id in outstanding:
-                try:
-                    mgr.release_buffer(session_id, buffer_id)
-                except Exception:
-                    log.exception("Failed to reclaim unpublished IPC buffer %s/%d", session_id, buffer_id)
 
     def _render_single_camera_for_batch_camera(
         self,
@@ -6455,12 +6761,11 @@ class SensorSimService(SensorsimServiceServicer):
         different frame/timestamp for the same camera, or any combination - as long as all
         items share the same scene_id.
 
-        Items may freely mix use_cuda_ipc=true and JPEG-encoded delivery. All use_cuda_ipc
-        items in a batch must share one ipc_session_id: every buffer they need is reserved
-        from that session's pool atomically, up front, before any item in the batch renders,
-        so either the whole batch's IPC delivery fits in the session's currently-free buffers
-        (after applying any released_buffer_id releases from this same batch) or none of it
-        does -- there is no partial-fit fallback.
+        Items may freely mix use_cuda_ipc=true and JPEG-encoded delivery. Each use_cuda_ipc
+        item names its own ipc_session_id. Every buffer the batch needs is reserved up front,
+        before any item renders, so either the whole batch's IPC delivery fits in those
+        sessions' currently-free buffers (after applying the released_buffer_id releases from
+        this same batch) or none of it does -- there is no partial-fit fallback.
 
         Architecture:
         - Per-camera rendering - sequential loop (designed for future parallelization).
@@ -6483,14 +6788,13 @@ class SensorSimService(SensorsimServiceServicer):
                 - error_message: Error details if success=False
 
         Raises:
-            grpc.StatusCode.INVALID_ARGUMENT: If items have different scene_ids, different
-                ipc_session_ids among use_cuda_ipc items, a use_cuda_ipc item declares an
-                image_format other than RGB_UINT8_PLANAR, or an item asks for use_rdma (not
-                supported in batches); or, under the temporal Harmonizer, if an item that needs a
-                session lacks harmonizer_session_id or two items name the same one.
+            grpc.StatusCode.INVALID_ARGUMENT: If items have different scene_ids, a use_cuda_ipc
+                item declares an image_format other than RGB_UINT8_PLANAR, or an item asks for
+                use_rdma (not supported in batches); or, under the temporal Harmonizer, if an item
+                that needs a session lacks harmonizer_session_id or two items name the same one.
             grpc.StatusCode.NOT_FOUND: If an item names an unknown harmonizer_session_id.
             grpc.StatusCode.RESOURCE_EXHAUSTED: If the batch's use_cuda_ipc items need more
-                buffers than the session currently has free.
+                buffers than one of their sessions currently has free.
             grpc.StatusCode.FAILED_PRECONDITION: If scene cannot be served (cache full, no backends).
         """
         log.info(f"batch_render_rgb: {len(request.items)} cameras")
@@ -6537,57 +6841,18 @@ class SensorSimService(SensorsimServiceServicer):
 
         harmonizer_states = self._resolve_batch_harmonizer_states(request.items, context, "batch_render_rgb")
 
-        # CUDA IPC items all draw from one session's fixed-size buffer pool, so they must
-        # all target the same session (like scene_id above) -- otherwise "does this batch
-        # fit" has no single pool to check it against. Reserve every IPC item's buffer
-        # up front, atomically, rather than letting each item race the others (and any
-        # concurrent render_rgb/batch_render_rgb call against the same session) for a
-        # free buffer one at a time: reject the whole batch now if it doesn't fit, so a
-        # partially-filled batch never leaves some items holding buffers indefinitely.
-        ipc_indices = [i for i, item in enumerate(request.items) if item.request.use_cuda_ipc]
-        reserved_buffer_ids: dict[int, int] = {}
-        ipc_session_id: str | None = None
-        # Every buffer reserved above that this batch doesn't hand back to the client --
-        # either because its own item failed (handled below, which discards it here as it
-        # releases it) or because the *batch* aborts before a response is ever sent, stranding
-        # even already-succeeded items' buffers -- must be released before this method exits,
-        # or it stays in_use until the session is closed. Discarded as each buffer is
-        # accounted for; whatever remains when the outer except below fires gets released then.
-        outstanding_ipc_buffer_ids: set[int] = set()
-        if ipc_indices:
-            ipc_session_id = request.items[ipc_indices[0]].request.ipc_session_id
-            mismatched_sessions = [
-                (i, request.items[i].camera_name, request.items[i].request.ipc_session_id) for i in ipc_indices[1:]
-            ]
-            mismatched_sessions = [(i, name, sid) for i, name, sid in mismatched_sessions if sid != ipc_session_id]
-            if mismatched_sessions:
-                error_msg = (
-                    "All use_cuda_ipc items in a batch must use the same ipc_session_id. "
-                    f"Expected {ipc_session_id!r}, but found mismatches: "
-                    + ", ".join(f"item[{i}] '{name}' has {sid!r}" for i, name, sid in mismatched_sessions)
-                )
-                log.error(f"batch_render_rgb: {error_msg}")
-                context.abort(grpc.StatusCode.INVALID_ARGUMENT, error_msg)
-                raise ValueError(error_msg)  # unreachable, but needed for mypy
-
-            released_buffer_ids = [
-                request.items[i].request.released_buffer_id
-                for i in ipc_indices
-                if request.items[i].request.HasField("released_buffer_id")
-            ]
-            try:
-                mgr = self._get_ipc_mgr()
-                reserved = mgr.reserve_buffers(ipc_session_id, released_buffer_ids, len(ipc_indices))
-            except Exception as exc:
-                self._raise_if_fatal_cuda(exc)
-                log.error(traceback.format_exc())
-                status, message = _classify_render_exception(exc)
-                if status == grpc.StatusCode.UNKNOWN:
-                    status = grpc.StatusCode.INTERNAL
-                context.abort(status, message)
-                raise  # unreachable, but needed for mypy
-            reserved_buffer_ids = dict(zip(ipc_indices, reserved))
-            outstanding_ipc_buffer_ids = set(reserved_buffer_ids.values())
+        # Reserve every CUDA IPC item's buffer before anything renders: all of them or none.
+        slots = _ipc_slots([item.request for item in request.items])
+        try:
+            ipc_batch = IpcBatch(self._get_ipc_mgr() if slots else None, slots, self._raise_if_fatal_cuda)
+        except Exception as exc:
+            self._raise_if_fatal_cuda(exc)
+            log.error(traceback.format_exc())
+            status, message = _classify_render_exception(exc)
+            if status == grpc.StatusCode.UNKNOWN:
+                status = grpc.StatusCode.INTERNAL
+            context.abort(status, message)
+            raise  # unreachable, but needed for mypy
 
         for item, harmonizer_state in zip(request.items, harmonizer_states):
             if harmonizer_state is not None and not item.request.apply_harmonizer:
@@ -6606,10 +6871,10 @@ class SensorSimService(SensorsimServiceServicer):
                     # Render only a bounded chunk before releasing the backend and encoding it.
                     for offset, item in enumerate(chunk_items):
                         item_index = chunk_start + offset
-                        buffer_id = reserved_buffer_ids.get(item_index)
+                        buffer_id = ipc_batch.buffer_ids.get(item_index)
                         try:
                             if buffer_id is not None:
-                                raster_f32 = self._render_single_camera_raster_for_batch(
+                                raster_f32, actor_snapshot_applied = self._render_single_camera_raster_for_batch(
                                     backend,
                                     item,
                                     self.enable_editing_actors,
@@ -6620,13 +6885,14 @@ class SensorSimService(SensorsimServiceServicer):
                                 with _nvtx_range("serve_grpc.batch_render_rgb.ipc_write"):
                                     ipc_result = self._ipc_write_reserved_rgb(raster_f32, item.request, buffer_id)
                                 self._metrics_manager.record_ipc_write_time((time.perf_counter() - ipc_start) * 1000.0)
+                                ipc_result.actor_snapshot_applied = actor_snapshot_applied
                                 pending_results.append(
                                     BatchRGBRenderReturnItem(
                                         camera_name=item.camera_name, result=ipc_result, success=True
                                     )
                                 )
                             else:
-                                image_u8 = self._render_single_camera_image_for_batch(
+                                image_u8, actor_snapshot_applied = self._render_single_camera_image_for_batch(
                                     backend,
                                     item,
                                     self.enable_editing_actors,
@@ -6638,32 +6904,14 @@ class SensorSimService(SensorsimServiceServicer):
                                         camera_name=item.camera_name,
                                         image_u8=image_u8,
                                         request=item.request,
+                                        actor_snapshot_applied=actor_snapshot_applied,
                                     )
                                 )
                         except (torch.OutOfMemoryError, torch.cuda.OutOfMemoryError):
                             raise
                         except Exception as exc:
                             self._raise_if_fatal_cuda(exc)
-                            if buffer_id is not None:
-                                # This item's reserved buffer was never written and will never be
-                                # returned to the client (there's no successful result to carry its
-                                # id), so give it back now rather than stranding it in_use until the
-                                # session closes. Best-effort: a failure freeing it is logged, not
-                                # allowed to mask the item's real error below. Discarded from
-                                # outstanding_ipc_buffer_ids either way -- if the release itself
-                                # failed, a second attempt from the outer except below is no more
-                                # likely to succeed and would just duplicate the log line.
-                                try:
-                                    self._get_ipc_mgr().release_buffer(ipc_session_id, buffer_id)
-                                except Exception as cleanup_exc:
-                                    self._raise_if_fatal_cuda(cleanup_exc)
-                                    log.error(
-                                        f"batch_render_rgb: failed to release reserved IPC buffer "
-                                        f"{buffer_id} for session {ipc_session_id} after item failure:\n"
-                                        f"{traceback.format_exc()}"
-                                    )
-                                finally:
-                                    outstanding_ipc_buffer_ids.discard(buffer_id)
+                            ipc_batch.release(item_index)  # its buffer id never reaches the client
                             pending_results.append(self._batch_rgb_error_item(item.camera_name, exc))
 
                 try:
@@ -6683,25 +6931,7 @@ class SensorSimService(SensorsimServiceServicer):
 
         except Exception as exc:
             self._raise_if_fatal_cuda(exc)
-            # Whatever wasn't already accounted for by the per-item handler above -- including
-            # buffers for items that already succeeded in an earlier chunk -- is about to be
-            # stranded: this method is aborting, so no BatchRGBRenderReturn (and no buffer_id)
-            # ever reaches the client. Release them now rather than leaving them in_use until
-            # the session closes; this covers both a mid-item OOM (re-raised past the per-item
-            # handler on purpose, to trigger _recover_from_cuda_oom) and an exception outside
-            # the per-item loop entirely (e.g. get_backend failing on the very first chunk).
-            if outstanding_ipc_buffer_ids:
-                assert ipc_session_id is not None
-                mgr = self._get_ipc_mgr()
-                for buffer_id in outstanding_ipc_buffer_ids:
-                    try:
-                        mgr.release_buffer(ipc_session_id, buffer_id)
-                    except Exception as cleanup_exc:
-                        self._raise_if_fatal_cuda(cleanup_exc)
-                        log.error(
-                            f"batch_render_rgb: failed to release reserved IPC buffer {buffer_id} "
-                            f"for session {ipc_session_id} while aborting the batch:\n{traceback.format_exc()}"
-                        )
+            ipc_batch.release_all()  # the batch is aborting, so no buffer id reaches the client
             _abort_with_classified_exception(context, exc, "batch_render_rgb")
             raise  # unreachable, but needed for mypy
 
@@ -6712,22 +6942,26 @@ class SensorSimService(SensorsimServiceServicer):
         enable_editing_actors: Optional[bool] = None,
         context: grpc.ServicerContext | None = None,
         harmonizer_state: Optional[HarmonizerState] = None,
-    ) -> torch.Tensor:
-        """Renders one batch item through to a raw (H, W, 3) float32 raster -- shared by both
-        delivery paths. _render_single_camera_image_for_batch takes it the rest of the way
-        to uint8 for JPEG encoding; use_cuda_ipc items instead hand this straight to
-        _ipc_write_reserved_rgb, which does its own float32->uint8 conversion in the pack
-        kernel."""
-        raster_f32, img_size = backend.render_rgb_request(item.request, enable_editing_actors=enable_editing_actors)
+    ) -> tuple[torch.Tensor, str]:
+        """Render a raw float32 raster and carry its backend receipt to the delivery path.
+
+        The image helper converts it to uint8 for encoding; CUDA IPC instead writes
+        the raster into its reserved buffer using the fused packing kernel.
+        """
+        raster_f32, img_size, actor_snapshot_applied = backend.render_rgb_request(
+            item.request, enable_editing_actors=enable_editing_actors
+        )
 
         raster_f32 = self._maybe_apply_harmonizer(
             raster_f32, img_size, item.request, harmonizer_state=harmonizer_state, context=context
         )
 
         if (egocar_mask := self.egocar_rig_bank.select_from_request(item.request)) is not None:
-            raster_f32 = self.egocar_rig_bank.overlay_on_image(egocar_mask, raster_f32)
+            raster_f32 = self.egocar_rig_bank.overlay_on_image(
+                egocar_mask, raster_f32, _CROP_ANCHORS.get(item.request.resolution_fit)
+            )
 
-        return raster_f32
+        return raster_f32, actor_snapshot_applied
 
     def _render_single_camera_image_for_batch(
         self,
@@ -6736,12 +6970,12 @@ class SensorSimService(SensorsimServiceServicer):
         enable_editing_actors: Optional[bool] = None,
         context: grpc.ServicerContext | None = None,
         harmonizer_state: Optional[HarmonizerState] = None,
-    ) -> torch.Tensor:
-        """Render one batch_render_rgb item to an (H, W, 3) uint8 image."""
-        raster_f32 = self._render_single_camera_raster_for_batch(
+    ) -> tuple[torch.Tensor, str]:
+        """Render one batch_render_rgb item to a uint8 image and a per-render receipt."""
+        raster_f32, actor_snapshot_applied = self._render_single_camera_raster_for_batch(
             backend, item, enable_editing_actors, context, harmonizer_state=harmonizer_state
         )
-        return (raster_f32 * 255).clamp(0, 255).to(torch.uint8)
+        return (raster_f32 * 255).clamp(0, 255).to(torch.uint8), actor_snapshot_applied
 
     def _batch_rgb_error_item(self, camera_name: str, exc: Exception) -> BatchRGBRenderReturnItem:
         if is_fatal_worker_exception(exc):
@@ -6985,6 +7219,7 @@ class SensorSimService(SensorsimServiceServicer):
                     self._tracks_timestamp_ray_stride,
                     backend_cache_key=backend_cache_key,
                     camera_only=self._camera_only,
+                    camera_tiling_mode=self._gsplat_camera_tiling,
                 )
         except CpuPreparationUnsupportedError as exc:
             log.info("CPU scene preparation unsupported: scene_id=%s reason=%s", scene_key.scene_id, exc)
@@ -7160,6 +7395,7 @@ class SensorSimService(SensorsimServiceServicer):
                             self._tracks_timestamp_ray_stride,
                             backend_cache_key=backend_cache_key,
                             camera_only=self._camera_only,
+                            camera_tiling_mode=self._gsplat_camera_tiling,
                         )
                         if not registration.downloaded:
                             _validate_local_artifact(registration)
@@ -7291,8 +7527,15 @@ def _serve_once_harmonizer_loaded(service: SensorSimService, health_servicer: he
     "--require-mps/--no-require-mps",
     default=False,
     help="With --multiproc-workers > 1, fail fast if NVIDIA MPS is not active (instead of warning). MPS "
-    "must be started externally (operator / container entrypoint / initContainer); this server never "
-    "starts it.",
+    "must be started externally (operator / container entrypoint / initContainer) or with --start-mps.",
+)
+@click.option(
+    "--start-mps",
+    is_flag=True,
+    default=False,
+    help="With --multiproc-workers, have the `run` launcher start the NVIDIA MPS control daemon "
+    "(`nvidia-cuda-mps-control -d`) before CUDA initializes, unless one is already running, and stop it on "
+    "exit. Implies --require-mps. Needs the whole GPU and the NVIDIA container runtime 'compute' capability.",
 )
 @click.option(
     "--multiproc-bringup-concurrency",
@@ -7342,6 +7585,8 @@ def serve_grpc(ctx: click.Context, **grpc_config_options) -> None:
     # Drop-in switch: these are launch-mode flags, not GrpcServerConfig fields — pop before building.
     multiproc_workers = grpc_config_options.pop("multiproc_workers", 0)
     require_mps = grpc_config_options.pop("require_mps", False)
+    # The `run` launcher already started MPS for --start-mps (it must happen before CUDA initializes).
+    start_mps = grpc_config_options.pop("start_mps", False)
     multiproc_require_scene_cache = grpc_config_options.pop("multiproc_require_scene_cache", False)
     multiproc_bringup_concurrency = grpc_config_options.pop("multiproc_bringup_concurrency", 1)
     multiproc_max_in_flight = grpc_config_options.pop("multiproc_max_in_flight", 0)
@@ -7370,6 +7615,7 @@ def serve_grpc(ctx: click.Context, **grpc_config_options) -> None:
     # but changes nothing, so it must be accepted for drop-in wrappers that always emit every flag.
     multiproc_only_options = {
         "require_mps": ("--require-mps", require_mps, False),
+        "start_mps": ("--start-mps", start_mps, False),
         "multiproc_bringup_concurrency": ("--multiproc-bringup-concurrency", multiproc_bringup_concurrency, 1),
         "multiproc_require_scene_cache": ("--multiproc-require-scene-cache", multiproc_require_scene_cache, False),
         "multiproc_max_in_flight": ("--multiproc-max-in-flight", multiproc_max_in_flight, 0),
@@ -7392,7 +7638,9 @@ def serve_grpc(ctx: click.Context, **grpc_config_options) -> None:
     # enabled MPS flag has no effect at one worker. Warn (don't fail, don't change the topology) so an
     # operator who set one at a single worker isn't misled into expecting MPS scaling.
     if multiproc_workers == 1:
-        enabled_mps_flags = [flag for enabled, flag in ((require_mps, "--require-mps"),) if enabled]
+        enabled_mps_flags = [
+            flag for enabled, flag in ((require_mps, "--require-mps"), (start_mps, "--start-mps")) if enabled
+        ]
         if enabled_mps_flags:
             log.warning(
                 f"{', '.join(enabled_mps_flags)} set with --multiproc-workers=1 has no effect: NVIDIA MPS is "
@@ -7401,13 +7649,18 @@ def serve_grpc(ctx: click.Context, **grpc_config_options) -> None:
             )
 
     # Instantiate config (this will trigger model_post_init and update CLI context if needed)
-    grpc_config = GrpcServerConfig(**grpc_config_options)
+    try:
+        grpc_config = GrpcServerConfig(**grpc_config_options)
+    except ValidationError as exc:
+        raise click.UsageError(str(exc)) from exc
 
     # Capture and log CLI settings
     collector = SettingsCollector.from_click_context(ctx, "serve-grpc")
     collector.log_settings(log)
 
     log.info(f"Renderer backend: {grpc_config.renderer.value}")
+
+    require_mps = require_mps or start_mps
 
     if multiproc_workers > 0:
         # Drop-in multi-process path: same config surface, owner+workers+proxy topology.
@@ -7509,6 +7762,7 @@ def serve_grpc(ctx: click.Context, **grpc_config_options) -> None:
                 server_config=grpc_config,
                 tracks_timestamp_ray_stride=tracks_timestamp_ray_stride,
                 fatal_worker_interceptor=fatal_worker_interceptor,
+                list_egocar_hoods_at_startup=True,
             )
 
             scene_download_interceptor.set_service(service)

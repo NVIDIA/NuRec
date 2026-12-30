@@ -10,7 +10,7 @@ import os
 import warnings
 
 from abc import ABC, abstractmethod
-from collections import defaultdict
+from collections import Counter, defaultdict
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
@@ -23,7 +23,7 @@ import torch
 from ppisp.report import export_ppisp_report  # type: ignore[import-not-found]
 from pytorch_lightning import LightningModule
 from pytorch_lightning.core.optimizer import LightningOptimizer, do_nothing_closure
-from pytorch_lightning.strategies import DDPStrategy
+from pytorch_lightning.strategies import DDPStrategy, SingleDeviceStrategy
 from pytorch_lightning.utilities.exceptions import MisconfigurationException
 from pytorch_lightning.utilities.types import OptimizerLRSchedulerConfig as PL_OptimizerLRSchedulerConfig
 from scipy.spatial.transform import Rotation
@@ -80,6 +80,7 @@ from nurec.utils.batch import (
     FrameMeta,
     RenderingBatch,
     RenderingData,
+    move_batch_to_device,
 )
 from nurec.utils.cuda_rng import (
     CHECKPOINT_STATE_KEY as CUDA_RNG_CHECKPOINT_STATE_KEY,
@@ -107,7 +108,7 @@ from nurec.utils.misc import (
     to_torch,
     unpack_optional,
 )
-from nurec.utils.optim import configure_optimizers, lr_scheduler_step_update_count
+from nurec.utils.optim import PoseLM, SelectiveAdam, configure_optimizers, lr_scheduler_step_update_count
 from nurec.utils.profiling import (
     ScopedTimer,
     backward_nvtx_ranges,
@@ -132,10 +133,164 @@ warnings.filterwarnings("ignore")
 logger = logging.getLogger(__name__)
 
 _GLOBAL_RNG_STATES_KEY = "nre.rng.global_states"
+_LEGACY_GLOBAL_RNG_STATES_KEY = "nurec.rng.global_states"
 
 
 def _ground_mesh_settings_from_artifact_config(ground_mesh_config: Any) -> GroundMeshReconstructionSettings:
     return GroundMeshReconstructionSettings.from_mapping(ground_mesh_config)
+
+
+def optimizer_step_due(optimizer: torch.optim.Optimizer) -> bool:
+    """Whether the training step steps this optimizer after the backward: when one of its parameters has a gradient
+    (none has one when all are frozen, and the step is skipped as before), or when it is the pose-LM step with a
+    detached pose chain and its frame's ray gradient arrived: that step reads the stashed ray gradients and its
+    pose offsets never get a ``.grad`` (``PoseLM.steps_without_gradient``)."""
+    if any(p.grad is not None for group in optimizer.param_groups for p in group["params"]):
+        return True
+    return isinstance(optimizer, PoseLM) and optimizer.steps_without_gradient()
+
+
+def migrate_legacy_selective_adam_states(
+    optimizers: list[torch.optim.Optimizer], optimizer_states: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Prepare optimizer checkpoint states for the live layout before loading.
+
+    The result shares unmodified checkpoint values.
+    """
+    migrated: list[dict[str, Any]] = []
+    checkpoint_index = 0
+    migrated_legacy = False
+    for optimizer in optimizers:
+        if checkpoint_index == len(optimizer_states):
+            break
+        entries = _match_legacy_selective_adam_entries(optimizer, optimizer_states, checkpoint_index)
+        if entries is None:
+            migrated.append(optimizer_states[checkpoint_index])
+            checkpoint_index += 1
+        else:
+            migrated.append(_merge_legacy_selective_adam_entries(optimizer.param_groups, entries, checkpoint_index))
+            checkpoint_index += len(entries)
+            migrated_legacy = True
+
+    if len(migrated) == len(optimizers) and checkpoint_index == len(optimizer_states):
+        return migrated
+    if not migrated_legacy:
+        return list(optimizer_states)
+    if len(migrated) < len(optimizers):
+        raise ValueError("Checkpoint has fewer optimizer states than the model")
+    raise ValueError(f"Checkpoint has {len(optimizer_states) - checkpoint_index} unmatched optimizer states")
+
+
+def _match_legacy_selective_adam_entries(
+    optimizer: torch.optim.Optimizer, optimizer_states: list[dict[str, Any]], checkpoint_index: int
+) -> list[dict[str, Any]] | None:
+    """Return the four legacy entries, or None when the next entry passes through."""
+    if not isinstance(optimizer, SelectiveAdam):
+        return None
+
+    live_names = tuple(group.get("name") for group in optimizer.param_groups)
+    if not all(isinstance(name, str) for name in live_names):
+        return None
+    suffixes = {cast(str, name).rsplit(".", 1)[-1] for name in live_names}
+    if not {"positions", "densities", "scales"}.issubset(suffixes):
+        return None
+
+    def group_names(groups: Any) -> tuple[Any, ...]:
+        if not isinstance(groups, list):
+            return ()
+        return tuple(group.get("name") if isinstance(group, dict) else None for group in groups)
+
+    current_groups = optimizer_states[checkpoint_index].get("param_groups")
+    if not isinstance(current_groups, list):
+        raise ValueError(f"Optimizer state {checkpoint_index} has no param_groups list")
+
+    current_names = group_names(current_groups)
+    if current_names == live_names:
+        return None
+
+    entries = optimizer_states[checkpoint_index : checkpoint_index + 4]
+    saved_names = (current_names, *(group_names(entry.get("param_groups")) for entry in entries[1:]))
+    # Legacy layout: positions, densities and scales alone, then the remaining groups in live order.
+    expected_names = (live_names[:1], live_names[1:2], live_names[2:3], live_names[3:])
+    if expected_names[-1] and saved_names == expected_names:
+        for index, entry in enumerate(entries, start=checkpoint_index):
+            if not isinstance(entry.get("state"), dict):
+                raise ValueError(f"Optimizer state {index} has no state mapping")
+        return entries
+
+    # Names after the first still identify a legacy layer when the first is missing or damaged.
+    flat_names = tuple(name for names in saved_names for name in names)
+    if live_names[0] in current_names or flat_names[1:] == live_names[1:]:
+        raise ValueError(
+            f"Malformed legacy SelectiveAdam migration beginning at optimizer {checkpoint_index}: "
+            f"expected groups per optimizer {expected_names}, got {saved_names}"
+        )
+    return None
+
+
+def _merge_legacy_selective_adam_entries(
+    live_groups: list[dict[str, Any]], entries: list[dict[str, Any]], checkpoint_index: int
+) -> dict[str, Any]:
+    """Reindex the matched legacy entries into one optimizer state dictionary."""
+    merged_groups: list[dict[str, Any]] = []
+    merged_state: dict[int, Any] = {}
+    next_parameter_id = 0
+    live_group_iter = iter(live_groups)
+    for source_index, entry in enumerate(entries, start=checkpoint_index):
+        source_state = entry["state"]
+        seen_ids: set[int] = set()
+        for old_group in entry["param_groups"]:
+            live_group = next(live_group_iter)
+            old_ids = old_group.get("params")
+            if not isinstance(old_ids, list):
+                raise ValueError(f"Optimizer state {source_index} group has no parameter-id list")
+            if len(old_ids) != len(live_group["params"]):
+                raise ValueError(f"Parameter count mismatch for legacy group {old_group.get('name')!r}")
+
+            new_ids = list(range(next_parameter_id, next_parameter_id + len(old_ids)))
+            new_group = dict(old_group, params=new_ids)
+            new_group.setdefault("mask_mode", live_group.get("mask_mode", "visibility"))
+            merged_groups.append(new_group)
+
+            for old_id, new_id in zip(old_ids, new_ids, strict=True):
+                if old_id in seen_ids:
+                    raise ValueError(f"Duplicate legacy optimizer parameter id {(source_index, old_id)}")
+                seen_ids.add(old_id)
+                # Adam lazily creates state, so absent entries stay cold.
+                if old_id in source_state:
+                    merged_state[new_id] = source_state[old_id]
+            next_parameter_id += len(old_ids)
+
+    return {"state": merged_state, "param_groups": merged_groups}
+
+
+def _require_matching_optimizer_count(
+    optimizers: list[torch.optim.Optimizer], optimizer_states: list[dict[str, Any]]
+) -> None:
+    """Reject a checkpoint whose optimizer count still differs from the model's after migration.
+
+    Lightning zips the two lists, which would restore state positionally onto the
+    wrong optimizers. ``resume_weights_only=true`` is the explicit way to resume
+    with cold optimizer state.
+    """
+    if len(optimizers) != len(optimizer_states):
+        raise ValueError(
+            f"Checkpoint optimizer count mismatch: the model has {len(optimizers)} optimizers but the "
+            f"checkpoint has {len(optimizer_states)} optimizer states; set resume_weights_only=true to "
+            "resume with cold optimizer state"
+        )
+
+
+class SingleDeviceStrategySO(SingleDeviceStrategy):
+    """Restore legacy Gaussian optimizer layouts during single-device training."""
+
+    def load_optimizer_state_dict(self, checkpoint: Mapping[str, Any]) -> None:
+        """Consolidate legacy groups before Lightning loads optimizer state."""
+        optimizer_states = migrate_legacy_selective_adam_states(list(self.optimizers), checkpoint["optimizer_states"])
+        _require_matching_optimizer_count(list(self.optimizers), optimizer_states)
+        # Leave the caller's checkpoint mapping unmodified.
+        migrated = dict(checkpoint, optimizer_states=optimizer_states)
+        super().load_optimizer_state_dict(migrated)
 
 
 class DDPStrategySO(DDPStrategy):
@@ -202,7 +357,10 @@ class DDPStrategySO(DDPStrategy):
         # distributed initialization cannot reuse a group from an older WORLD.
         self.gaussian_process_group = None
         if torch.distributed.get_world_size() > 1:
-            self.gaussian_process_group = torch.distributed.new_group(backend="nccl", timeout=self._timeout)
+            self.gaussian_process_group = torch.distributed.new_group(
+                backend=self._process_group_backend,
+                timeout=self._timeout,
+            )
 
     def setup(self, trainer: "pytorch_lightning.Trainer") -> None:
         """Setup DDP Strategy for Scene Optimization.
@@ -244,7 +402,10 @@ class DDPStrategySO(DDPStrategy):
                     system = system.module
                 gaussian_model = getattr(system, "model", None)
                 if isinstance(gaussian_model, GaussiansComposite):
+                    # Clear the borrowed handle before a failing drain can skip cleanup;
+                    # the pending work retains the communicator it was issued on.
                     gaussian_model.gaussian_process_group = None
+                    gaussian_model.drain_fused_gather_generation_plan_refresh()
         finally:
             try:
                 if group is not None and torch.distributed.is_initialized():
@@ -274,12 +435,26 @@ class DDPStrategySO(DDPStrategy):
         self.base_system.configure_sharded_params_and_buffers()  # Make sure sharded flags are available
         # At this stage, configure_ddp() should have been called, so the model is a DistributedDataParallel instance
         assert isinstance(self.model, DistributedDataParallel), "Model must be an instance of DistributedDataParallel"
-        # We then sync the state of the optimizer for the parameters that are not sharded
+        return self._present_sharded_optimizer_state_indices(optimizer, state_dict)
+
+    @staticmethod
+    def _present_sharded_optimizer_state_indices(
+        optimizer: torch.optim.Optimizer, state_dict: dict[str, Any]
+    ) -> list[int]:
+        """Return state indices of sharded parameters, skipping ones whose Adam state was never created."""
+        state = state_dict.get("state")
+        groups = state_dict.get("param_groups")
+        if not isinstance(state, dict) or not isinstance(groups, list):
+            raise ValueError("Optimizer checkpoint must contain state and param_groups mappings")
+
         indices = []
-        for group, group_dict in zip(optimizer.param_groups, state_dict["param_groups"]):
-            for p, i in zip(group["params"], group_dict["params"]):
-                if BaseModel.is_sharded(p):
-                    indices.append(i)
+        for group, group_dict in zip(optimizer.param_groups, groups, strict=True):
+            for parameter, state_index in zip(group["params"], group_dict["params"], strict=True):
+                if not BaseModel.is_sharded(parameter):
+                    continue
+                if state_index not in state:
+                    continue
+                indices.append(state_index)
         return indices
 
     def split_params_and_buffers(self, full_states: dict[str, Any]) -> dict[str, Any]:
@@ -302,7 +477,7 @@ class DDPStrategySO(DDPStrategy):
                 if not isinstance(live_parameter, torch.nn.UninitializedParameter):
                     raise KeyError(f"Missing materialized sharded model state {p!r}")
                 continue
-            sharded_states[p] = sharded_states[p][world_rank::world_size]
+            sharded_states[p] = sharded_states[p][world_rank::world_size].contiguous()
         return sharded_states
 
     def split_optimizer_states(self, optimizer: torch.optim.Optimizer, full_states: dict[str, Any]) -> dict[str, Any]:
@@ -319,7 +494,7 @@ class DDPStrategySO(DDPStrategy):
                 # bookkeeping, not per-Gaussian tensors — leave them unsharded.
                 if isinstance(v, torch.Tensor) and v.dim() == 0:
                     continue
-                s[k] = v[world_rank::world_size]
+                s[k] = v[world_rank::world_size].contiguous()
         return sharded_states
 
     def lightning_module_state_dict(self) -> dict[str, Any]:
@@ -364,6 +539,35 @@ class DDPStrategySO(DDPStrategy):
 
         return state_dict
 
+    def _require_rank_uniform_sharded_optimizer_state(
+        self, optimizer: torch.optim.Optimizer, state_dict: dict[str, Any], sharded_states: dict[str, Any]
+    ) -> None:
+        if not torch.distributed.is_initialized() or torch.distributed.get_world_size() <= 1:
+            return
+        names = {
+            state_index: group.get("name")
+            for group, group_dict in zip(optimizer.param_groups, state_dict["param_groups"], strict=True)
+            for parameter, state_index in zip(group["params"], group_dict["params"], strict=True)
+            if BaseModel.is_sharded(parameter)
+        }
+        if not names:
+            return
+        local = Counter(int(key.split("/")[0]) for key in sharded_states)
+        counts = torch.tensor([local[index] for index in names], dtype=torch.int32, device=self.root_device)
+        bounds = torch.cat([counts, -counts])
+        torch.distributed.all_reduce(bounds, op=torch.distributed.ReduceOp.MAX, group=self.gaussian_process_group)
+        highest, lowest = bounds[: len(names)], -bounds[len(names) :]
+        uneven = [
+            f"{index} ({name})"
+            for (index, name), differs in zip(names.items(), (highest != lowest).tolist(), strict=True)
+            if differs
+        ]
+        if uneven:
+            raise ValueError(
+                f"Optimizer state of sharded parameters differs between ranks for state indices {uneven}: "
+                f"rank {torch.distributed.get_rank()} holds {counts.tolist()} tensors for indices {list(names)}"
+            )
+
     def optimizer_state(self, optimizer: torch.optim.Optimizer) -> dict[str, Any]:
         """Return the optimizer state
         Reference: https://github.com/Lightning-AI/pytorch-lightning/blob/2.4.0/src/lightning/pytorch/strategies/strategy.py#L173-L189
@@ -389,6 +593,7 @@ class DDPStrategySO(DDPStrategy):
                 if isinstance(v, torch.Tensor) and v.dim() == 0:
                     continue
                 sharded_states[f"{i}/{k}"] = v
+        self._require_rank_uniform_sharded_optimizer_state(optimizer, state_dict, sharded_states)
 
         # All-gather the sharded states (We know that different gaussian nodes have different optimizers, so we don't
         # need to worry about gaussian count mismatch).
@@ -428,29 +633,8 @@ class DDPStrategySO(DDPStrategy):
         """
         from lightning_fabric.utilities.optimizer import _optimizer_to_device  # type: ignore[import-untyped]
 
-        optimizer_states = checkpoint["optimizer_states"]
-
-        # The SelectiveAdam split changed the Gaussian optimizer topology (density and scale
-        # became their own optimizers), so a checkpoint saved before the split has a different
-        # number of optimizer states than the current model has optimizers. zip() would
-        # silently truncate to the shorter list, positionally restoring state to a misaligned
-        # subset and leaving the rest cold with no signal. The old combined param groups do not
-        # correspond 1:1 to the new density/scale/general optimizers, so a positional partial
-        # load is unsafe (it could apply the wrong state or fail on a group-count mismatch).
-        # Detect the mismatch, warn loudly, and skip optimizer-state restoration entirely: the
-        # model weights are already restored (load_model_state_dict), so training resumes with
-        # correct parameters but cold Adam moments for all optimizers.
-        if len(self.optimizers) != len(optimizer_states):
-            logger.warning(
-                "Optimizer count mismatch while resuming: model has %d optimizers but the "
-                "checkpoint has %d optimizer states. This usually means the checkpoint predates "
-                "the Gaussian optimizer split (density/scale became separate optimizers). "
-                "Skipping optimizer-state restoration: model weights are restored, but ALL "
-                "optimizers start with cold Adam state (no exp_avg / exp_avg_sq carry-over).",
-                len(self.optimizers),
-                len(optimizer_states),
-            )
-            return
+        optimizer_states = migrate_legacy_selective_adam_states(list(self.optimizers), checkpoint["optimizer_states"])
+        _require_matching_optimizer_count(list(self.optimizers), optimizer_states)
 
         for opt, opt_state in zip(self.optimizers, optimizer_states):
             opt.load_state_dict(self.split_optimizer_states(opt, opt_state))
@@ -571,9 +755,8 @@ class BaseSystem(LightningModule, ABC):
         ...
 
     def setup(self, stage: str) -> None:
-        # The `setup` function is called by the `pl.Trainer` fit/validate/test functions. At this point,
-        # the DDP environment is already initialized, unlike in the `__init__` function. Therefore,
-        # we move the initialization of the model to the `setup` function.
+        # Trainer calls this hook once the strategy has selected the device and any
+        # process group is ready, including when NCore starts DDP early.
         super().setup(stage)
         self.model.to(self.device)
 
@@ -590,24 +773,28 @@ class BaseSystem(LightningModule, ABC):
 
     def transfer_batch_to_device(self, batch, device, dataloader_idx):
         """
-        Transfers a batch to the target device with non-blocking copy to avoid
-        cudaStreamSynchronize being added under the hood.
+        Transfers a batch to the target device.
+
+        - Tensors are copied non-blocking to avoid cudaStreamSynchronize being added under the hood.
+        - Full-image crop geometry is cached: one blocking upload per image transform and CUDA device.
 
         The `dataloader_idx` argument is kept to match the
         Lightning hook signature.
         Ref: https://lightning.ai/docs/pytorch/stable/api/lightning.pytorch.core.hooks.DataHooks.html#lightning.pytorch.core.hooks.DataHooks.transfer_batch_to_device
         """
-        return batch.to(device, non_blocking=True)
+        return move_batch_to_device(batch, device, self.datamodule.crop_cache)
 
-    def training_step(self, batch: DataAndRenderingBatch, batch_local_idx: int):
+    def training_step(self, batch: DataAndRenderingBatch | list[DataAndRenderingBatch], batch_local_idx: int):
         """Evaluate one external training-loop iteration.
 
-        Overrides must preserve both coordinated exception gates and the
-        optimizer-preparation lifecycle: stage during ``training_losses``,
-        launch exactly once after the forward gate and before backward, then
-        resolve exactly once after backward and before optimizer steps. These
-        hooks may issue WORLD collectives and therefore must execute in the
-        same order on every rank.
+        Overrides must preserve the coordinated exception gates (one closing
+        each sample's forward before its backward, and one closing each backward
+        before the next sample's forward) and the optimizer-preparation
+        lifecycle: stage during ``training_losses``, launch exactly once per
+        sample after its forward gate and before its backward, then resolve
+        exactly once after that backward and before the next sample's forward
+        or optimizer steps. These hooks may issue WORLD collectives and
+        therefore must execute in the same order on every rank.
         """
         self.outer_loop_timer.stop(force=True)
         # Set step BEFORE starting inner_loop_timer so scopedtimer_window range
@@ -615,10 +802,42 @@ class BaseSystem(LightningModule, ABC):
         ScopedTimer.set_step(int(self.global_step))
         self.inner_loop_timer.start()
 
-        # Due to a barrier inside manual_backward below,
-        # we need to ensure that either all process or none enters it.
-        # If an exception is raised, it'll be broadcasted to all processes
-        # and training will abort instead of hang.
+        # A list batch holds gradient-accumulation samples; the last one of an epoch may be short.
+        samples = batch if isinstance(batch, list) else [batch]
+
+        def forward(sample_index: int) -> tuple[LossResult, torch.Tensor]:
+            # 2. Evaluate *system-level* training losses for one sample
+            self.on_train_sample_start(sample_index)
+            with ScopedTimer("BaseSystem/training_step/forward/losses"):
+                loss_return = self.training_losses(samples[sample_index], batch_local_idx)
+                self.on_training_losses_return(loss_return)
+                total_loss = loss_return.compute_total()
+            return loss_return, total_loss
+
+        def backward(loss_return: LossResult, total_loss: torch.Tensor) -> None:
+            # Launch only after a coordinated gate that covered this sample's forward so
+            # WORLD collective ordering stays symmetric if a rank fails in forward.
+            self._launch_optimizers_async_preparation()
+
+            # 3. Backprop one sample's contribution to the mean gradient
+            # Note: there's an inter-process barrier here to gather the gradients of all
+            #       subprocesses. All processes or none must call this function or else
+            #       training will hang indefinitely.
+            # Partial test systems skip __init__, so the flag may be absent.
+            backward_attribution = (
+                backward_nvtx_ranges(loss_return.backward_roots())
+                if loss_backward_nvtx_active(getattr(self, "_backward_nvtx_detail", "off"))
+                else nullcontext()
+            )
+            with ScopedTimer("BaseSystem/training_step/backward/total_loss"):
+                with backward_attribution:
+                    self.manual_backward(total_loss / len(samples))
+
+            self._prepare_optimizers_after_backward()
+
+        # Forward and backward get separate BroadcastExceptions gates: if they shared one and a
+        # rank raised in backward, its gate's all-reduce would pair with a peer's nested gate in
+        # forward (e.g. the MCMC publication check) and training would hang.
         with BroadcastExceptions(self.trainer):
             # 0. Construct list of optimizers (also for single optimizer case)
             pl_optimizers = self.optimizers(
@@ -634,47 +853,16 @@ class BaseSystem(LightningModule, ABC):
                 # optimizers, e.g., 'apex.FusedAdam.zero_grad()' is doesn't respect a 'set_to_none' keyword parameter
                 pl_optimizer.optimizer.zero_grad()
 
-            # 2. Evaluate *system-level* training losses for given batch
-            loss_return = self.training_losses(batch, batch_local_idx)
-            self.on_training_losses_return(loss_return)
-            total_loss = loss_return.compute_total()
+            loss_return, total_loss = forward(0)
 
-        # Broadcast exceptions raised during optimization.
-        # Note: this is adding synchronization overhead, which might be significant if the
-        #       workload is uneven across processes. Ideally one would only broadcast exceptions
-        #       when the processes are idle, e.g., right after backward pass
-        #       (where the gradients are synchronized).
-        #       I couldn't implement this idea. We'd have to call self.manual_backward() with a possibly
-        #       non-existing loss_return. I've tried to create dummy total_value Tensor:
-        #           1. empty tensor: resulted in error (no gradient found in element 0)
-        #           2. 0.0 value, with gradient: assertion error
+        for sample_index in range(1, len(samples)):
+            with BroadcastExceptions(self.trainer):
+                backward(loss_return, total_loss)
+            with BroadcastExceptions(self.trainer):
+                loss_return, total_loss = forward(sample_index)
+
         with BroadcastExceptions(self.trainer):
-            # Launch system-specific asynchronous optimizer preparation only
-            # after the preceding coordinated forward-error gate. This keeps
-            # WORLD collective ordering symmetric if a rank fails in forward.
-            self._launch_optimizers_async_preparation()
-
-            # 3. Backprop gradients of *system-level* training losses to parameters
-            # Note 1: there's a inter-process barrier here to gather the gradients of
-            #         all subprocesses.  All processes or none must call this function
-            #         or else training will hang indefinitely.
-            # Note 2: we're assuming that no exceptions occur in the code
-            #         leading to the barrier inside manual_backward. If they do, process will hang.
-            #         I don't think this is likely to happen, though (famous last words).
-            # Partial test systems skip __init__, so the flag may be absent.
-            backward_attribution = (
-                backward_nvtx_ranges(loss_return.backward_roots())
-                if loss_backward_nvtx_active(getattr(self, "_backward_nvtx_detail", "off"))
-                else nullcontext()
-            )
-            with ScopedTimer("BaseSystem/training_step/manual_backward"):
-                with backward_attribution:
-                    self.manual_backward(total_loss)
-
-            # Let systems finish optimizer-specific asynchronous preparation
-            # after gradients are synchronized but immediately before any
-            # optimizer consumes them.
-            self._prepare_optimizers_after_backward()
+            backward(loss_return, total_loss)
 
             # 4. Step optimizers to update parameters
             # Manually maintain by ourselves the trainer's optimizer step progress, to temporarily fix https://github.com/Lightning-AI/pytorch-lightning/issues/17958
@@ -685,13 +873,17 @@ class BaseSystem(LightningModule, ABC):
                 for pl_optimizer in pl_optimizers:
                     # skip step if none of the parameters has associated gradients after backpropagation (e.g., because all parameters are frozen)
                     # circumventing gradient scaler shortcomings not able to handle this setting
-                    if all([p.grad is None for group in pl_optimizer.optimizer.param_groups for p in group["params"]]):
+                    if not optimizer_step_due(pl_optimizer.optimizer):
                         continue
                     if pl_optimizer._strategy is not None:
                         pl_optimizer._strategy.optimizer_step(pl_optimizer._optimizer, do_nothing_closure)
 
             self.trainer.profiler.stop("optimizer_step")  # type: ignore[attr-defined]
             self.trainer.fit_loop.epoch_loop.manual_optimization.optim_step_progress.increment_completed()
+
+            # Project model constraints after all optimizers (including track
+            # scales) have stepped, before callbacks or topology updates read them.
+            self._project_parameters_after_optimizer_step()
 
             # 5. Handle lr-schedulers
             for lr_scheduler_config in self.trainer.strategy.lr_scheduler_configs:
@@ -769,27 +961,38 @@ class BaseSystem(LightningModule, ABC):
         # https://github.com/Lightning-AI/pytorch-lightning/issues/17517#issuecomment-1532325528
         return self._trainer is not None
 
+    def on_train_sample_start(self, sample_index: int) -> None:
+        """Callback inside the forward gate before each accumulated sample's training losses.
+
+        ``sample_index`` is 0 for the first sample of an optimizer step, so per-step state can be reset there.
+        """
+        pass
+
     def on_training_losses_return(self, loss_return: LossResult) -> None:
         """Callback for when training losses are returned."""
         pass
 
     def _launch_optimizers_async_preparation(self) -> None:
-        """Launch staged optimizer work once, after coordinated forward errors.
+        """Launch staged optimizer work once per accumulation sample.
 
         Implementations may issue WORLD collectives, so every rank must call
-        this hook in the same order. It must remain after the first
-        :class:`BroadcastExceptions` gate and before ``manual_backward``.
+        this hook in the same order. It must remain after the sample's forward
+        :class:`BroadcastExceptions` gate and before its ``manual_backward``.
         """
         pass
 
     def _prepare_optimizers_after_backward(self) -> None:
-        """Consume staged optimizer work once after backward, before stepping.
+        """Consume staged optimizer work once per accumulation sample, after its backward.
 
         Implementations must resolve and clear work launched by
         :meth:`_launch_optimizers_async_preparation`; this hook must remain
-        before every optimizer can consume its final synchronized gradients.
+        before the next sample's forward and before every optimizer can consume
+        its final synchronized gradients.
         """
         pass
+
+    def _project_parameters_after_optimizer_step(self) -> None:
+        """Apply optional representation constraints to the updated parameters."""
 
     def on_before_checkpoint_capture(self) -> None:
         """Called right before Lightning snapshots the model into a checkpoint dict.
@@ -1015,9 +1218,15 @@ class BaseSystem(LightningModule, ABC):
         self.last_checkpoint_step = checkpoint["system.checkpoint.last_checkpoint_step"]
         self.training_step_outputs = defaultdict(list, checkpoint["system.checkpoint.training_step_outputs"])
 
-        global_states = checkpoint.get(_GLOBAL_RNG_STATES_KEY)
+        # Main's nre key takes precedence over Naveen's historical nurec alias.
+        # A present but malformed canonical record must fail rather than select
+        # a different random stream from the alias silently.
+        global_states = checkpoint.get(_GLOBAL_RNG_STATES_KEY, checkpoint.get(_LEGACY_GLOBAL_RNG_STATES_KEY))
         # Only ranks in the saved world have streams to restore.
-        if not self.resume_weights_only and global_states is not None and self.global_rank < ckpt_world_size:
+        has_global_states = _GLOBAL_RNG_STATES_KEY in checkpoint or _LEGACY_GLOBAL_RNG_STATES_KEY in checkpoint
+        if not self.resume_weights_only and has_global_states and self.global_rank < ckpt_world_size:
+            if not isinstance(global_states, (list, tuple)):
+                raise ValueError("Checkpoint global RNG states must be a rank-indexed sequence")
             if self.global_rank >= len(global_states):
                 raise ValueError(f"Checkpoint has no global RNG state for rank {self.global_rank}")
             restore_global_rng_state(global_states[self.global_rank], self.device)
@@ -1054,9 +1263,11 @@ class BaseSystem(LightningModule, ABC):
 
     def on_save_checkpoint(self, checkpoint: Checkpoint) -> None:
         # The outer list preserves one whole state record per rank during the gather.
-        checkpoint[_GLOBAL_RNG_STATES_KEY] = distributed_all_gather_nested(
-            [capture_global_rng_state(self.device)], only_on_rank_zero=False
-        )
+        global_states = distributed_all_gather_nested([capture_global_rng_state(self.device)], only_on_rank_zero=False)
+        # Both original consumers can read the envelope. Capture and gather
+        # exactly once so aliases cannot represent different random streams.
+        checkpoint[_GLOBAL_RNG_STATES_KEY] = global_states
+        checkpoint[_LEGACY_GLOBAL_RNG_STATES_KEY] = global_states
 
         # First call for this step - do the aggregation across all ranks
         with ScopedTimer("BaseSystem/distributed_all_gather_nested"):
@@ -1096,6 +1307,11 @@ class BaseSystem(LightningModule, ABC):
         else:
             pass
 
+    @property
+    def discards_log_metrics(self) -> bool:
+        """Whether ``log`` drops every metric: the Lightning logger is disabled and ``log`` is not overridden."""
+        return not self.logger_enabled and getattr(self.log, "__func__", None) is BaseSystem.log
+
     def on_train_start(self) -> None:
         """Start of the training loop"""
         super().on_train_start()
@@ -1108,18 +1324,9 @@ class BaseSystem(LightningModule, ABC):
         # opener). Idempotent, so it is a no-op when that window is already open.
         ScopedTimer.begin_post_train_window()
 
-        # Clean up train dataloader if exists
-        try:
-            train_loader = self.datamodule.train_dataloader()
-
-            # PrefetchDataLoader runs a background thread in the main process that prefetches data
-            # from worker processes and transfers it to the GPU. This thread needs to be explicitly
-            # terminated to prevent resource leaks and ensure clean process shutdown.
-            if isinstance(train_loader, PrefetchDataLoader):
-                train_loader.shutdown()
-        except (AttributeError, NotImplementedError, TypeError):
-            # Safely handle cases where train_dataloader is not available
-            pass
+        train_loader = self.trainer.train_dataloader
+        if isinstance(train_loader, PrefetchDataLoader):
+            train_loader.shutdown()
 
 
 class BaseSystemSO(BaseSystem):
@@ -1516,6 +1723,7 @@ class BaseSystemSO(BaseSystem):
                                 voxel_size=ground_mesh_config.voxel_size,
                                 min_points_per_voxel=ground_mesh_config.min_points_per_voxel,
                                 smoothing_passes=ground_mesh_config.smoothing_passes,
+                                mesh_topology=ground_mesh_config.mesh_topology,
                                 grid_hole_fill_min_neighbors=getattr(
                                     ground_mesh_config, "grid_hole_fill_min_neighbors", 6
                                 ),
@@ -1567,30 +1775,31 @@ class BaseSystemSO(BaseSystem):
                     model_cuboid_tracks = CuboidTracks.Ops.transform_with_frame_conversion(
                         self.model.get_updated_cuboid_tracks(), datasource.world_to_nurec.inverse(), None
                     )
-                    model_cuboid_tracks.tracks_data.tracks_flags |= TrackFlags.CONTROLLABLE
+                    model_cuboid_tracks.tracks_data.tracks_flags = (
+                        model_cuboid_tracks.tracks_flags | TrackFlags.CONTROLLABLE
+                    )
 
-                    # Compare tracks using canonical IDs to avoid mismatches between raw IDs like
-                    # "<id>@<source>" and cleaned IDs like "<id>".
-                    clean_track_id = DataSourceSummary._clean_track_id_str
-                    datasource_tracks_by_clean_id: dict[str, list[str]] = {}
-                    for track_id in cuboid_tracks.tracks_id:
-                        datasource_tracks_by_clean_id.setdefault(clean_track_id(track_id), []).append(track_id)
+                    # Match canonical IDs, including numeric padding in source annotations.
+                    # This affects matching only; retain each selected track's exported ID.
+                    def canonical_track_id(track_id: str) -> str:
+                        cleaned_id = DataSourceSummary._clean_track_id_str(track_id)
+                        return str(int(cleaned_id)) if cleaned_id.isdecimal() else cleaned_id
 
-                    model_tracks_by_clean_id: dict[str, list[str]] = {}
-                    for track_id in model_cuboid_tracks.tracks_id:
-                        model_tracks_by_clean_id.setdefault(clean_track_id(track_id), []).append(track_id)
-
-                    tracks_in_both_clean_ids = set(datasource_tracks_by_clean_id) & set(model_tracks_by_clean_id)
-                    tracks_in_both = [
-                        track_id
-                        for clean_id in tracks_in_both_clean_ids
-                        for track_id in model_tracks_by_clean_id[clean_id]
-                    ]
+                    # Preserve the legacy last-source-wins export policy for
+                    # dynamic @source variants. They are valid internal tracks,
+                    # not a reason to fail the render loop. JSON and USDA must
+                    # still export one actor per canonical ID.
+                    model_id_by_clean_id = {
+                        canonical_track_id(track_id): track_id for track_id in model_cuboid_tracks.tracks_id
+                    }
+                    model_cuboid_tracks = CuboidTracks.Ops.subset_from_tracks_id(
+                        model_cuboid_tracks, list(model_id_by_clean_id.values())
+                    )
+                    model_clean_ids = {canonical_track_id(track_id) for track_id in model_cuboid_tracks.tracks_id}
                     tracks_datasource_only = [
                         track_id
-                        for clean_id, track_ids in datasource_tracks_by_clean_id.items()
-                        if clean_id not in tracks_in_both_clean_ids
-                        for track_id in track_ids
+                        for track_id in cuboid_tracks.tracks_id
+                        if canonical_track_id(track_id) not in model_clean_ids
                     ]
 
                     # exclude the tracks that are not in the model from USD export
@@ -1599,10 +1808,12 @@ class BaseSystemSO(BaseSystem):
                     if self.artifact_cache.artifact_config.sequence_tracks.controllable_only:
                         cuboid_tracks = model_cuboid_tracks
                     else:
+                        # Model-owned tracks, such as construction barriers, need not exist in
+                        # the datasource. Preserve model order instead of intersecting IDs.
                         cuboid_tracks = CuboidTracks.Ops.concatenate(
                             [
-                                CuboidTracks.Ops.subset_from_tracks_id(cuboid_tracks, tracks_datasource_only),
-                                CuboidTracks.Ops.subset_from_tracks_id(model_cuboid_tracks, tracks_in_both),
+                                usd_excluded_tracks,
+                                model_cuboid_tracks,
                             ]
                         )
 
@@ -1654,11 +1865,13 @@ class BaseSystemSO(BaseSystem):
                 )
 
             if isinstance(datasource, NCOREDataSource):
+                # The datasource's templates, so export reuses what raydrop training recovered.
                 populate_firing_patterns(
                     self.artifact_cache,
                     rig_trajectories,
                     datasource.lidar_sensors,
                     datasource.resolved_dataset,
+                    recover=datasource.get_firing_patterns,
                 )
 
     def serialize_artifact_checkpoint(self, checkpoint: Checkpoint) -> None:

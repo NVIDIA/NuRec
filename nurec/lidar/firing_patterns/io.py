@@ -8,7 +8,7 @@ from __future__ import annotations
 import io
 import logging
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO
 
@@ -17,7 +17,7 @@ import numpy as np
 import ncore.data
 
 from nurec.artifact.artifact import FIRING_PATTERNS_DIR
-from nurec.lidar.firing_patterns.recovery import choose_frame, describe_pattern, recover_firing_pattern
+from nurec.lidar.firing_patterns.recovery import TemplateSource, recover_template_set
 from nurec.lidar.firing_patterns.schema import (
     DIRECTIONS_ARRAY_NAME,
     PACKET_RAY_OFFSETS_ARRAY_NAME,
@@ -40,30 +40,19 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 
-def _recover_firing_pattern_templates(
-    sensor: ncore.data.LidarSensorProtocol,
-) -> tuple[LidarFiringPatternTemplatesData, str]:
-    """Build a packetless template set from one dense observed frame."""
-
-    frame_index = choose_frame(sensor)
-    directions, timestamp_offsets_us, frame_period_us = recover_firing_pattern(
-        sensor,
-        frame=frame_index,
+def _describe(templates: LidarFiringPatternTemplateSet) -> str:
+    """One line for the export log: each template's ray count, the sweep and frame period, and the
+    azimuth and elevation ranges."""
+    directions = np.concatenate([t.directions_sensor for t in templates.templates])
+    azimuth = np.degrees(np.arctan2(directions[:, 1], directions[:, 0]))
+    elevation = np.degrees(np.arcsin(np.clip(directions[:, 2], -1.0, 1.0)))
+    span_us = max(t.span_us for t in templates.templates)
+    return (
+        f"{len(templates.templates)} template(s) of {[t.n_rays for t in templates.templates]} rays, "
+        f"sweep {span_us / 1000.0:.1f} ms of a {templates.frame_period_us / 1000.0:.1f} ms frame, "
+        f"az [{azimuth.min():.1f}, {azimuth.max():.1f}] deg, "
+        f"el [{elevation.min():.1f}, {elevation.max():.1f}] deg"
     )
-    frame_timestamps_us = np.asarray(sensor.frames_timestamps_us, dtype=np.int64)
-    reference_frame_start_us = int(frame_timestamps_us[frame_index, 0])
-    ray_count = len(directions)
-    templates = LidarFiringPatternTemplatesData(
-        directions_sensor=directions,
-        timestamp_offsets_us=timestamp_offsets_us,
-        template_ray_offsets=np.asarray([0, ray_count], dtype=np.int64),
-        packet_ray_offsets=None,
-        template_packet_offsets=None,
-        reference_frame_start_us=reference_frame_start_us,
-        frame_period_us=frame_period_us,
-        frame_start_tolerance_us=0,
-    )
-    return templates, describe_pattern(directions, timestamp_offsets_us, frame_period_us)
 
 
 def serialize_firing_patterns(
@@ -72,6 +61,7 @@ def serialize_firing_patterns(
     dataset: "ResolvedDataset",
     *,
     include_modeled_lidars: bool = False,
+    recover: Callable[[str], tuple[LidarFiringPatternTemplateSet, TemplateSource]] | None = None,
 ) -> ArtifactContents:
     """Preserve native templates and recover missing patterns for model-free lidars.
 
@@ -84,7 +74,9 @@ def serialize_firing_patterns(
         include_modeled_lidars: Opt in to native schedules for sensors with intrinsics.
             By default those sensors retain their established parametric rendering path
             and their optional components are never read. Model-free sensors always
-            require native templates or a recoverable observed frame.
+            require native templates or a template set recovered from their frames.
+        recover: Template set of a lidar by logical ID, for a caller that already recovered
+            or caches it (the datasource does). Defaults to recovering from ``lidar_sensors``.
 
     Returns:
         Serialized artifact members named ``firing_patterns/<logical_id>.npz``,
@@ -143,14 +135,21 @@ def serialize_firing_patterns(
                 failures.append(f"no datasource sensor is available for lidar '{logical_id}'")
                 continue
             try:
-                templates, description = _recover_firing_pattern_templates(sensor)
+                recovered, how = recover(logical_id) if recover is not None else recover_template_set(sensor)
             except ValueError as error:
                 failures.append(
                     f"dataset has no firing-pattern templates for lidar '{logical_id}', "
-                    f"and observed-frame recovery failed: {error}"
+                    f"and recovery from its frames failed: {str(error).rstrip('.')}. To export without them, set "
+                    "checkpoint.artifact.firing_patterns.enabled=false; serving then cannot render this lidar."
                 )
                 continue
-            source = "observed dense frame (packet boundaries unavailable)"
+            templates = recovered.to_data()
+            description = _describe(recovered)
+            source = {
+                "native": "dataset metadata",
+                "dense": "dense frames read whole (packet boundaries unavailable)",
+                "aggregated": "returns aggregated across frames (never-returning directions and packet boundaries unavailable)",
+            }[how]
 
         buffer = io.BytesIO()
         np.savez_compressed(buffer, **templates.artifact_arrays())
@@ -169,6 +168,8 @@ def populate_firing_patterns(
     rig_trajectories: RigTrajectories,
     lidar_sensors: Mapping[str, ncore.data.LidarSensorProtocol],
     dataset: "ResolvedDataset",
+    *,
+    recover: Callable[[str], tuple[LidarFiringPatternTemplateSet, TemplateSource]] | None = None,
 ) -> None:
     """Populate enabled firing patterns exactly once for any artifact producer.
 
@@ -178,6 +179,7 @@ def populate_firing_patterns(
         rig_trajectories: Calibrations describing the logical sensors to export.
         lidar_sensors: Datasource sensors keyed by logical lidar ID.
         dataset: Explicit resolved dataset supplying the native backend and manifest request.
+        recover: Passed through to ``serialize_firing_patterns``.
 
     Returns:
         ``None``; updates ``artifact_cache.firing_patterns`` when enabled and unset.
@@ -193,6 +195,7 @@ def populate_firing_patterns(
             lidar_sensors,
             dataset,
             include_modeled_lidars=artifact_cache.artifact_config.firing_patterns.include_modeled_lidars,
+            recover=recover,
         )
 
 

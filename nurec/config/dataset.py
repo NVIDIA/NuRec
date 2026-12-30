@@ -167,8 +167,8 @@ class CuboidTracksConfig(BaseConfigSchema):
         ge=0.0,
     )
     track_min_centroid_rig_dist_m: float = Field(
-        description="Distance threshold for cubic tracks to be considered self-classifications to skip (m)",
-        default=3.0,
+        description="Skip observations whose cuboid center is within this 3D distance of the rig origin (m)",
+        default=1.0,
         ge=0.0,
     )
     track_extrapolate: bool = Field(
@@ -421,6 +421,18 @@ class NCoreDatasetConfig(_BaseDatasetSOConfig):
     )
 
     open_consolidated: bool
+    motion_compensation_method: Literal["exact", "interpolated"] = Field(
+        description="How lidar / radar point clouds are motion-compensated: 'interpolated' interpolates the per-point "
+        "transformations on an adaptive grid within 1e-5 m of the exact ones (~5x faster), 'exact' evaluates the poses "
+        "at each point timestamp",
+        default="interpolated",
+    )
+    motion_compensation_interpolation_tolerance_m: Optional[float] = Field(
+        description="Maximum deviation of the 'interpolated' motion compensation from the exact one, in meters "
+        "(ignored for 'exact'); null for NCore's default (1e-5 m)",
+        default=None,
+        gt=0.0,
+    )
     jpeg_backend_cpu: Literal["PIL", "simplejpeg"] = Field(
         description="Backend to use for CPU-based JPEG decoding [PIL, simplejpeg]",
         default="simplejpeg",
@@ -595,7 +607,9 @@ class NCoreDatasetConfig(_BaseDatasetSOConfig):
             "PER-SENSOR: single value for all lidars, or {lidar_id: bool} (every active lidar_id must be listed)."
         ),
     )
-    lidar_unstructured_raydrop_virtual_rays: PerSensor[Literal["off", "model_elements", "aggregate_lattice"]] = Field(
+    lidar_unstructured_raydrop_virtual_rays: PerSensor[
+        Literal["off", "model_elements", "aggregate_lattice", "firing_pattern"]
+    ] = Field(
         default="off",
         description=(
             "How to SYNTHESIZE unstructured LiDAR raydrop negatives when the dataset "
@@ -607,6 +621,13 @@ class NCoreDatasetConfig(_BaseDatasetSOConfig):
             "'aggregate_lattice' "
             "samples unoccupied FOV tiles from a firing lattice estimated across frames "
             "and does not require a sensor model. "
+            "'firing_pattern' takes, per frame, the rays of the sensor's firing-pattern template that "
+            "no return matched: the drops themselves, at their own directions and firing times, "
+            "without a sensor model. The templates are those artifact export writes for serving: "
+            "native when the dataset has them, else recovered once from its frames (dense: read whole "
+            "where they keep non-returning rays; else aggregated from the returns of many frames). "
+            "On a record that keeps its no-returns these are exactly the stored no-returns, so the "
+            "two cannot be enabled together; the mode is for records that keep returns only. "
             "COMPARING raydrop METRICS ACROSS MODES: raydrop_IoU / recall are only "
             "comparable to the STRUCTURED path under 'model_elements', which supplies "
             "the exact drop set (the complement of returned grid elements) over the "

@@ -29,6 +29,7 @@ from nurec.render.render import LidarFrame, LidarRayBundle
 from nurec.utils.geometry import tquat_to_se3_matrix
 from nurec.utils.io.export import render_lidar
 from nurec.utils.io.export.render_frame_pipeline import FramePipelineRecorder
+from nurec.utils.tests import wait_for_cuda_context
 from nurec.utils.types import FrameConversion, RigTrajectories
 
 
@@ -1175,6 +1176,8 @@ def test_nsight_failed_frame_is_recorded_before_sensor_capture_finalization(
 
 
 def _native_lidar_bundle_worker(output_dir: Path) -> None:
+    wait_for_cuda_context()
+
     parameters = RowOffsetStructuredSpinningLidarModelParameters(
         spinning_frequency_hz=10.0,
         spinning_direction="ccw",

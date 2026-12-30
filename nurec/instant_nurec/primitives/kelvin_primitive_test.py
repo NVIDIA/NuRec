@@ -8,8 +8,79 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from nurec.instant_nurec.primitives.kelvin_primitive import KelvinInstantNuRecPrimitive
+from nurec.instant_nurec.primitives.kelvin_primitive import (
+    KelvinInstantNuRecPrimitive,
+    KelvinSemanticClass,
+    KelvinStaticLayer,
+)
 from nurec.utils.types import GaussiansRenderReturn
+
+
+@pytest.mark.parametrize(
+    ("confidence", "has_semantics", "expected"),
+    [
+        (None, True, [KelvinSemanticClass.SKY, KelvinSemanticClass.OTHERS, KelvinSemanticClass.ROAD]),
+        (
+            [1.0, 2.0, 3.0, -2.0, 2.0, -1.0],
+            True,
+            [KelvinSemanticClass.SKY, KelvinSemanticClass.SKY, KelvinSemanticClass.OTHERS],
+        ),
+        (None, False, None),
+    ],
+)
+def test_voxelize_selects_first_maximum_confidence_semantic_class(confidence, has_semantics, expected) -> None:
+    layer = KelvinStaticLayer.random(6, device=torch.device("cpu"))
+    layer.positions = torch.tensor([[2.0, 0, 0], [0.0, 0, 0], [2.0, 0, 0], [1.0, 0, 0], [0.0, 0, 0], [1.0, 0, 0]])
+    if has_semantics:
+        layer.semantic_class = torch.tensor(
+            [
+                KelvinSemanticClass.ROAD,
+                KelvinSemanticClass.SKY,
+                KelvinSemanticClass.OTHERS,
+                KelvinSemanticClass.OTHERS,
+                KelvinSemanticClass.ROAD,
+                KelvinSemanticClass.SKY,
+            ],
+            dtype=torch.uint8,
+        ).unsqueeze(-1)
+
+    result = layer.voxelize(1.0, None if confidence is None else torch.tensor(confidence))
+
+    if expected is None:
+        assert result.semantic_class is None
+    else:
+        assert result.semantic_class is not None
+        assert result.semantic_class.dtype == torch.uint8
+        assert result.semantic_class.squeeze(-1).tolist() == expected
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="voxel semantic repeatability requires CUDA")
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_voxelize_semantics_are_repeatable_across_cuda_blocks(deterministic: bool) -> None:
+    device = torch.device("cuda", torch.cuda.current_device())
+    num_voxels = 32
+    layer = KelvinStaticLayer.random(8192, device=device)
+    voxel_ids = torch.arange(len(layer), device=device) % num_voxels
+    layer.positions = torch.zeros(len(layer), 3, device=device)
+    layer.positions[:, 0] = voxel_ids.float()
+    first_labels = torch.tensor(
+        [KelvinSemanticClass.ROAD, KelvinSemanticClass.SKY, KelvinSemanticClass.OTHERS, KelvinSemanticClass.EGO] * 8,
+        dtype=torch.uint8,
+        device=device,
+    )
+    labels = (first_labels[voxel_ids] + 1) % len(KelvinSemanticClass)
+    labels[:num_voxels] = first_labels
+    layer.semantic_class = labels.unsqueeze(-1)
+    previous_deterministic = torch.are_deterministic_algorithms_enabled()
+    previous_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    try:
+        torch.use_deterministic_algorithms(deterministic)
+        for _ in range(10):
+            result = layer.voxelize(1.0)
+            assert result.semantic_class is not None
+            torch.testing.assert_close(result.semantic_class, first_labels.unsqueeze(-1), rtol=0, atol=0)
+    finally:
+        torch.use_deterministic_algorithms(previous_deterministic, warn_only=previous_warn_only)
 
 
 def test_postprocess_rendering_uses_shared_cubemap_sampler() -> None:

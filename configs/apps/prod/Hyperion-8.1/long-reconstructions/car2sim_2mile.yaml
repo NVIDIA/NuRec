@@ -1,0 +1,120 @@
+# @package _global_
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Dataset layout (dataset.path=<root>/<seq>.json). The aux loader only reads
+# aux stores named <seq>.aux.<signal>.zarr.itar from each shard's own folder,
+# so a multi-shard sequence uses one folder per shard:
+#   <root>/<seq>.json                                  # shards[i].path: shard_NNN/<seq>-NNNNN.zarr.itar
+#   <root>/shard_NNN/<seq>-NNNNN.zarr.itar
+#   <root>/shard_NNN/<seq>.aux.sseg.zarr.itar          # renamed from <seq>-NNNNN.aux.sseg.zarr.itar
+#   <root>/shard_NNN/<seq>.aux.lidar-sseg.zarr.itar
+#   <root>/shard_NNN/<seq>.aux.lidar-camvis.zarr.itar
+#   <root>/shard_000/<seq>.aux.egomask.zarr.itar       # one per sequence
+# Length: list only the window's shards and their pose-range in <seq>.json, or
+# trim with dataset.seek_offset_sec / dataset.duration_sec. Keep exactly one
+# egomask store, in the folder of one listed shard.
+# Two-mile preset: each route-length-dependent value is exactly 2x the
+# car2sim_1mile value (sample budget, schedule starts, init points, Gaussian
+# cap, footprint-loss reference count); PPISP decay is n_samples_per_epoch / trainer.world_size (4). For a route
+# of a different length, scale these keys by its length in miles.
+
+defaults:
+- /apps/prod/Hyperion-8.1/long-reconstructions/car2sim_1mile
+- _self_
+dataset:
+  n_samples_per_epoch: 720000
+  samplers:
+    batch_sampler:
+      camera_frame_sampler:
+        ego_motion_weighting:
+          enabled: false
+          speed_threshold_mps: 0.25
+          transition_buffer_sec: 1.0
+          stationary_multiplicity: 1
+          moving_multiplicity: 4
+      lidar_frame_sampler:
+        ego_motion_weighting:
+          enabled: false
+          speed_threshold_mps: 0.25
+          transition_buffer_sec: 1.0
+          stationary_multiplicity: 1
+          moving_multiplicity: 4
+model:
+  gaussian_density_selective: true
+  gaussian_scale_selective: true
+  post_processing:
+    b:
+      scheduler_warmup_steps: 1750
+      scheduler_decay_max_steps: 180000
+  layers:
+    background:
+      initialization:
+        num_point_cloud_points: 20400000
+      progressive_training:
+        increase_frequency: 14000
+    road:
+      initialization:
+        num_point_cloud_points: 9600000
+      progressive_training:
+        increase_frequency: 14000
+    dynamic_rigids:
+      fourier_freeze_until_step: 66666
+      initialization:
+        num_point_cloud_points_in_layer: 4000000
+      progressive_training:
+        increase_frequency: 14000
+      tracks_calib:
+        start_global_step: 7000
+        fix_first_pose: true
+        fix_last_pose: true
+        pitch_slope_clamp_rad: 1.2
+        short_gap_fusion:
+          enabled: false
+        optimizer:
+          name: fused_adam
+          args:
+            lr: 1.0e-4
+            eps: 1.e-15
+            betas: [0.9, 0.99]
+    dynamic_deformables:
+      initialization:
+        num_point_cloud_points_in_layer: 600000
+        # Dense pedestrian scenes can need 2x more (body initialization fails when exceeded).
+        body_total_point_limit: 8000000
+      progressive_training:
+        increase_frequency: 14000
+      tracks_calib:
+        start_global_step: 7000
+      deformnet_start_iteration: 2000
+  strategy:
+    add:
+      start_iteration: 12000
+      frequency: 6000
+      max_n_gaussians: 48000000
+    relocate:
+      frequency: 6000
+      # Stop relocating before the end of training so the final topology can settle.
+      end_iteration: 600000
+      opacity_only_layer_ids:
+      - dynamic_rigids
+    perturb:
+      visible_only_layer_ids:
+      - dynamic_rigids
+loss:
+  gaussian_screen_footprint_tail:
+    screen_footprint_reference_count: 48000000
+  semantic:
+    start_step: 14000
+  node_semantic_gaussians:
+    start_step: 14000
+  depth_normal_consistency:
+    start_step: 98000
+  unicycle_pose:
+    fn: abs
+    reduce:
+      name: mean
+    lambda_: 0.01
+    lambdas:
+      consistency: 0.5
+      smoothness: 0.01
+      pose: 0.1

@@ -10,7 +10,9 @@ vren/ncore as the reference (ground truth).
 
 import json
 
+from dataclasses import fields
 from pathlib import Path
+from unittest import mock
 
 import gsplat
 import pytest
@@ -353,6 +355,28 @@ class TestLidarSparseSegments:
         return context.render_shape
 
     @pytest.mark.parametrize("use_rays", [False, True])
+    def test_distance_modes_opacity_normalization(self, sensor_params, use_rays):
+        from nurec.models.gaussians.renderers import GSplatRenderer
+
+        ncore_params, _ = sensor_params
+        n_rows, n_columns = self._lidar_grid(ncore_params)
+        data = self._rendering_data(ncore_params, n_rows, n_columns, use_rays)
+        params = self._gaussian_parameters()
+        config = self._config(False, use_rays)
+        outputs = {}
+        for mode in ("auto", "expected", "accumulated"):
+            config.distance_mode_lidar = mode
+            with torch.no_grad():
+                outputs[mode] = GSplatRenderer(config, self._mock_model()).render(
+                    data, params, n_active_features=0, extra_ray_signal_infos=([], [], [])
+                )
+        expected, accumulated = outputs["expected"], outputs["accumulated"]
+        torch.testing.assert_close(outputs["auto"].distance, accumulated.distance, rtol=0, atol=0)
+        assert ((expected.opacity > 0.01) & (expected.opacity < 0.9)).any()
+        torch.testing.assert_close(accumulated.opacity, expected.opacity, rtol=0, atol=0)
+        torch.testing.assert_close(accumulated.distance, expected.distance * expected.opacity)
+
+    @pytest.mark.parametrize("use_rays", [False, True])
     def test_full_coverage_segments_match_the_dense_lidar_render(self, sensor_params, use_rays):
         from nurec.models.gaussians.renderers import GSplatRenderer
         from nurec.models.gaussians.segment_plan import SegmentPlan
@@ -402,3 +426,326 @@ class TestLidarSparseSegments:
             msg="segments changed the lidar distance",
         )
         assert segments.visibility is None, "active-space visibility must not escape as scene metadata"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the collector kernels and gsplat need a CUDA device")
+class TestGeometryOnlyLidarCollectRender:
+    """The depth-only lidar render through GSplatRenderer reads no colours.
+
+    ``model.lidar_collect: geometry_only`` is valid only because of that: the geometry-only collect
+    leaves ``features`` (and the extra signals) as zero stand-ins, and the composite allows the leaf
+    only with GSplatRenderer and a depth-only lidar render. This test renders one structured lidar
+    frame (``outputs.lidar.enable_features`` false) from a full collect and from a geometry-only one of
+    the same leaves, and pins:
+
+    - the depth and the opacity are bitwise equal: a renderer that read the stand-ins (zeros where the
+      full collect has real features) would render differently;
+    - the leaves' gradients of one loss on depth and opacity match within ``_GRAD_MAX_ULPS`` (a
+      render that read the stand-ins would be millions of ULP off), and the appearance leaves get no
+      gradient from either render;
+    - the stand-ins are still one-element expanded zeros (stride (0, 0)) after the render: a
+      ``.contiguous()`` or layout normalization of ``features`` in ``_extract_gaussian_parameters`` or
+      gsplat would materialize the N x 48 tensor the geometry-only collect exists to avoid;
+    - ``gsplat.rasterization`` is given ``colors=None`` for every render.
+
+    The layer mix is the production car2sim one (fp16 SH features; static copy and Fourier layers,
+    rigid layers with remap and step time embeddings, a deformable layer), mirrored from collect_test's
+    ``_parity_layers_config("fp16")``, so every kernel is in the production prebuilt set; a JIT
+    compilation fails the test instead of slowing it down.
+    """
+
+    # The gradient bound, in float32 ULP of the tensor's largest magnitude, on every layer. It is the parity
+    # rule of the geometry-only collect (collect_test's _POSED_LAYER_GRAD_MAX_ULPS, see the note there: the
+    # geometry-only kernel may contract the pose arithmetic differently), and it is not tightened to bitwise
+    # on the static layers here because gsplat's backward is not bitwise reproducible: it accumulates the
+    # per-Gaussian gradients with atomics, so two renders of the same full collect already differ by a
+    # fraction of an ULP (the test renders the full collect twice and prints that noise floor).
+    _GRAD_MAX_ULPS = 64
+    _CAMERA_EXTRA_DIM = 20
+    _N_STEPS = 15
+    # Leaves that carry appearance only: no lidar depth or opacity depends on them.
+    _APPEARANCE_LEAVES = ("camera_extra_signal", "features_albedo", "features_specular", "u")
+
+    @staticmethod
+    def _rows(layer_index: int) -> int:
+        """Rows of a layer, and tracks of a rigid or deformable one (one Gaussian per track)."""
+        return 37 + 11 * layer_index
+
+    def _layers_config(self):
+        from nurec.models.gaussians.collect import (
+            DensityActivation,
+            HolisticRemapTimeInputEmbeddingConfig,
+            IndividualRemapTimeInputEmbeddingConfig,
+            IndividualStepTimeInputEmbeddingConfig,
+            LayerConfigDeformable,
+            LayerConfigRigid,
+            LayerConfigSH,
+            LayersConfig,
+            RotationActivation,
+            ScaleActivation,
+        )
+
+        def ranges(layer_index: int) -> torch.Tensor:
+            return torch.tensor([[0, 1_000_000]] * self._rows(layer_index), dtype=torch.int64, device=DEVICE)
+
+        def layer(layer_type, fourier_features_dim, embed_config):
+            return layer_type(
+                rotation_activation=RotationActivation.NORMALIZE,
+                scale_activation=ScaleActivation.EXP,
+                density_activation=DensityActivation.SIGMOID,
+                fourier_features_dim=fourier_features_dim,
+                embed_config=embed_config,
+            )
+
+        holistic = HolisticRemapTimeInputEmbeddingConfig(
+            timestamps_us_min=0, timestamps_us_max=1_000_000, remap_min=0.0, remap_max=1.0
+        )
+        remap = IndividualRemapTimeInputEmbeddingConfig(timestamps_us_ranges=ranges(2), remap_min=0.0, remap_max=1.0)
+        step = IndividualStepTimeInputEmbeddingConfig(timestamps_us_ranges=ranges(4), n_steps=self._N_STEPS, n_dims=1)
+        return LayersConfig(
+            layers=[
+                layer(LayerConfigSH, 5, holistic),
+                layer(LayerConfigSH, 1, None),
+                layer(LayerConfigRigid, 20, remap),
+                layer(LayerConfigDeformable, 1, None),
+                layer(LayerConfigRigid, 20, step),
+            ],
+            extra_signal_dim=0,
+            camera_extra_signal_dim=self._CAMERA_EXTRA_DIM,
+            lidar_extra_signal_dim=0,
+            albedo_dim=3,
+            specular_dim=45,
+            sh_features_dtype="fp16",
+        )
+
+    def _leaves(self, layers_config, seed: int) -> list[dict[str, torch.Tensor]]:
+        """Fresh trainable leaves per layer from a fixed seed. Unlike collect_test's leaves, the Gaussians sit
+        in a shell 5 to 15 m about the sensor with scales about 0.1 m, so the lidar frame sees them.
+        ``tracks_ids`` (int32, no gradient) rides along for the posed layers."""
+        from nurec.models.gaussians.collect import (
+            IndividualStepTimeInputEmbeddingConfig,
+            LayerConfigDeformable,
+            LayerConfigRigid,
+        )
+
+        g = torch.Generator(device=DEVICE).manual_seed(seed)
+
+        def randn(*shape: int) -> torch.Tensor:
+            return torch.randn(*shape, device=DEVICE, generator=g)
+
+        leaves = []
+        for layer_index, layer_config in enumerate(layers_config.layers):
+            n = self._rows(layer_index)
+            fourier = layer_config.fourier_features_dim
+            directions = torch.nn.functional.normalize(randn(n, 3), dim=-1)
+            radii = 5.0 + 10.0 * torch.rand(n, 1, device=DEVICE, generator=g)
+            leaf = {
+                "positions": directions * radii,
+                "rotations": randn(n, 4),
+                "scales": randn(n, 3) * 0.3 - 2.3,  # exp: about 0.1 m
+                "densities": randn(n, 1),
+                "camera_extra_signal": randn(n, layers_config.camera_extra_signal_dim),
+                "features_albedo": randn(n, fourier, 3) if fourier > 1 else randn(n, 3),
+                "features_specular": randn(n, 45),
+            }
+            if isinstance(layer_config.embed_config, IndividualStepTimeInputEmbeddingConfig):
+                leaf["u"] = randn(n, 1, self._N_STEPS)
+            if isinstance(layer_config, LayerConfigRigid):
+                # Small track translations keep the posed Gaussians in the shell.
+                leaf["poses"] = torch.cat([randn(n, 3) * 0.5, torch.nn.functional.normalize(randn(n, 4), dim=1)], dim=1)
+            if isinstance(layer_config, LayerConfigDeformable):
+                leaf["deform_positions"] = randn(n, 3) * 0.1
+                leaf["deform_rotations"] = randn(n, 4)
+            for tensor in leaf.values():
+                tensor.requires_grad_(True)
+            if isinstance(layer_config, LayerConfigRigid):
+                # Gaussian i belongs to track (13 i) mod n: a permutation, one Gaussian per track, so the
+                # atomically accumulated pose and step-embedding gradients are reproducible.
+                leaf["tracks_ids"] = ((torch.arange(n, device=DEVICE) * 13) % n).to(torch.int32)
+            leaves.append(leaf)
+        return leaves
+
+    def _layers_data(self, layers_config, leaves):
+        from nurec.models.gaussians.collect import (
+            IndividualRemapTimeInputEmbeddingConfig,
+            IndividualRemapTimeInputEmbeddingData,
+            IndividualStepTimeInputEmbeddingConfig,
+            IndividualStepTimeInputEmbeddingData,
+            LayerConfigDeformable,
+            LayerConfigRigid,
+            LayerDataDeformable,
+            LayerDataRigid,
+            LayerDataSH,
+            LayersData,
+        )
+
+        layers = []
+        for layer_config, leaf in zip(layers_config.layers, leaves, strict=True):
+            n = leaf["positions"].shape[0]
+            # Every third track hidden, so the disabled-track gradient zeroing is exercised.
+            keep_mask = torch.arange(n, device=DEVICE) % 3 != 1
+            empty = torch.zeros(n, 0, device=DEVICE)
+            instance_idx = leaf.get("tracks_ids", torch.zeros(n, dtype=torch.int32, device=DEVICE))
+            embed_data = None
+            if isinstance(layer_config.embed_config, IndividualRemapTimeInputEmbeddingConfig):
+                embed_data = IndividualRemapTimeInputEmbeddingData(instance_idx=instance_idx)
+            elif isinstance(layer_config.embed_config, IndividualStepTimeInputEmbeddingConfig):
+                embed_data = IndividualStepTimeInputEmbeddingData(
+                    instance_idx=instance_idx, u=leaf["u"], beta=torch.tensor(50000.0, device=DEVICE)
+                )
+            sh = LayerDataSH(
+                positions=leaf["positions"],
+                rotations=leaf["rotations"],
+                scales=leaf["scales"],
+                densities=leaf["densities"],
+                extra_signal=empty,
+                camera_extra_signal=leaf["camera_extra_signal"],
+                lidar_extra_signal=empty,
+                features_albedo=leaf["features_albedo"],
+                features_specular=leaf["features_specular"],
+                embed_data=embed_data,
+            )
+            sh_fields = {field.name: getattr(sh, field.name) for field in fields(sh)}
+            if isinstance(layer_config, LayerConfigDeformable):
+                layers.append(
+                    LayerDataDeformable(
+                        **sh_fields,
+                        poses=leaf["poses"],
+                        keep_mask=keep_mask,
+                        tracks_ids=leaf["tracks_ids"],
+                        deform_positions=leaf["deform_positions"],
+                        deform_rotations=leaf["deform_rotations"],
+                    )
+                )
+            elif isinstance(layer_config, LayerConfigRigid):
+                layers.append(
+                    LayerDataRigid(**sh_fields, poses=leaf["poses"], keep_mask=keep_mask, tracks_ids=leaf["tracks_ids"])
+                )
+            else:
+                layers.append(sh)
+        return LayersData(layers=layers, frame_timestamp_us=400_000)
+
+    @staticmethod
+    def _bits(tensor: torch.Tensor) -> torch.Tensor:
+        """The raw bits of a float32 tensor (so -0.0 and +0.0, and NaN payloads, compare as different)."""
+        assert tensor.dtype == torch.float32, tensor.dtype
+        return tensor.contiguous().view(torch.int32)
+
+    @classmethod
+    def _gradient_distance(cls, reference: torch.Tensor, got: torch.Tensor) -> tuple[bool, float]:
+        """Whether two float32 tensors are bitwise equal, and their largest absolute difference in float32 ULP
+        of the larger of their largest magnitudes (as collect_test measures it)."""
+        if torch.equal(cls._bits(reference), cls._bits(got)):
+            return True, 0.0
+        difference = float((reference.double() - got.double()).abs().max())
+        scale = max(float(reference.abs().max()), float(got.abs().max()))
+        return False, (difference / (scale * torch.finfo(torch.float32).eps) if difference else 0.0)
+
+    def test_depth_only_render_matches_and_reads_no_colours(self, lidar_models_config):
+        from nurec.libs.slang_gaussians.collector import collector as collector_module
+        from nurec.models.gaussians import renderers
+        from nurec.models.gaussians.collect import (
+            CreateGaussianParameterCollector,
+            LayerConfigDeformable,
+            LayerConfigRigid,
+        )
+
+        ncore_params = _ncore_params_from_config(lidar_models_config["HESAI_Pandar128"])
+        layers_config = self._layers_config()
+        posed = {
+            index
+            for index, layer_config in enumerate(layers_config.layers)
+            if isinstance(layer_config, (LayerConfigRigid, LayerConfigDeformable))
+        }
+        sparse_segments = TestLidarSparseSegments()
+        rendering_data = sparse_segments._rendering_data(ncore_params, 1, 1, use_rays=False)
+        renderer = renderers.GSplatRenderer(
+            TestLidarSparseSegments._config(sparse_segments=False, use_rays=False),
+            TestLidarSparseSegments._mock_model(),
+        )
+        assert renderer.config.outputs.lidar.enable_features is False
+
+        def fail_on_jit(configurations):
+            raise RuntimeError(f"collector kernel configuration(s) {configurations!r} are not prebuilt")
+
+        # Two renders of the full collect (the second measures gsplat's run-to-run noise floor), then one of
+        # the geometry-only collect, each from fresh leaves of the same seed.
+        runs = (("full", False), ("full_again", False), ("geometry_only", True))
+        rasterization = mock.Mock(wraps=gsplat.rasterization)
+        results = {}
+        renders = {}
+        grads = {}
+        with (
+            mock.patch.object(collector_module, "generate_collector_code", side_effect=fail_on_jit),
+            mock.patch.object(renderers.gsplat, "rasterization", rasterization),
+        ):
+            collector = CreateGaussianParameterCollector(layers_config)
+            for run, geometry_only in runs:
+                leaves = self._leaves(layers_config, seed=2026)
+                result = collector.collect(self._layers_data(layers_config, leaves), geometry_only=geometry_only)
+                params = {field.name: getattr(result, field.name) for field in fields(result)}
+                output = renderer.render(
+                    rendering_data, params, n_active_features=0, extra_ray_signal_infos=([], [], [])
+                )
+                weights = torch.Generator(device=DEVICE).manual_seed(7)
+                distance_weights = torch.randn(output.distance.shape, device=DEVICE, generator=weights)
+                opacity_weights = torch.randn(output.opacity.shape, device=DEVICE, generator=weights)
+                loss = (output.distance * distance_weights).sum() + (output.opacity * opacity_weights).sum()
+                loss.backward()
+                torch.cuda.synchronize()
+                results[run] = result
+                renders[run] = (output.distance.detach(), output.opacity.detach())
+                grads[run] = {
+                    f"layer{layer_index}.{name}": tensor.grad
+                    for layer_index, leaf in enumerate(leaves)
+                    for name, tensor in leaf.items()
+                    if tensor.requires_grad
+                }
+
+        # gsplat was given no colours, from either collect.
+        assert rasterization.call_count == len(runs)
+        for call in rasterization.call_args_list:
+            assert call.kwargs["colors"] is None
+            assert call.kwargs["render_mode"] in ("d", "Ed", "D")
+
+        # The depth and opacity are bitwise those of the full collect, and the frame is not empty.
+        (full_distance, full_opacity), (geometry_distance, geometry_opacity) = renders["full"], renders["geometry_only"]
+        assert ((full_opacity > 0.01) & (full_opacity < 0.99)).sum() > 1000, "lidar frame barely sees the Gaussians"
+        assert torch.equal(self._bits(full_distance), self._bits(geometry_distance)), "depth differs"
+        assert torch.equal(self._bits(full_opacity), self._bits(geometry_opacity)), "opacity differs"
+
+        # The stand-ins are still one expanded zero each: nothing materialized them.
+        full, geometry = results["full"], results["geometry_only"]
+        for name in ("features", "extra_signal", "camera_extra_signal", "lidar_extra_signal"):
+            stand_in = getattr(geometry, name)
+            assert stand_in.shape == getattr(full, name).shape, name
+            assert stand_in.stride() == (0, 0), f"{name} was materialized: stride {stand_in.stride()}"
+            assert stand_in.untyped_storage().nbytes() == stand_in.element_size(), name
+            assert not stand_in.requires_grad, name
+        assert geometry.features.shape[1] == 48 and geometry.features.dtype == torch.float16
+
+        # Gradients: within the bound on every layer against the full collect's render, and none to the
+        # appearance leaves. The distances are gathered first so the printout shows them all.
+        assert sorted(grads["full"]) == sorted(grads["geometry_only"]) == sorted(grads["full_again"])
+        assert any(name.endswith(".poses") for name in grads["geometry_only"])
+        assert any(name.endswith(".deform_positions") for name in grads["geometry_only"])
+        geometry_ulps = {}
+        noise_ulps = {}
+        for name, reference in grads["full"].items():
+            got = grads["geometry_only"][name]
+            if name.split(".")[1] in self._APPEARANCE_LEAVES:
+                assert reference is None or not reference.any(), f"{name}: the depth-only render reads appearance"
+                assert got is None, f"{name}: the geometry-only collect gave appearance a gradient"
+                continue
+            assert reference is not None and got is not None, name
+            assert reference.any(), f"{name}: the test gives this input no signal"
+            layer = "posed" if int(name.split(".")[0].removeprefix("layer")) in posed else "static"
+            geometry_ulps[f"{name} ({layer})"] = round(self._gradient_distance(reference, got)[1], 2)
+            noise_ulps[name] = round(self._gradient_distance(reference, grads["full_again"][name])[1], 2)
+        print(
+            "[geometry_only lidar render] depth and opacity bitwise; colors=None for every render; largest gradient "
+            "difference in float32 ULP of the tensor's largest magnitude, geometry-only vs full collect: "
+            f"{geometry_ulps}; full vs full again (gsplat's run-to-run noise floor): {noise_ulps}"
+        )
+        for name, distance in geometry_ulps.items():
+            assert distance <= self._GRAD_MAX_ULPS, f"{name}: {distance} ULP from the full collect's render"

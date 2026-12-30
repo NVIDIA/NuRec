@@ -75,7 +75,12 @@ class AsyncVisibilityUnion:
 
         owner_visibility = self.reduction
         if self.local_ranges is not None:
-            views = tuple(owner_visibility.narrow(0, start, length) for start, length in self.local_ranges)
+            # A negative start stands for `length` rows of a layer outside the reduction (not rendered this
+            # step); those rows are not visible.
+            views = tuple(
+                owner_visibility.narrow(0, start, length) if start >= 0 else owner_visibility.new_zeros(length)
+                for start, length in self.local_ranges
+            )
             owner_visibility = (
                 owner_visibility[:0] if not views else views[0] if len(views) == 1 else torch.cat(views, dim=0)
             )

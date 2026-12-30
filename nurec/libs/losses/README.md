@@ -22,6 +22,31 @@ Both implement `LossOrchestrator` and are called through `self.loss(...)`.
 Their initialization and training-step callbacks share helpers in
 `orchestration/loss_producers.py`.
 
+### Camera views of a step
+
+`self.loss(..., camera_views=k)` takes the number of camera views that the step renders as one
+camera batch. The default is 1. For k > 1 the total is
+`k * sum(other losses) + sum(view-growing losses)`: see `camera_view_total` in
+`orchestration/config.py`. The reported values and weights stay unscaled.
+
+Camera means give each valid pixel equal weight across views.
+A camera with more valid pixels contributes more to the total.
+The result equals the sum of per-view means only with equal valid counts.
+Visibility-filtered regularizers count each Gaussian once for each view that sees it after active tile masks.
+For projection-based camera-only losses, their total equals the sum of single-view regularizers, including overlapping views.
+Occlusion-aware losses retain the per-step union of positive accumulated weights because the renderer provides no per-view weights.
+SelectiveAdam and MCMC still use the binary visibility union.
+
+The total scale targets Gaussian parameters, whose gradients sum across distributed ranks.
+Distributed dense modules average their gradients, so the camera-batch rule gives them k times that gradient.
+Adam can reduce this difference, but epsilon and gradient clipping can change the update.
+
+Gradient accumulation averages separate sample objectives before one optimizer update.
+It does not change learning rates, Adam betas, scheduler gamma, or step thresholds.
+Camera batching sums view contributions with the pooled-pixel rule above and scales these quantities with the mean views per step.
+Both modes use one SelectiveAdam visibility union and advance MCMC counters once per optimizer step.
+Thus `gradient_accumulation_steps=6` and `cameras_per_batch=6` define different experiments.
+
 ```mermaid
 flowchart TD
     S[GaussiansSystem] --> A[LossAccumulator]

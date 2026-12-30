@@ -113,6 +113,8 @@ _CHANNEL_OPTIONS = [
 ]
 _RAY_CHUNK_SIZE = 1 << 31  # effectively "do not chunk rays"
 _SHUTDOWN_GRACE_S = 2.0  # let any in-flight render drain before the worker stops
+_WORKER_EXIT_JOIN_S = 10.0
+_SCENE_EXIT_JOIN_S = 3.0  # two joins plus the render grace and its 1 s wait margin must fit in the owner join
 _CORRELATION_ID_HEADERS = frozenset(REQUEST_ID_HEADERS)
 
 # Worker bring-up (start_worker_pool): bounds + poll cadence for the spawn->attach->ready handshake.
@@ -303,7 +305,7 @@ def _scene_attach_listener(
             except Exception as exc:
                 fatal = stop_on_fatal(exc, "worker_scene_attach_publish", scene_id)
                 acknowledge(seq, "uncertain", f"{kind}: {exc!r}")
-                if fatal:
+                if fatal or isinstance(exc, _SceneTableClosedError):  # returning drops this frame's IPC refs
                     return
                 continue
             # Drop this frame's strong refs to the just-attached backend and its owner-IPC tensors before
@@ -824,6 +826,10 @@ def _scene_backend_builder(renderer_name: str, tracks_timestamp_ray_stride: int 
     return build
 
 
+class _SceneTableClosedError(RuntimeError):
+    """A scene attach tried to publish after `_WorkerSceneTable.release_all` closed the table at worker exit."""
+
+
 class _WorkerSceneTable:
     """The mapping `_scene_attach_listener` fills in a live worker.
 
@@ -839,6 +845,9 @@ class _WorkerSceneTable:
     def __init__(self, service: Any) -> None:
         self._service = service
         self._scenes: dict[str, Any] = {}
+        # Serializes publish/pop with `release_all`, so no attach can publish after the exit drain.
+        self._lock = threading.RLock()
+        self._closed = False
 
     def __contains__(self, scene_id: str) -> bool:
         return scene_id in self._scenes
@@ -851,6 +860,12 @@ class _WorkerSceneTable:
         return self._scenes.get(scene_id, default)
 
     def __setitem__(self, scene_id: str, backend: Any) -> None:
+        with self._lock:
+            if self._closed:
+                raise _SceneTableClosedError(f"worker scene table closed at exit; not publishing {scene_id!r}")
+            self._publish(scene_id, backend)
+
+    def _publish(self, scene_id: str, backend: Any) -> None:
         # Publish the ownership record first. BackendCache.put/checkin are multi-step and may raise after
         # mutating cache state; retaining this record makes a subsequent idempotent detach able to find and
         # clean the partially-installed backend. The coordinator never routes this scene until the attach ack.
@@ -874,6 +889,10 @@ class _WorkerSceneTable:
         cache.checkin(backend)  # -> spare, so a later checkout finds it
 
     def pop(self, scene_id: str, default: Any = None) -> Any:
+        with self._lock:
+            return self._pop(scene_id, default)
+
+    def _pop(self, scene_id: str, default: Any) -> Any:
         backend = self._scenes.get(scene_id)
         if backend is None:
             return default
@@ -891,6 +910,23 @@ class _WorkerSceneTable:
         # still in flight, leaving the record intact for the owner's retry) does the registration go too.
         self._service.unregister_resident_backend(backend.backend_cache_key)
         return self._scenes.pop(scene_id, backend)
+
+    def release_all(self) -> None:
+        """Close the table and drop every resident backend at worker exit, keeping any one a render still holds."""
+        in_use: list[str] = []
+        with self._lock:
+            self._closed = True
+            for scene_id in list(self._scenes):
+                try:
+                    self._pop(scene_id, None)
+                except BackendInUseError:
+                    in_use.append(scene_id)
+                except Exception as exc:
+                    if is_fatal_worker_exception(exc):
+                        raise
+                    log.warning(f"could not release worker scene {scene_id!r} at exit: {exc!r}")
+        if in_use:
+            log.warning(f"worker scenes still in use at exit: {in_use}")
 
 
 class SceneNotKnownError(Exception):
@@ -2574,9 +2610,10 @@ def validate_multiproc_admission(
 def validate_multiproc_features(grpc_config: GrpcServerConfig) -> "str | None":
     """Return an error for unsupported pool features, or None when valid.
 
-    The pool cannot route temporal sessions or enforce camera-only mode. Missing
-    fields on config-like objects are treated as disabled. The CLI raises
-    ``click.UsageError`` for the returned error; ``run_drop_in`` raises ``ValueError``.
+    The pool cannot route temporal sessions, enforce camera-only mode, apply macro camera
+    tiling, or use tile-local rays. Missing fields on config-like objects are treated as
+    disabled. The CLI raises ``click.UsageError`` for the returned error; ``run_drop_in``
+    raises ``ValueError``.
     """
     if getattr(grpc_config, "enable_harmonizer_temporal", False):
         return (
@@ -2587,6 +2624,10 @@ def validate_multiproc_features(grpc_config: GrpcServerConfig) -> "str | None":
         )
     if getattr(grpc_config, "camera_only", False):
         return "--camera-only is supported only with --multiproc-workers=0"
+    if getattr(grpc_config, "gsplat_camera_tiling", "plain") != "plain":
+        return "--gsplat-camera-tiling requires --multiproc-workers=0 for macro modes"
+    if getattr(grpc_config, "gsplat_tile_local_rays", False):
+        return "--gsplat-tile-local-rays requires --multiproc-workers=0"
     return None
 
 
@@ -3294,6 +3335,8 @@ class RenderProxy(SensorsimServiceServicer):
         server_config["serving.mode"] = "multiprocess"
         server_config["cuda_ipc.camera_batch"] = "False"
         server_config["cuda_ipc.event_ordered"] = "False"
+        server_config["cuda_ipc.multi_session_batch"] = "False"
+        server_config["cuda_ipc.fit_within"] = "False"
         server_config["scene_prefetch.enabled"] = "False"
         server_config["multiproc.workers"] = str(len(self._stubs))
         return sensorsim_pb2.ServerConfig(server_config=server_config)
@@ -3516,6 +3559,7 @@ def _worker(
     faulthandler.register(signal.SIGUSR1, all_threads=True)  # `kill -USR1 <pid>` dumps worker stacks
     fatal_worker_interceptor = FatalWorkerExceptionInterceptor()
     service = None  # bound below once built; the finally flushes its metrics on every exit path
+    scene_table = None
     exit_code = 0  # nonzero on a fault the owner must observe as WORKER_EXIT (control-plane failure / crash)
     try:
         # Establish OS owner-liveness supervision FIRST — before any attach, model load, port bind, or
@@ -3567,7 +3611,7 @@ def _worker(
             server,
             artifacts_glob=None,
             ray_chunk_size=config.ray_chunk_size,  # honor --ray-chunk-size (OOM avoidance)
-            # Egocar hood masks (insert_ego_mask) listed in every worker, like serve; images decode on first use.
+            # Egocar hood masks (insert_ego_mask): each worker reads a rig on first use; images decode on first use.
             egocar_hoods_dir=config.post_process.egocar_hoods_dir if config.post_process is not None else None,
             egocar_hood_cache_size=config.post_process.egocar_hood_cache_size
             if config.post_process is not None
@@ -3579,6 +3623,8 @@ def _worker(
             # Only coordinator detach may remove aliased backends. Local OOM cleanup
             # must not leave the scene table/owner advertising an evicted cache entry.
             allow_automatic_backend_eviction=False,
+            # The proxy sends get_available_ego_masks only to worker 0, so only worker 0 lists the whole bank.
+            list_egocar_hoods_at_startup=worker_id == 0,
             fatal_worker_interceptor=fatal_worker_interceptor,
         )
         fatal_worker_interceptor.configure_shutdown(
@@ -3667,6 +3713,21 @@ def _worker(
         # A control-plane failure is a fault: exit nonzero so the owner observes WORKER_EXIT. An owner-directed
         # stop and stopping because the owner is gone are clean exits (0).
         fatal_worker_interceptor.exit_if_fatal()
+        if scene_table is not None:
+            # A received CUDA IPC storage decrements the owner's ref counter only when it is freed. Free them
+            # now, not at interpreter teardown: a count left at exit makes the owner abort in ~CudaIPCSentData.
+            # The listener's last attach message pins its IPC tensors until the owner's _SCENE_STOP arrives.
+            scene_thread.join(timeout=_SCENE_EXIT_JOIN_S)
+            scene_table.release_all()  # closes the table: a late attach is refused and its listener returns
+            if scene_thread.is_alive():
+                scene_thread.join(timeout=_SCENE_EXIT_JOIN_S)
+                scene_table.release_all()  # a render can check its backend back in during the second join
+                if scene_thread.is_alive():
+                    log.warning(
+                        f"worker {worker_id}: scene attach still building at exit; its IPC tensors may leak "
+                        "and cause the owner to abort at exit"
+                    )
+            gc.collect()
         exit_code = reason.exit_code
         print(f"worker {worker_id}: {reason.value}; gRPC server stopped, exiting {exit_code}", flush=True)
     except _WorkerSupervisionUnavailableError as exc:
@@ -3889,7 +3950,7 @@ class WorkerPool:
                 pre_reap_failures.append((f"worker {index} lifecycle stop send", exc))
         for index, proc in enumerate(self._procs):
             try:
-                proc.join(timeout=10.0)  # give the worker a chance to exit after the stop request
+                proc.join(timeout=_WORKER_EXIT_JOIN_S)
             except Exception as exc:
                 pre_reap_failures.append((f"worker {index} graceful join", exc))
             try:
@@ -5129,8 +5190,8 @@ def run_drop_in(
         print("multiproc: renderer 'default' -> 'gsplat' (the multi-process pool is validated only for gsplat)")
         renderer_name = _SUPPORTED_RENDERER
 
-    # MPS must be started externally (operator / container entrypoint / initContainer) before launch, since
-    # CUDA is initialized at import time. Here we only verify it: warn — or fail with --require-mps — if it
+    # MPS must be started before launch (operator / container entrypoint / initContainer, or `run` for
+    # --start-mps), since CUDA is initialized at import time. Here we only verify it: warn — or fail with --require-mps — if it
     # isn't up.
     mps_preflight(num_workers, require_mps, progress=print)
 

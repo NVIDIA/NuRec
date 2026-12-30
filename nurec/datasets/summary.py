@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import hashlib
+
 from dataclasses import dataclass, field
 from typing import Any, Dict, Generator, Optional, Protocol, Self
 
@@ -13,6 +15,7 @@ from nurec.datasets.base import BaseDataSource
 from nurec.datasets.ncore import NCOREDataSource
 from nurec.datasets.track_split import TrackSplitMetadata
 from nurec.datasets.tracks import CuboidTracks
+from nurec.utils.body_data import BodyTrack
 from nurec.utils.fields import field_numpy_array
 from nurec.utils.renamed_keys import normalize_renamed_key
 from nurec.utils.types import (
@@ -52,6 +55,13 @@ class GaussianTensorPayload(Protocol):
 
     @property
     def road_mask(self) -> torch.Tensor | None: ...
+
+
+@dataclass
+class _TrackPointCloudCacheEntry:
+    track_ids: tuple[str, ...]
+    track_fingerprints: dict[str, bytes]
+    point_clouds: list[TrackPointCloud]
 
 
 @dataclass
@@ -122,6 +132,16 @@ class DataSourceSummary:
     # in-memory instant_nurec initializer sets it; GaussiansSystem clears it with the
     # borrowed payload after checking that materialization consumed the payload.
     runtime_instant_nurec_ply_consumed: bool = field(default=False, repr=False, compare=False)
+    _track_point_cloud_cache: dict[tuple[Any, ...], _TrackPointCloudCacheEntry] = field(
+        default_factory=dict,
+        init=False,
+        repr=False,
+        compare=False,
+    )
+
+    def get_body_tracks(self) -> dict[str, BodyTrack]:
+        """Read runtime-only initialization; artifacts carry learned motion instead."""
+        return self.datasource.get_body_tracks() if self.datasource is not None else {}
 
     @classmethod
     def from_datasource(cls, datasource: BaseDataSource) -> Self:
@@ -338,10 +358,82 @@ class DataSourceSummary:
         keep_all_track_poses: bool = False,
         step_frame: int = 1,
         device: torch.device = torch.device("cuda"),
+        borrow_cached: bool = False,
     ) -> Optional[Generator[TrackPointCloud, None, None]]:
-        """No point clouds when DatasourceSummary comes from deserialization"""
-        if self.datasource is not None:
-            return self.datasource.get_track_point_clouds(
+        """No point clouds when DataSourceSummary comes from deserialization.
+
+        ``borrow_cached`` is reserved for read-only initialization paths which
+        release the cache immediately afterwards. General callers receive
+        clones so they cannot mutate cached tensors.
+        """
+        if self.datasource is None:
+            return None
+        canonical_device = self._canonical_device(device)
+        cache_key = self._track_point_cloud_cache_key(
+            lidar_ids,
+            camera_ids,
+            cuboid_dim_scale_factor,
+            return_color,
+            keep_all_track_poses,
+            step_frame,
+            canonical_device,
+        )
+        cached = self._track_point_cloud_cache.get(cache_key)
+        if cached is not None:
+            requested_fingerprints = self._track_fingerprints(cuboid_tracks)
+            if self._cache_entry_matches(cached, cuboid_tracks.tracks_id, requested_fingerprints):
+                requested_track_ids = frozenset(cuboid_tracks.tracks_id)
+                return (
+                    TrackPointCloud(
+                        track_id=track_pc.track_id,
+                        point_cloud=track_pc.point_cloud if borrow_cached else track_pc.point_cloud.clone(),
+                    )
+                    for track_pc in cached.point_clouds
+                    if track_pc.track_id in requested_track_ids
+                )
+        return self.datasource.get_track_point_clouds(
+            cuboid_tracks,
+            cuboid_dim_scale_factor=cuboid_dim_scale_factor,
+            lidar_ids=lidar_ids,
+            camera_ids=camera_ids,
+            return_color=return_color,
+            keep_all_track_poses=keep_all_track_poses,
+            step_frame=step_frame,
+            device=canonical_device,
+        )
+
+    def cache_track_point_clouds(
+        self,
+        cuboid_tracks: CuboidTracks,
+        *,
+        cuboid_dim_scale_factor: float = 1.0,
+        lidar_ids: Optional[list[str]] = None,
+        camera_ids: Optional[list[str]] = None,
+        return_color: bool = False,
+        keep_all_track_poses: bool = False,
+        step_frame: int = 1,
+        device: torch.device = torch.device("cuda"),
+    ) -> None:
+        """Materialize native track observations once for reuse by multiple layers."""
+        if self.datasource is None:
+            return
+        canonical_device = self._canonical_device(device)
+        cache_key = self._track_point_cloud_cache_key(
+            lidar_ids,
+            camera_ids,
+            cuboid_dim_scale_factor,
+            return_color,
+            keep_all_track_poses,
+            step_frame,
+            canonical_device,
+        )
+        cached = self._track_point_cloud_cache.get(cache_key)
+        if cached is not None:
+            track_fingerprints = self._track_fingerprints(cuboid_tracks)
+            if self._cache_entry_matches(cached, cuboid_tracks.tracks_id, track_fingerprints):
+                return
+        point_clouds = list(
+            self.datasource.get_track_point_clouds(
                 cuboid_tracks,
                 cuboid_dim_scale_factor=cuboid_dim_scale_factor,
                 lidar_ids=lidar_ids,
@@ -349,10 +441,86 @@ class DataSourceSummary:
                 return_color=return_color,
                 keep_all_track_poses=keep_all_track_poses,
                 step_frame=step_frame,
-                device=device,
+                device=canonical_device,
             )
-        else:
-            return None
+        )
+        track_fingerprints = self._track_fingerprints(cuboid_tracks)
+        self._track_point_cloud_cache[cache_key] = _TrackPointCloudCacheEntry(
+            track_ids=tuple(cuboid_tracks.tracks_id),
+            track_fingerprints=track_fingerprints,
+            point_clouds=point_clouds,
+        )
+
+    def clear_track_point_cloud_cache(self) -> None:
+        """Release runtime-only point clouds after deferred initialization."""
+        self._track_point_cloud_cache.clear()
+
+    @staticmethod
+    def _canonical_device(device: torch.device) -> torch.device:
+        if device.type == "cuda" and device.index is None:
+            return torch.device("cuda", torch.cuda.current_device())
+        return device
+
+    @staticmethod
+    def _track_point_cloud_cache_key(
+        lidar_ids: Optional[list[str]],
+        camera_ids: Optional[list[str]],
+        cuboid_dim_scale_factor: float,
+        return_color: bool,
+        keep_all_track_poses: bool,
+        step_frame: int,
+        device: torch.device,
+    ) -> tuple[Any, ...]:
+        return (
+            None if lidar_ids is None else tuple(lidar_ids),
+            None if camera_ids is None else tuple(camera_ids),
+            cuboid_dim_scale_factor,
+            return_color,
+            keep_all_track_poses,
+            step_frame,
+            str(DataSourceSummary._canonical_device(device)),
+        )
+
+    @staticmethod
+    def _cache_entry_matches(
+        cached: _TrackPointCloudCacheEntry,
+        requested_track_ids: list[str],
+        requested_fingerprints: dict[str, bytes],
+    ) -> bool:
+        # Point clouds are filtered by track id, so request order does not have to match the union.
+        if not set(requested_track_ids).issubset(cached.track_ids):
+            return False
+        try:
+            return all(
+                cached.track_fingerprints[track_id] == fingerprint
+                for track_id, fingerprint in requested_fingerprints.items()
+            )
+        except KeyError:
+            return False
+
+    @staticmethod
+    def _track_fingerprints(cuboid_tracks: CuboidTracks) -> dict[str, bytes]:
+        """Fingerprint every input that can affect generated track point clouds."""
+
+        def update_tensor(digest: Any, tensor: torch.Tensor) -> None:
+            tensor_cpu = tensor.detach().cpu().contiguous()
+            digest.update(str(tensor_cpu.dtype).encode())
+            digest.update(repr(tuple(tensor_cpu.shape)).encode())
+            digest.update(tensor_cpu.numpy().tobytes())
+
+        fingerprints = {}
+        packinfo = cuboid_tracks.tracks_packinfo.detach().cpu()
+        for track_idx, track_id in enumerate(cuboid_tracks.tracks_id):
+            start, count = (int(value) for value in packinfo[track_idx].tolist())
+            digest = hashlib.blake2b(digest_size=32)
+            digest.update(repr((track_id, cuboid_tracks.tracks_label_class[track_idx])).encode())
+            update_tensor(digest, cuboid_tracks.tracks_poses.data[start : start + count])
+            update_tensor(digest, cuboid_tracks.tracks_timestamps_us[start : start + count])
+            update_tensor(digest, cuboid_tracks.tracks_flags[track_idx : track_idx + 1])
+            update_tensor(digest, cuboid_tracks.max_positive_timestamp_gap_us[track_idx : track_idx + 1])
+            update_tensor(digest, cuboid_tracks.cuboids_dims[track_idx])
+            fingerprints[track_id] = digest.digest()
+        return fingerprints
 
     def get_point_clouds(
         self,

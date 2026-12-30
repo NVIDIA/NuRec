@@ -1,13 +1,14 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 from typing import Tuple
 
 import torch
 
+from gsplat.geometry.functional.pose import frame_transform_poses_tquat
+
 from ncore.data import ConcreteCameraModelParametersUnion
 from ncore.sensors import CameraModel, FThetaCameraModel, OpenCVFisheyeCameraModel, OpenCVPinholeCameraModel
-from nurec.libs.geometry.kernels.pose import frame_transform_poses_tquat
 from nurec.utils.image_resolution import ImageResolutionTransform
 from nurec.utils.profiling import ScopedTimer
 from nurec.utils.types import FrameConversion

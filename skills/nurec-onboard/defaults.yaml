@@ -2,8 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 nurec:
-  dev_deps_image: null # Defaults to the selected checkout's build-image pin.
-  source_dir: null # Defaults to the enclosing checkout.
+  dev_deps_image: null # Defaults to the checkout's build-image pin.
 
 execution:
   max_inner_iterations: 10 # Validate-and-fix retry cap.

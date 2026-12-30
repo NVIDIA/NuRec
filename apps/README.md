@@ -57,9 +57,9 @@ bazel build //apps:nurec_tools \
 
 ### FFmpeg Selection
 
-**Customer Notice:** This container includes an LGPL-compatible limited-codec build of FFmpeg 9.0.1 (bundled via the `imageio-ffmpeg==0.6.0+nre6` wheel). Your use of FFmpeg 9.0.1 is governed by the [LGPL-2.1 license](https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html). To use the full Linux FFmpeg 7.0.2 binary distributed with upstream `imageio-ffmpeg==0.6.0`, run with `--allow-ffmpeg-download`. This will download the appropriate Linux static binary from [ImageIO's imageio-binaries repository](https://github.com/imageio/imageio-binaries/tree/master/ffmpeg). Your use of the downloaded full FFmpeg binary will be governed by the [GNU GPL v3 or later](https://www.gnu.org/licenses/gpl-3.0.html) license.
+**Customer Notice:** This container includes an LGPL-compatible limited-codec build of FFmpeg 9.1 (bundled via the `imageio-ffmpeg==0.6.0+nre7` wheel). Your use of FFmpeg 9.1 is governed by the [LGPL-2.1 license](https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html). To use the full Linux FFmpeg 7.0.2 binary distributed with upstream `imageio-ffmpeg==0.6.0`, run with `--allow-ffmpeg-download`. This will download the appropriate Linux static binary from [ImageIO's imageio-binaries repository](https://github.com/imageio/imageio-binaries/tree/master/ffmpeg). Your use of the downloaded full FFmpeg binary will be governed by the [GNU GPL v3 or later](https://www.gnu.org/licenses/gpl-3.0.html) license.
 
-NuRec tools use the imageio-ffmpeg package for video output. By default they invoke the bundled LGPL limited-codec FFmpeg 9.0.1 build. To use a site-provided or locally validated ffmpeg binary instead, pass `--ffmpeg-exe` before the tool command or set `USER_FFMPEG_EXE`:
+NuRec tools use the imageio-ffmpeg package for video output. By default they invoke the bundled LGPL limited-codec FFmpeg 9.1 build. To use a site-provided or locally validated ffmpeg binary instead, pass `--ffmpeg-exe` before the tool command or set `USER_FFMPEG_EXE`:
 
 ```bash
 bazel run //apps:nurec_tools -- --ffmpeg-exe /usr/local/bin/ffmpeg ncore-aux-data --help

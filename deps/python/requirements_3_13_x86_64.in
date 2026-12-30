@@ -13,10 +13,47 @@
 # wheels (same URL, same hashes) through a flat listing, which uv's resolver
 # accepts. The root cause hasn't been isolated.
 --find-links https://pypi.org/simple/triton/
-# Work around a stale hash in the TensorRT 10.13.0.35 x86_64 stub sdist by
-# exposing the actual NVIDIA wheel directly during uv resolution.
+# Include the TensorRT wheel listing when generating the universal uv.lock.
 --find-links https://pypi.nvidia.com/tensorrt-cu12-libs/
 
-# x86_64 build of usd-core wheel (>=26.3 for UsdVol ParticleField schema API)
-usd-core==26.3 --hash=sha256:7d59943477483dc950e36a0453d451b8818c6e4898b095cb35bdab86375b7f0c
+# USD 26.3 provides the UsdVol ParticleField schema.
+usd-core @ file:///opt/nvidia/nurec-build-deps/wheelhouse/usd_core-26.3-cp313-none-manylinux_2_31_x86_64.whl#sha256=e6f565ba33db1f906d31a652fa509a010d93cf76875fed7355596dbd49370934
 
+# Custom wheels with platform-specific release URLs.
+# Update both architectures together when possible.
+numpy @ file:///opt/nvidia/nurec-build-deps/wheelhouse/numpy-1.26.4-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl#sha256=a29fdccc395121af8e780eeb5f93c01bb95ac43b55a9979c931073d8e1350150
+point-cloud-utils @ file:///opt/nvidia/nurec-build-deps/wheelhouse/point_cloud_utils-0.34.0+nre1-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl#sha256=c5d21d97a763b404dc090a80dcf5a8be5f8e8ac0c4dfebfe7ebbe4167c853fbb # cp313 OpenMP-signal-guarded build (see !3919); earlier versions had .ply output issues
+# OpenCV rebuilt against FFmpeg 9.1 and without Qt.
+opencv-python @ file:///opt/nvidia/nurec-build-deps/wheelhouse/opencv_python-4.10.0.84+nre6-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl#sha256=cb5d9d121cba394648216724c31fa373c72a990ec121809fd2cbb0e87e380840
+# LGPL imageio-ffmpeg wheel — h264_nvenc + libsvtav1.
+imageio-ffmpeg @ file:///opt/nvidia/nurec-build-deps/wheelhouse/imageio_ffmpeg-0.6.0+nre7-py3-none-manylinux_2_31_x86_64.whl#sha256=c6a9d3d2377b29e3e8f2a8c82ba9a79669a198e1bc197ffa5f2e199e25b94423
+# upstream torch with its cuda-toolkit extras expanded (hence .nre1)
+torch @ file:///opt/nvidia/nurec-build-deps/wheelhouse/torch-2.11.0+cu128.nre1-cp313-cp313-manylinux_2_28_x86_64.whl#sha256=f4a82ee93ab966ef30e009ea8e4a2214f3587f09c521c61d940d68fc4d683416
+# upstream torchvision, re-hosted unmodified
+torchvision @ file:///opt/nvidia/nurec-build-deps/wheelhouse/torchvision-0.26.0+cu128-cp313-cp313-manylinux_2_28_x86_64.whl#sha256=cb1f6184a7ba30fba40580e1a01a6604a86c55e79fdda187f40116ee680441ec
+# sam2 pre-built from sdist for Bazel determinism
+sam2 @ file:///opt/nvidia/nurec-build-deps/wheelhouse/sam2-1.1.0+pt2.11.0cu128sm80to120ptx100-cp313-cp313-linux_x86_64.whl#sha256=f075bf815612be798ce057daae4f1fc11cb0af4a456f708a7740970b46d3a409
+# apex built for commit 312acb44f9fe05cab8c67bba6daa0e64d3737863
+apex @ file:///opt/nvidia/nurec-build-deps/wheelhouse/apex-0.1+git312acb4pt2.11.0cu128sm80to120ptx100-cp313-cp313-linux_x86_64.whl#sha256=9ed1c5cb03309fc3a1ce0b67674c3e824487d72cb560a2f9ba86703537c122ea
+# lietorch built for `master` commit e7df86554156b36846008d8ddbcc4d8521a16554
+lietorch @ file:///opt/nvidia/nurec-build-deps/wheelhouse/lietorch-0.3+gite7df865pt2.11.0cu128sm80to120ptx100.nre1-cp313-cp313-linux_x86_64.whl#sha256=2d4607396ed553edc631dc536febf4e60f4affa839bf252976b9c39ab7298fdd
+# mmcv built for commit 3a5fb4b9
+# Keep: no `nurec/` file imports mmcv, but @mmseg_repo does (mmseg/__init__.py, mmseg/apis/inference.py)
+# and apps/av/aux_gen/estimators.py imports mmseg.apis for Mask2Former.
+mmcv @ file:///opt/nvidia/nurec-build-deps/wheelhouse/mmcv-2.2.0+git3a5fb4b9pt2.11.0cu128sm80to120ptx100-cp313-cp313-linux_x86_64.whl#sha256=f2b6ecadb456329c93a39ee7a32d029cb92e1234fee64ceb4589a9cbd38db33d
+# Built from v1.3.0 tag (commit a247368)
+ppisp @ file:///opt/nvidia/nurec-build-deps/wheelhouse/ppisp-1.3.0+gita247368pt2.11.0cu128sm80to120ptx100-cp313-cp313-linux_x86_64.whl#sha256=4fbe8a4bb7a7c2510ec788c6d3d18c33f0a6a02594044d951e688e20cc4333f2
+# tinycudann built for commit 9555f524ce4915b240392f5544cec39cf0e16cd2
+tinycudann @ file:///opt/nvidia/nurec-build-deps/wheelhouse/tinycudann-1.8.6+git9555f52pt2.11.0cu128sm75to120-cp313-cp313-linux_x86_64.whl#sha256=5774cecad48a6c86fa1bd0655a6ba531ac6f6aaf8a80959faca08dd3d341ab3a
+# torch_scatter built for commit 6cf77c420f837a427b0d57965e414d68c1bd89ec
+torch-scatter @ file:///opt/nvidia/nurec-build-deps/wheelhouse/torch_scatter-2.1.2+git6cf77c4pt2.11.0cu128sm80to120ptx100-cp313-cp313-linux_x86_64.whl#sha256=31116b21a39acb9718bb6093665cfd00bd6313387e3aaa7673322bfb552bcc12
+# Mamba-SSM for faster instant_nurec network; only pulled in behind //bazel/conditions:mamba.
+causal-conv1d @ file:///opt/nvidia/nurec-build-deps/wheelhouse/causal_conv1d-1.5.2+git9332030pt2.11.0cu128sm80to120ptx100-cp313-cp313-linux_x86_64.whl#sha256=1dc927116c95865ab2c88768bbebe5eee72988ccb1043575e34168795e6967cd
+mamba-ssm @ file:///opt/nvidia/nurec-build-deps/wheelhouse/mamba_ssm-2.3.1+pt2.11.0cu128sm80to120ptx100-cp313-cp313-linux_x86_64.whl#sha256=5f7e73ad49a449ad3db57714c9a5c5c85f3184f4ca05c0b490d64dbda9607f38
+transformer-engine @ file:///opt/nvidia/nurec-build-deps/wheelhouse/transformer_engine-1.12.0+pt2.11.0cu128sm80to120ptx100.nre1-cp313-cp313-linux_x86_64.whl#sha256=47309f9862de26c3598fbd06baa325c5f5958205923df0f621831cc407832e5f
+# Checkpoint-backed Harmonizer runtime.
+cosmos-predict2 @ file:///opt/nvidia/nurec-build-deps/wheelhouse/cosmos_predict2-1.0.9+nre2-py3-none-any.whl#sha256=8118bbf63d292b76a8a0cf89dd1f5ce674e9d196a3f330a466afa9e580dab2b6
+# decord is pulled in transitively by cosmos-predict2. The PyPI wheel vendors
+# ffmpeg 4.1.6, which the container scan reports as release-blocking, so pin the custom build
+# that links the same LGPL ffmpeg the opencv-python and imageio-ffmpeg wheels carry.
+decord @ file:///opt/nvidia/nurec-build-deps/wheelhouse/decord-0.6.0+nre5-cp313-cp313-manylinux_2_31_x86_64.whl#sha256=53262cb24cc1ae0f28ad44ccdb3b64856c9ac282ba5b1321edf96b6e2459a065

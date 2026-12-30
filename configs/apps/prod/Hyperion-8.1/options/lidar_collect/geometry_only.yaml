@@ -1,0 +1,12 @@
+# @package _global_
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Run the lidar collect on the collector's geometry-only kernels (model.lidar_collect: geometry_only): positions,
+# rotations, scales and densities with the track poses, without the spherical-harmonics and extra-signal traffic; the
+# camera collect is unchanged. It saves training time; the outputs match the full collect (see the leaf's description).
+# Only for a lidar render that needs no features or extra signals (intensity, ray drop): the composite refuses it
+# otherwise. Selected by car2sim_15k.
+
+model:
+  lidar_collect: geometry_only

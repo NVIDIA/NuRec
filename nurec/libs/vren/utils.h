@@ -96,6 +96,46 @@ image_points_to_world_points_shutter_pose_cu(
     const torch::Tensor timestamps_us,   // (2,) tensor with int64 timestamps
     const torch::Tensor image_points);
 
+// Generate complete camera grids from contiguous CUDA float32 [views,2,7] sensor-to-world
+// start/end poses ([tx,ty,tz,qx,qy,qz,qw], unit quaternion) and int64 [views,2] exposure bounds in microseconds.
+// Return owning CUDA float32 [views,height*width,6] rays ([origin_xyz,direction_xyz])
+// and int64 [views,height*width] timestamps, in view order with row-major pixels.
+std::tuple<torch::Tensor, torch::Tensor>
+generate_world_rays_shutter_pose_batch_cu(
+    std::vector<CameraModelParametersVariant> const& camera_model_parameters,
+    torch::Tensor const& poses,
+    torch::Tensor const& timestamps);
+
+// Lens-model tag used to interpret the homogeneous calibration byte table.
+enum class CameraModelKind { Pinhole,
+                             Fisheye,
+                             FTheta };
+
+// Own fixed CUDA calibration reusable across calls; current poses and rays are not cached.
+// Callers retain the pool through consumption and manage ordering for cross-stream use.
+struct CameraModelBatch {
+    // Contiguous CUDA uint8 [num_models, sizeof(CameraModel)], in input calibration order.
+    torch::Tensor storage;
+    CameraModelKind kind; // Common lens type determining each row's object layout.
+    int64_t width;        // Positive image width in pixels, shared by all rows.
+    int64_t height;       // Positive image height in pixels, shared by all rows.
+};
+
+// Upload fixed calibration to the reference tensor's device on the current stream.
+CameraModelBatch prepare_camera_models_cu(
+    std::vector<CameraModelParametersVariant> const& camera_model_parameters,
+    torch::Tensor const& reference);
+
+// Generate fresh rays from contiguous CUDA int64 [views] pool indices, float32 [views,2,7]
+// sensor-to-world start/end poses ([tx,ty,tz,qx,qy,qz,qw], unit quaternion) and int64 [views,2] exposure bounds
+// in microseconds. Return owning CUDA float32 [views,height*width,6] rays
+// ([origin_xyz,direction_xyz]) and int64 [views,height*width] timestamps in row-major pixel order.
+std::tuple<torch::Tensor, torch::Tensor> generate_world_rays_from_camera_models_cu(
+    CameraModelBatch const& models,
+    torch::Tensor const& indices,
+    torch::Tensor const& poses,
+    torch::Tensor const& timestamps);
+
 // LiDAR specific types
 
 torch::Tensor elements_to_sensor_rays_cu(

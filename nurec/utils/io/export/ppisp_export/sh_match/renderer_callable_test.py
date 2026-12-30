@@ -23,13 +23,18 @@ from __future__ import annotations
 import unittest
 
 from dataclasses import dataclass
-from typing import Callable, Dict, Iterable, List, Optional, Tuple, cast
+from types import SimpleNamespace
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, cast
 
 import torch
 import torch.nn as nn
 
 from nurec.utils.batch import DataAndRenderingBatch
-from nurec.utils.io.export.ppisp_export.sh_match.optimization import TrainingViewContext
+from nurec.utils.io.export.ppisp_export.sh_match.optimization import (
+    SHMatchingOptimizationConfig,
+    TrainingViewContext,
+    _setup_optimization_parameters,
+)
 from nurec.utils.io.export.ppisp_export.sh_match.renderer_callable import (
     SH_FIT_PARAMETER_NAMES,
     SINGLE_NODE_FALLBACK_KEY,
@@ -164,12 +169,14 @@ class _FakeModel(SHMatchRenderableModel):
         self,
         rendering_data: object,
         is_training_batch: bool = False,
+        gaussian_nodes: Optional[List[str]] = None,
     ) -> Dict[str, torch.Tensor]:
         del rendering_data, is_training_batch
         if self._rng_probe is not None and self._rng_probe.consume_per_call > 0:
             sample = torch.rand(self._rng_probe.consume_per_call)
             self._rng_probe.last_random_value = sample.detach().clone()
-        nodes = list(self.gaussians_nodes.values())
+        node_ids = self.get_gaussians_node_ids() if gaussian_nodes is None else gaussian_nodes
+        nodes = [self.gaussians_nodes[node_id] for node_id in node_ids]
         feat = torch.cat([n.features_albedo for n in nodes], dim=0)
         spec = torch.cat([n.features_specular for n in nodes], dim=0)
         dens = torch.cat([n.densities for n in nodes], dim=0)
@@ -181,6 +188,9 @@ class _FakeModel(SHMatchRenderableModel):
 
     def get_n_active_features(self) -> int:
         return 1
+
+    def get_gaussians_node_ids(self) -> List[str]:
+        return list(self.gaussians_nodes)
 
 
 def _make_view(*, batch_idx: int = 0) -> TrainingViewContext:
@@ -735,6 +745,54 @@ class IterGaussianNodesTest(unittest.TestCase):
         keys_first = [k for k, _ in iter_gaussian_nodes(composite)]
         keys_second = [k for k, _ in iter_gaussian_nodes(composite)]
         self.assertEqual(keys_first, keys_second)
+
+
+# =============================================================================
+# Simuli LiDAR-only layers
+# =============================================================================
+
+
+class LidarOnlyLayersStayOutOfTheFitTest(unittest.TestCase):
+    """The camera never renders the Simuli `lidar_layers`, and the point-based USD drops them, so the SH-match
+    fit must neither render nor optimize them: changing only a LiDAR-only layer leaves both fit renders and the
+    optimizer's parameters unchanged."""
+
+    def _model(self, *, split: bool) -> _FakeModel:
+        model = _FakeModel((("background", 4), ("background_depth", 3)))
+        cast(Any, model).config = SimpleNamespace(lidar_layers=["background_depth"] if split else None)
+        return model
+
+    def _perturb_lidar_only_layer(self, model: _FakeModel) -> None:
+        with torch.no_grad():
+            for name in SH_FIT_PARAMETER_NAMES:
+                getattr(model.gaussians_nodes["background_depth"], name).add_(5.0)
+
+    def test_lidar_only_layers_do_not_change_the_fit_renders(self) -> None:
+        for split in (True, False):
+            with self.subTest(split=split):
+                model = self._model(split=split)
+                reference_render, live_render = make_sh_match_render_callables(model, snapshot_sh_fit_parameters(model))
+                view = _make_view()
+                with torch.no_grad():
+                    reference, live = reference_render(view), live_render(view)
+                self._perturb_lidar_only_layer(model)
+                with torch.no_grad():
+                    unchanged = torch.equal(reference_render(view), reference) and torch.equal(live_render(view), live)
+                # Without the split the layer is an ordinary camera layer, so the perturbation must show.
+                self.assertEqual(unchanged, split)
+
+    def test_lidar_only_layers_are_not_snapshotted_or_optimized(self) -> None:
+        model = self._model(split=True)
+        self.assertEqual([node_id for node_id, _ in iter_gaussian_nodes(model)], ["background"])
+        self.assertEqual(set(snapshot_sh_fit_parameters(model).per_node), {"background"})
+
+        optimizer = _setup_optimization_parameters(cast(Any, model), SHMatchingOptimizationConfig(device="cpu"))
+        optimized = {id(param) for group in optimizer.param_groups for param in group["params"]}
+        lidar_node = model.gaussians_nodes["background_depth"]
+        for name in SH_FIT_PARAMETER_NAMES:
+            self.assertNotIn(id(getattr(lidar_node, name)), optimized)
+            self.assertFalse(getattr(lidar_node, name).requires_grad)
+            self.assertIn(id(getattr(model.gaussians_nodes["background"], name)), optimized)
 
 
 if __name__ == "__main__":

@@ -29,7 +29,7 @@ UpgradeFunc = Callable[[DictConfig], DictConfig]
 
 @dataclass
 class ConfigUpgrade:
-    """Struct to hold config upgrade functions and their metadata."""
+    """A versioned upgrade that returns a new config without mutating its input."""
 
     from_version: Version
     to_version: Version
@@ -98,13 +98,14 @@ _LEGACY_INSTANT_NUREC_NAMES = {
 }
 
 
-def _upgrade_legacy_instant_nurec_names(cfg: DictConfig) -> DictConfig:
-    """Translate saved config discriminators before schema validation or version checks."""
+def _prepare_config_for_upgrade(cfg: DictConfig) -> DictConfig:
+    """Normalize legacy names and isolate configs containing interpolation."""
     tree = OmegaConf.to_container(cfg, resolve=False)
     changed = False
+    interpolated = False
 
     def visit(value: object) -> None:
-        nonlocal changed
+        nonlocal changed, interpolated
         if isinstance(value, dict):
             name = value.get("name")
             if isinstance(name, str) and name in _LEGACY_INSTANT_NUREC_NAMES:
@@ -115,34 +116,29 @@ def _upgrade_legacy_instant_nurec_names(cfg: DictConfig) -> DictConfig:
         elif isinstance(value, list):
             for child in value:
                 visit(child)
+        elif isinstance(value, str) and "${" in value:
+            interpolated = True
 
     visit(tree)
-    return cast(DictConfig, OmegaConf.create(tree)) if changed else cfg
+    if changed:
+        return cast(DictConfig, OmegaConf.create(tree))
+    # Resolving an interpolation can populate the caller's resolver cache.
+    return cfg.copy() if interpolated else cfg
 
 
 def upgrade_config(orig_cfg: DictConfig, version_target: Version | None = None) -> DictConfig:
+    """Return an independent config upgraded to the requested version.
+
+    With no target, use the current package version. If that is unavailable,
+    apply all applicable upgrades. Unversioned configs, instant_nurec training
+    configs, and configs at or above the target skip version upgrades.
+    Legacy names are still normalized.
+
+    Upgrades may resolve interpolations; the input and its resolver cache
+    remain unchanged. Invalid version metadata, unsupported renderer migrations,
+    and conflicting renamed keys raise ValueError.
     """
-    Upgrade a configuration dictionary to the latest or specified target version.
-
-    This function takes a configuration in the form of a DictConfig (typically loaded from YAML or OmegaConf),
-    checks its version, and applies a series of upgrade transformations to bring it up to the specified target version.
-    If no target version is provided, the current package version is used.
-
-    Args:
-        orig_cfg (DictConfig): The original configuration to upgrade.
-        version_target (Version | None, optional): The target version to upgrade to. If None, uses the current version.
-
-    Returns:
-        DictConfig: The upgraded configuration dictionary.
-
-    Raises:
-        ValueError: If the original configuration version is too old to upgrade.
-
-    Notes:
-        - The function applies upgrades in sequence, starting from the original version up to the target version.
-        - If the configuration is already at the target version, it is returned unchanged.
-    """
-    cfg = _upgrade_legacy_instant_nurec_names(orig_cfg.copy())
+    cfg = _prepare_config_for_upgrade(orig_cfg)
 
     if version_target is None:
         version_target = get_version()
@@ -153,12 +149,12 @@ def upgrade_config(orig_cfg: DictConfig, version_target: Version | None = None) 
 
     if "version" not in cfg or cfg.version is None:
         log.warning("Configuration contains no version info, assuming that no upgrade to the config is needed")
-        return cfg
+        return cfg.copy() if cfg is orig_cfg else cfg
 
     # Do not upgrade instant_nurec training config as it is not supported yet.
     if OmegaConf.select(cfg, "dataset.name", default=None) == "instant_nurec":
         log.info("Skipping instant_nurec training config upgrade as it is not supported yet.")
-        return cfg
+        return cfg.copy() if cfg is orig_cfg else cfg
 
     original_version: DictConfig = cfg.version
     version_cur = Version.model_validate(original_version)
@@ -170,7 +166,7 @@ def upgrade_config(orig_cfg: DictConfig, version_target: Version | None = None) 
         log.info(
             f"Config v{version_cur.semantic_string()} is already compatible with NuRec v{version_target.semantic_string()}, no upgrade needed"
         )
-        return cfg
+        return cfg.copy() if cfg is orig_cfg else cfg
 
     if version_target is None:
         log.info(f"Upgrading config from {version_cur.semantic_string()} to latest compatible version...")
@@ -205,6 +201,9 @@ def upgrade_config(orig_cfg: DictConfig, version_target: Version | None = None) 
             cfg.version.git_commit_sha_short = "00000000"
             cfg.version.git_commit_date = datetime.now().isoformat()
 
+    # Version upgrades return independent configs; a version gap may run none.
+    if cfg is orig_cfg:
+        cfg = cfg.copy()
     if version_target is not None:
         # Post-condition is that the config version corresponds to the current NuRec version:
         cfg.version.version_string = version_target.semantic_string()

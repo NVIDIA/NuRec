@@ -14,7 +14,7 @@ import torch
 
 from torch import nn
 
-from nurec.config.model import CalibConfig
+from nurec.config.model import OFF_RECIPE_CALIB, OFF_RECIPE_CULL_LEAVES, CalibConfig
 from nurec.config.trainer import TrainerConfig
 from nurec.datasets.summary import DataSourceSummary
 from nurec.models.base import BaseModel
@@ -29,7 +29,7 @@ from nurec.utils.batch import (
     RenderingBatch,
     RenderingData,
 )
-from nurec.utils.optim import OptimizerLRSchedulerConfig, configure_optimizers
+from nurec.utils.optim import OptimizerLRSchedulerConfig, PoseLM, configure_optimizers
 from nurec.utils.trainer import adjust_step_for_world_size
 from nurec.utils.types import RigTrajectories
 
@@ -145,6 +145,59 @@ class FreePoseCalib(BaseCalib):
             assert self.lidar_view_geometry.embeds is not None
             parameters.extend(list(self.lidar_view_geometry.embeds.parameters()))
         return parameters
+
+    def configure_optimizers(self, name_prefix: str = "") -> list[OptimizerLRSchedulerConfig]:
+        """The calibration optimizer; a PoseLM optimizer is bound here to the camera view geometry's ray stash, which
+        turns the stash on (it is off otherwise)."""
+        optimizers = super().configure_optimizers(name_prefix)
+        pose_lm = [entry["optimizer"] for entry in optimizers if isinstance(entry["optimizer"], PoseLM)]
+        if not pose_lm:
+            return optimizers
+        if len(pose_lm) != 1:
+            raise ValueError(f"FreePoseCalib: expected one PoseLM optimizer, got {len(pose_lm)}")
+        geometry = self.camera_view_geometry
+        if geometry is None or not geometry.enable_calib or geometry.embeds is None:
+            raise ValueError(
+                "calib.optimizer.name=pose_lm steps the camera pose offsets: model.calib.camera.enabled must be true"
+            )
+        # trainer.world_size counts the processes of every node (TrainerConfig refuses one that is not num_nodes x
+        # device_count), the same count the parse-time check in NuRecConfig reads.
+        world_size = int(getattr(self.trainer_config, "world_size", 1))
+        if world_size != 1:
+            raise ValueError(
+                f"calib.optimizer.name=pose_lm steps from one rank's ray stash; trainer.world_size is {world_size}. To "
+                f"train on several processes select {OFF_RECIPE_CALIB}; on car2sim_15k also set "
+                f"{OFF_RECIPE_CULL_LEAVES}, which train in one process only"
+            )
+        optimizer = pose_lm[0]
+        precision = getattr(self.trainer_config, "precision", "32")
+        if str(precision) in ("16", "16-mixed", "16-no-cast"):
+            # Lightning's 16-bit mixed precision scales the loss before the backward (GradScaler), so the ray gradients
+            # the stash's hook keeps are multiplied by the scaler's scale (65536 at the start, then moved up and down
+            # by the scaler). GradScaler.unscale_ unscales the pose offsets' .grad only, which PoseLM never reads: every
+            # step would come out about 1/scale of its size, silently. "16-no-cast" runs as "16-mixed" with
+            # MixedPrecisionNoCastPlugin, which has a GradScaler too (nurec/run/main.py). The scaler would also refuse
+            # PoseLM outright: the pose chain is built without autograd, so the pose offsets have no gradient for it to
+            # unscale. "bf16-mixed" has no GradScaler (Lightning refuses one with bf16), so it is allowed.
+            raise ValueError(
+                f"calib.optimizer.name=pose_lm cannot run with trainer.precision={precision!r}: that precision scales "
+                "the loss through a gradient scaler: the LM step reads the scaled ray gradients (its steps would "
+                "shrink by the scale), and the pose chain, built without autograd, leaves the scaler no gradient to "
+                f"unscale; use a precision without a gradient scaler (32 or bf16-mixed), or select {OFF_RECIPE_CALIB} "
+                "to keep this precision"
+            )
+        optimizer.bind(geometry.embeds.weight, geometry.take_pose_lm_stash, stash_peek=geometry.peek_pose_lm_stash)
+        geometry.pose_lm_stash_enabled = True
+        # The side-stream step's ordering reaches the view geometry here (the contract is on PoseLM): a pose offset read
+        # and a checkpoint of the rows both wait for the last step's kernels first.
+        geometry.pose_lm_before_read = optimizer.synchronize_pending
+        if geometry.pose_lm_state_dict_hook is not None:
+            geometry.pose_lm_state_dict_hook.remove()
+        geometry.pose_lm_state_dict_hook = geometry.embeds.register_state_dict_pre_hook(
+            lambda module, prefix, keep_vars: optimizer.synchronize_pending()
+        )
+        log.info("FreePoseCalib: camera pose offsets stepped by PoseLM (%s)", optimizer.settings)
+        return optimizers
 
     def forward(
         self, data_batch: DataBatch, skip_calib: bool = False, global_step_for_prober: Optional[int] = None

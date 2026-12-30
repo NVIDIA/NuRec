@@ -342,11 +342,14 @@ class KelvinStaticLayer(KelvinLayer):
             rotations = torch.nn.functional.normalize(rotations, dim=1)
             scales = torch_scatter.scatter_add(self.scales * weights, inverse_indices, dim=0)
 
-        # For semantic_class, pick the class of the highest-confidence Gaussian in each voxel
+        # Pick the first maximum-confidence Gaussian, with ties stable for a fixed input order.
         semantic_class: torch.Tensor | None = None
         if self.semantic_class is not None:
-            _, argmax_indices = torch_scatter.scatter_max(confidence, inverse_indices, dim=0)
-            semantic_class = self.semantic_class[argmax_indices]
+            candidate_indices = torch.arange(len(self), device=self.device())
+            candidate_indices.masked_fill_(confidence != confidence_voxel_max[inverse_indices], len(self))
+            selected_indices = torch.full_like(confidence_voxel_max, len(self), dtype=torch.long)
+            selected_indices.scatter_reduce_(0, inverse_indices, candidate_indices, reduce="amin")
+            semantic_class = self.semantic_class[selected_indices]
 
         # For normals, weighted-average and renormalize (collapses if cancel out, fall back to zero vector).
         normals: torch.Tensor | None = None

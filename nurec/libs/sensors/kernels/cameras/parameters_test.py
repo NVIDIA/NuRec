@@ -286,6 +286,30 @@ class TestCameraProjections(unittest.TestCase):
                     min_2d_norm=1e-6,
                 )
 
+    def test_ftheta_transform_uses_kernel_pixel_coordinates(self):
+        affine = torch.tensor([[1.2, 0.1], [-0.2, 1.0]], requires_grad=True)
+        projection = FThetaProjection.from_components(
+            principal_point=torch.tensor([960.0, 540.0]),
+            fw_poly=torch.tensor([0.0, 200.0]),
+            bw_poly=torch.tensor([0.0, 0.005]),
+            A=affine,
+            Ainv=torch.linalg.inv(affine),
+            dfw_poly=torch.tensor([200.0]),
+            dbw_poly=torch.tensor([0.005]),
+            reference_poly=FThetaPolynomialType.FORWARD,
+            max_angle=1.8,
+            newton_iterations=10,
+            min_2d_norm=1e-6,
+        )
+        transformed = projection.transform((0.5, 0.25), (10.0, 3.0))
+        torch.testing.assert_close(transformed.principal_point, torch.tensor([470.0, 132.0]))
+        expected_A = affine * torch.tensor([[2.0], [1.0]])
+        expected_inverse = torch.linalg.inv(expected_A)
+        torch.testing.assert_close(transformed.Ainv, expected_inverse)
+        (actual_grad,) = torch.autograd.grad(transformed.Ainv.sum(), (affine,))
+        (expected_grad,) = torch.autograd.grad(expected_inverse.sum(), (affine,))
+        torch.testing.assert_close(actual_grad, expected_grad)
+
     def test_ftheta_creation(self):
         """Test FThetaProjection creation via from_components."""
         projection = FThetaProjection.from_components(

@@ -110,16 +110,16 @@ class TestRowOffsetStructuredSpinningLidarModel(CommonTestCase):
 
     def test_elements_to_sensor_angles(self):
         sensor_angles_cc = vren.elements_to_sensor_angles(self.parameters, self.elements)
-        sensor_angles_py = self.ncore_model.elements_to_sensor_angles(self.elements)
+        sensor_angles_py = self.ncore_model.elements_to_sensor_angles(self.elements).sensor_angles
         self.check(sensor_angles_cc, sensor_angles_py)
 
     def test_elements_to_sensor_rays(self):
         sensor_rays_cc = vren.elements_to_sensor_rays(self.parameters, self.elements)
-        sensor_rays_py = self.ncore_model.elements_to_sensor_rays(self.elements)
+        sensor_rays_py = self.ncore_model.elements_to_sensor_rays(self.elements).sensor_rays
         self.check(sensor_rays_cc, sensor_rays_py)
 
     def test_sensor_angles_to_sensor_rays(self):
-        sensor_angles = self.ncore_model.elements_to_sensor_angles(self.elements)
+        sensor_angles = self.ncore_model.elements_to_sensor_angles(self.elements).sensor_angles
         py = self.ncore_model.sensor_angles_to_sensor_rays(sensor_angles)
         cc = vren.sensor_angles_to_sensor_rays(self.parameters, sensor_angles)
         sensor_rays_py, valid_flags_py = py.sensor_rays, py.valid_flag
@@ -145,11 +145,11 @@ class TestRowOffsetStructuredSpinningLidarModel(CommonTestCase):
         self.check(sensor_angles, sensor_angles_direct)
 
     def test_angle_conversion_py(self):
-        sensor_rays = self.ncore_model.elements_to_sensor_rays(self.elements)
+        sensor_rays = self.ncore_model.elements_to_sensor_rays(self.elements).sensor_rays
         py = self.ncore_model.sensor_rays_to_sensor_angles(sensor_rays)
         sensor_angles, valid_flags = py.sensor_angles, py.valid_flag
         assert torch.all(valid_flags)
-        sensor_angles_direct = self.ncore_model.elements_to_sensor_angles(self.elements)
+        sensor_angles_direct = self.ncore_model.elements_to_sensor_angles(self.elements).sensor_angles
         self.check(sensor_angles, sensor_angles_direct)
 
     def test_angle_conversion(self):

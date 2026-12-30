@@ -49,6 +49,7 @@ from nurec.config.component_only import (
     ScopeRegion,
     _entry_has_disabled_partition,
     _entry_has_non_disabled_population,
+    component_only_parent,
     resolve_layer_masks,
 )
 
@@ -347,7 +348,9 @@ def build_mask_spec(
     carved: dict[str, LayerRegionSpec] = {}
     disabled_track_regions: dict[str, LayerRegionSpec] = {}
     for layer_id in model_layers:
-        if layer_id == BACKGROUND_LAYER_ID:
+        # LiDAR-depth twins render no camera pixels and background extensions are part of the residual, so neither
+        # owns a camera-loss region.
+        if layer_id == BACKGROUND_LAYER_ID or component_only_parent(layer_id, model_layers) is not None:
             continue
         entry = component_only.layers.get(layer_id)
         track_states = layer_track_states.get(layer_id) if layer_track_states is not None else None

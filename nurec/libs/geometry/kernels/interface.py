@@ -10,4 +10,3 @@ import torch  # noqa: F401
 
 
 libquaternion_slang_cc: Any = importlib.import_module("nurec.libs.geometry.kernels.libquaternion_slang_cc")
-libpose_kernels_slang_cc: Any = importlib.import_module("nurec.libs.geometry.kernels.libpose_kernels_slang_cc")

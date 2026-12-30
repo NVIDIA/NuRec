@@ -1,0 +1,158 @@
+# @package _global_
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Opt-in SimULI recipe for the Hyperion production rig and Maglev workflows.
+# Own the architecture here so experimental tuning cannot change production runs.
+# The experimental ClipGT preset inherits this recipe and selects four cameras.
+#
+# This is a complete recipe comparison with car2sim_lidar, not an anchor-only
+# ablation: it also changes initialization to lidar_rig_trajectory, LiDAR SH degree
+# to 3, the raydrop threshold to 0.8 and validation settings. Keep those settings
+# matched explicitly when measuring the effect of the anchor architecture alone.
+# Camera geometry is anchored to background_depth and dynamic_rigids_depth;
+# road_depth shares road's initialization without an anchor loss. LiDAR renders
+# the depth populations only. The additional far-field layer is camera-only.
+# Workflow reconstruction_args supply dataset.path, lidar_ids and duration.
+
+defaults:
+  - /apps/prod/Hyperion-8.1/car2sim_lidar
+  - /model/gaussians/models@model.layers.background_depth: sh_gaussians
+  - /model/gaussians/initialization@model.layers.background_depth.initialization: lidar_rig_trajectory
+  - /model/gaussians/extra_signal@model.layers.background_depth.extra_signal: [semantic_logits, intensity, raydrop]
+  - /model/gaussians/models@model.layers.background_far: sh_gaussians
+  - /model/gaussians/initialization@model.layers.background_far.initialization: lidar_rig_trajectory
+  - /model/gaussians/extra_signal@model.layers.background_far.extra_signal: [semantic_logits, intensity, raydrop]
+  - /model/gaussians/models@model.layers.dynamic_rigids_depth: rigid_gaussians
+  - /model/gaussians/initialization@model.layers.dynamic_rigids_depth.initialization: lidar_dynamic_tracks
+  - /model/tracks_calib@model.layers.dynamic_rigids_depth.tracks_calib: skip
+  - /model/gaussians/extra_signal@model.layers.dynamic_rigids_depth.extra_signal: [semantic_logits, intensity, raydrop]
+  - /model/gaussians/models@model.layers.road_depth: sh_gaussians
+  - /model/gaussians/initialization@model.layers.road_depth.initialization: lidar_ground_mesh_road
+  - /model/gaussians/extra_signal@model.layers.road_depth.extra_signal: [semantic_logits, intensity, raydrop]
+  - override /model/gaussians/initialization@model.layers.background.initialization: lidar_rig_trajectory
+  - _self_
+
+dataset:
+  camera_ids:
+    - camera_front_wide_120fov
+    - camera_front_tele_30fov
+    - camera_cross_right_120fov
+    - camera_cross_left_120fov
+    - camera_rear_left_70fov
+    - camera_rear_right_70fov
+  val_camera_ids:
+    - camera_front_wide_120fov
+    - camera_front_tele_30fov
+    - camera_cross_right_120fov
+    - camera_cross_left_120fov
+    - camera_rear_left_70fov
+    - camera_rear_right_70fov
+
+  lidar_ids: [lidar_gt_top_p128]
+  aux_data: true
+  train_sequential_lidar: true
+  val_lidar: true
+  n_val_image_subsample: 4
+
+model:
+  lidar_layers: [background_depth, road_depth, dynamic_rigids_depth]
+  strategy:
+    add:
+      # The car2sim base runs the TamingGS proxy schedule, which grows the base's layers to max_n_gaussians
+      # and raises if they start above it. Keep the layers Simuli adds at their initial count so only the
+      # base's layers grow (their budget stays the baseline's). vehicle_lights is the base's own entry.
+      fixed_count_layer_ids: [vehicle_lights, background_depth, road_depth, dynamic_rigids_depth, background_far]
+    # Give each of those layers its own relocation pool. In the shared pool their dead Gaussians would be
+    # relocated into the base's layers, growing them off the TamingGS schedule while draining the LiDAR
+    # layers. The caps are unused: fixed_count_layer_ids keeps these pools from growing.
+    independent_layer_max_n_gaussians:
+      background_depth: 1
+      road_depth: 1
+      dynamic_rigids_depth: 1
+      background_far: 1
+  layers:
+    background:
+      anchor_layer: background_depth
+      initialization:
+        num_near_points: 0
+        num_far_points: 0
+      particle:
+        lidar_extra_signal_sph_degree: 3
+    road:
+      particle:
+        lidar_extra_signal_sph_degree: 3
+    dynamic_rigids:
+      anchor_layer: dynamic_rigids_depth
+      particle:
+        lidar_extra_signal_sph_degree: 3
+    dynamic_deformables:
+      particle:
+        lidar_extra_signal_sph_degree: 3
+    # `cones` and `vehicle_lights` come from the car2sim base (construction_barriers /
+    # vehicle_light_layer options). They are camera-only layers, but `_get_layers_config` requires
+    # lidar_extra_signal_dim * sph_dim to be IDENTICAL across every instantiated node, so they must
+    # carry the same degree as the rest or model construction raises ValueError. `vehicle_lights` is
+    # skipped on clips without SAM3 masks; it still needs the override for clips that do have them.
+    cones:
+      particle:
+        lidar_extra_signal_sph_degree: 3
+    vehicle_lights:
+      particle:
+        lidar_extra_signal_sph_degree: 3
+    background_depth:
+      depth_twin_of: background
+      create_unique_gaussian_ids: true
+      initialization:
+        num_near_points: 0
+        num_far_points: 0
+      particle:
+        lidar_extra_signal_sph_degree: 3
+    background_far:
+      # The synthetic near/far points a single-set model keeps in background, split out so the
+      # background <-> background_depth pair holds only LiDAR geometry; part of background's residual.
+      extends_background: true
+      initialization:
+        num_point_cloud_points: 0
+        num_near_points: 200_000
+        num_far_points: 200_000
+      particle:
+        lidar_extra_signal_sph_degree: 3
+    dynamic_rigids_depth:
+      depth_twin_of: dynamic_rigids
+      create_unique_gaussian_ids: true
+      # Its tracks are dynamic_rigids' tracks; follow that layer's calibrated motion (tracks_calib stays skip).
+      motion_source_layer: dynamic_rigids
+      initialization:
+        symmetric_axis: "Y"
+      particle:
+        lidar_extra_signal_sph_degree: 3
+    road_depth:
+      depth_twin_of: road
+      class_labels: ["road"]
+      particle:
+        lidar_extra_signal_sph_degree: 3
+
+system:
+  test:
+    metrics:
+      ssim:
+        enabled: true
+      lpips:
+        enabled: true
+    lidar:
+      raydrop_threshold: 0.8
+
+loss:
+  anchor_loss:
+    fn: abs
+    reduce: {name: mean}
+    lambda_: 0.3
+    anchor_layer_detach: true
+  lidar:
+    lambda_: 0.05
+  intensity:
+    lambda_: 1.0
+  raydrop:
+    fn: mse
+    lambda_: 0.1

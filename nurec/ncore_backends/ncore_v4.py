@@ -141,6 +141,7 @@ class NCoreV4Backend:
             intrinsics_component_group_name=request.intrinsics_component_group,
             masks_component_group_name=request.masks_component_group,
             cuboids_component_group_name=request.cuboids_component_group,
+            motion_compensator_parameters=request.motion_compensator_parameters(),
         )
 
     def get_sequence_part_info(self, sequence_loader: ncore.data.SequenceLoaderProtocol) -> SequencePartInfo:
@@ -170,7 +171,8 @@ class NCoreV4Backend:
         lidar_sensor: ncore.data.LidarSensorProtocol,
     ) -> ncore.data.ConcreteLidarModelParametersUnion | None:
         if not isinstance(lidar_sensor, ncore.data.LidarSensorProtocol):
-            raise ValueError(f"Unsupported NCore lidar sensor type: {type(lidar_sensor)}")
+            # TypeError, not ValueError: the CW/CCW fallback handles the ValueError of NCore's parameter validation
+            raise TypeError(f"Unsupported NCore lidar sensor type: {type(lidar_sensor)}")
         parameters = lidar_sensor.model_parameters
         return require_concrete_lidar_parameters(parameters)
 

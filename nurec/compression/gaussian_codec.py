@@ -57,6 +57,14 @@ _LAYER_PREFIXES = (
     "gaussians_nodes.road",
     "gaussians_nodes.dynamic_rigids",
     "gaussians_nodes.dynamic_deformables",
+    "gaussians_nodes.static_rigids",
+    "gaussians_nodes.traffic_light",
+    "gaussians_nodes.vehicle_lights",
+    "gaussians_nodes.static_vehicle_lights",
+)
+
+_TEMPORAL_ALBEDO_KEYS = frozenset(
+    f"gaussians_nodes.{layer}.features_albedo" for layer in ("vehicle_lights", "static_vehicle_lights")
 )
 
 _DEFORMABLE_PREFIXES = (
@@ -128,6 +136,7 @@ _LAYER_TENSOR_SHAPES: dict[str, tuple[object, ...]] = {
     "rotations": (4,),
     "features_specular": (_SH_TOTAL_COLS,),
     "features_albedo": (..., 3),
+    "mcmc_position_anchor": (3,),
 }
 # Add new row-aligned Gaussian tensors here, or culling and Morton sorting will
 # not keep them aligned with positions.
@@ -137,6 +146,10 @@ _PER_GAUSSIAN_TENSOR_NAMES = (
     | {
         "gaussian_cuboid_ids",
         "deformation_table.global_row_ids",
+        # Simuli anchor: anchors refer to ids, not rows, so culling and sorting keep them valid.
+        "gaussian_anchor_ids",
+        "gaussian_unique_ids",
+        "motion_basis_coefficients",
     }
 )
 
@@ -155,19 +168,26 @@ _LEVELS: dict[int, _Level] = {
     9: _Level(36, 16, 8, 8, 8, "fp16_offset"),
 }
 
-# Tuned per-layer page policy. Static layers preserve quality with more
-# leaves; dynamic layers use larger pages to keep sidecars small.
+# Background and road use smaller pages; other layers limit sidecar size.
 _DEFAULT_PAGE_MIN_ELEMENTS: dict[str, int] = {
     "background": 256,
     "road": 256,
     "dynamic_rigids": 2048,
     "dynamic_deformables": 2048,
+    "static_rigids": 2048,
+    "traffic_light": 2048,
+    "vehicle_lights": 2048,
+    "static_vehicle_lights": 2048,
 }
 _DEFAULT_PAGE_MAX_COUNT: dict[str, int] = {
     "background": 200,
     "road": 200,
     "dynamic_rigids": 100,
     "dynamic_deformables": 100,
+    "static_rigids": 100,
+    "traffic_light": 100,
+    "vehicle_lights": 100,
+    "static_vehicle_lights": 100,
 }
 
 
@@ -190,6 +210,7 @@ def pack(
             Must be in [0, 1). Defaults to 0.005.
         compression_level: Storage level in [0, 9]. Defaults to 9. Higher
             levels use smaller position, appearance, and geometry budgets.
+            Levels 3-9 store deformation offsets in fp16 when in range.
         preserve_extra_signal_tensors: Per-Gaussian `*_extra_signal` tensor leaf
             names to keep. Values are whole tensor leaves such as
             "lidar_extra_signal", not individual configured signal names such as
@@ -222,9 +243,9 @@ def unpack(
 ) -> dict[str, typing.Any]:
     """Restore a state dict from compact tensors.
 
-    Returned floating-point tensors use the input tensors' device. Metadata
-    records skipped tensors, which unpack() restores as zeros. Known Gaussian
-    rows stay in Morton order.
+    Packed floating-point tensors are restored as fp32 on their input device.
+    Skipped tensors become zeros with their recorded shape and dtype. Known
+    Gaussian rows stay in Morton order.
 
     Args:
         tensors: Packed tensors returned by pack(). The input mapping is copied
@@ -329,7 +350,7 @@ def _pack(
     for prefix in _LAYER_PREFIXES:
         _morton_sort_layer(tensors, prefix, position_mode=level.position_mode)
 
-    _fp16_auxiliary(tensors, skip_albedo=level.albedo_bits is not None)
+    _fp16_auxiliary(tensors, level)
     _quantize_geometry(tensors, density_bits=level.density_bits, scale_bits=level.scale_bits)
     _pack_rotations(tensors, rotation_bits=level.rotation_bits)
 
@@ -777,19 +798,31 @@ def _drop_empty_layer(
 
 def _fp16_auxiliary(
     tensors: dict[str, torch.Tensor],
-    skip_albedo: bool = False,
+    level: _Level,
 ) -> None:
-    """Downcast auxiliary fp32 tensors.
+    """Downcast auxiliary tensors allowed by the storage level.
 
-    skip_albedo leaves features_albedo in fp32 for the albedo PCA path.
+    Keep PCA input in fp32. Motion columns and temporal light colors retain
+    fp32 when their range exceeds fp16.
     """
     saved = 0
     for key in list(tensors):
         t = tensors[key]
-        segments = key.split(".")
-        if t.dtype != torch.float32 or _FP16_PATTERNS.isdisjoint(segments):
+        if t.dtype != torch.float32:
             continue
-        if key.endswith(".features_albedo") and (skip_albedo or not _is_known_layer_tensor(key, "features_albedo")):
+        motion = ".deformation_table.storage.columns." in key
+        if motion:
+            if level.position_mode != "fp16_offset":
+                continue
+        elif _FP16_PATTERNS.isdisjoint(key.split(".")):
+            continue
+        if motion or key in _TEMPORAL_ALBEDO_KEYS:
+            if bool((t.abs() > torch.finfo(torch.float16).max).any()):
+                _logger.warning("%s exceeds fp16 range; retaining fp32", key)
+                continue
+        elif key.endswith(".features_albedo") and (
+            level.albedo_bits is not None or not _is_known_layer_tensor(key, "features_albedo")
+        ):
             continue
         tensors[key] = t.half()
         saved += t.nbytes // 2
@@ -1441,7 +1474,7 @@ def _quantize_albedo(
     tensors: dict[str, torch.Tensor],
     albedo_total_bits: int,
 ) -> None:
-    """Quantize known-layer albedo features.
+    """Quantize known-layer albedo except temporal light colors.
 
     Albedo may be shaped (N, 3) or (N, M, 3). The budget is per RGB triple.
 
@@ -1455,6 +1488,8 @@ def _quantize_albedo(
     """
     total_saved = 0
     for key in _known_layer_keys(tensors, "features_albedo"):
+        if key in _TEMPORAL_ALBEDO_KEYS:
+            continue
         albedo = tensors.pop(key)
         if albedo.dtype != torch.float32:
             raise ValueError(f"{key!r} must be float32 for PCA albedo quantization, got {albedo.dtype}")

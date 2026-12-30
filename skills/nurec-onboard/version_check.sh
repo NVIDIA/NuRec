@@ -128,7 +128,9 @@ fi
 
 # --- 4. NCore links -----------------------------------------------------------
 
-expected="v$version"
+# NCore tags releases in SemVer form: map PEP 440 pre-releases of the pip pin to it
+# (e.g. 20.0.0a1 -> v20.0.0-alpha.1, 20.0.0b2 -> v20.0.0-beta.2, 20.0.0rc1 -> v20.0.0-rc.1).
+expected="v$(printf '%s' "$version" | sed -E 's/^([0-9]+\.[0-9]+\.[0-9]+)a([0-9]+)$/\1-alpha.\2/; s/^([0-9]+\.[0-9]+\.[0-9]+)b([0-9]+)$/\1-beta.\2/; s/^([0-9]+\.[0-9]+\.[0-9]+)rc([0-9]+)$/\1-rc.\2/')"
 links_ok=1
 # git grep -no emits file:line:URL for every NCore blob link in tracked files.
 while IFS= read -r hit; do

@@ -1,0 +1,79 @@
+# @package _global_
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Dynamic-deformable (pedestrian and cyclist) optimizer with the scale rate doubled: optimizers.2.params.scales.args.lr
+# 0.005 -> 0.01. Every other entry is the layer's default list (model/gaussians/models/sh_gaussians.yaml).
+#
+# Why: in a shortened run (car2sim_15k, 15k optimizer steps) the deformable layer ends with up to twice the 30k
+# reference's rows held as a faint haze at about 0.7x the reference's splat size, and the shared relocation pool drains
+# the small tracks; on an unlucky seed the layer collapses (7 of 72 tracks left, -4.7 dB on the pedestrian tiles of
+# that clip). Larger splats carry more contribution per row, so fewer rows die in the pool: the layer ends with fewer,
+# more opaque, larger splats, and no collapse was seen in fifteen runs (the recipe without it collapsed in one of
+# fifteen). Measured on nine clips against the same recipe with the 0.005 rate: pedestrian tiles +0.09 dB, vehicle tiles
+# +0.09, frame PSNR +0.007, 9 s shorter per run. Where the splats were already as large as the reference's, pedestrian
+# tiles lose up to 0.28 dB and larger splats bleed into neighbouring static tiles (up to -0.10 dB on one clip).
+#
+# The full optimizer list is one atomic option because OmegaConf replaces optimizer lists instead of merging individual
+# parameter entries; keep it identical to sh_gaussians.yaml's list apart from the scale rate.
+
+model:
+  layers:
+    dynamic_deformables:
+      optimizers:
+        - name: ${model.gaussian_optimizer_name}
+          args:
+            lr: 0.01
+            eps: 1.e-15
+            betas: [0.9, 0.99]
+          params:
+            positions:
+              args:
+                lr: 0.00016
+          scheduler:
+            name: ExponentialLR
+            interval: step
+            args:
+              gamma: ${calc_exp_lr_decay_rate:0.01,${mul:${trainer.max_epochs},${dataset.n_samples_per_epoch}}}
+        - name: ${model.gaussian_density_optimizer_name}
+          args:
+            lr: 0.01
+            eps: 1.e-15
+            betas: [0.9, 0.99]
+          params:
+            densities:
+              args:
+                lr: 0.05
+        - name: ${model.gaussian_scale_optimizer_name}
+          args:
+            lr: 0.01
+            eps: 1.e-15
+            betas: [0.9, 0.99]
+          params:
+            scales:
+              args:
+                lr: 0.01 # twice sh_gaussians.yaml's 0.005
+        - name: ${model.gaussian_optimizer_name}
+          args:
+            lr: 0.01
+            eps: 1.e-15
+            betas: [0.9, 0.99]
+          params:
+            features_albedo:
+              args:
+                lr: 0.0025
+            features_specular:
+              args:
+                lr: ${div:0.0025,20}
+            rotations:
+              args:
+                lr: 0.001
+            extra_signal:
+              args:
+                lr: 0.01
+            camera_extra_signal:
+              args:
+                lr: 0.01
+            lidar_extra_signal:
+              args:
+                lr: 0.01

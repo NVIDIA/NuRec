@@ -19,7 +19,7 @@ tools:
     import_path: "apps.av.avmask_annotator.mask_annotator"
     import_symbol: "run_mask_annotator"
   - name: "benchmark-row"
-    import_path: "workflows.av_benchmark.benchmark_row"
+    import_path: "apps.av.benchmark.benchmark_row"
     import_symbol: "cli"
     import_alias: "benchmark_row_cli"
   - name: "inject-reference-map"

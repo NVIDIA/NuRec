@@ -27,6 +27,7 @@ py_library(
         "//apps/viewer:pylib",
         "//nurec:pylib_reporoot",
         "//nurec/config:pylib",
+        "//nurec/config:pylib_nighttime",
         "//nurec/config:pylib_parse",
         "//nurec/config:pylib_version",
         "//nurec/datasets:pylib",
@@ -37,6 +38,7 @@ py_library(
         "//nurec/systems:pylib",
         "//nurec/utils:pylib",
         "//nurec/utils:pylib_callbacks",
+        "//nurec/utils:pylib_checkpoint_strategy",
         "//nurec/utils:pylib_glibc_malloc",
         "//nurec/utils:pylib_initialization",
         "//nurec/utils:pylib_prober",
@@ -48,6 +50,12 @@ py_library(
         pip_requirement("numpy"),
         pip_requirement("torch"),
     ],
+)
+
+pytest_test(
+    name = "main_checkpoint_test",
+    srcs = ["main_checkpoint_test.py"],
+    deps = [":pylib"],
 )
 
 pytest_test(

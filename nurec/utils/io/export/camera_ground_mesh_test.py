@@ -1,7 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import logging
+
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import point_cloud_utils as pcu
@@ -124,11 +127,17 @@ def test_export_camera_ground_mesh_no_matching_road_class_errors(fused_ply_path:
         ["--input", str(fused_ply_path), "--output", str(output_path), "--road-class-id", "99"],
     )
     assert result.exit_code != 0
+    assert "Classes present: [0, 5]" in result.output
     assert not output_path.exists()
 
 
+@pytest.mark.parametrize("log_level", [logging.WARNING, logging.INFO, logging.DEBUG])
 def test_export_camera_ground_mesh_pins_fixed_parameters(
-    fused_ply_path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    fused_ply_path: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    log_level: int,
 ) -> None:
     """Lock the fixed meshing kwargs the tool hardcodes.
 
@@ -163,12 +172,17 @@ def test_export_camera_ground_mesh_pins_fixed_parameters(
     monkeypatch.setattr(cli, "patch_and_densify_ground_mesh", _fake_patch)
 
     output_path = tmp_path / "mesh_ground.ply"
-    result = CliRunner().invoke(
-        cli.export_camera_ground_mesh,
-        ["--input", str(fused_ply_path), "--output", str(output_path), "--road-class-id", str(ROAD_CLASS_ID)],
-        catch_exceptions=False,
-    )
+    with (
+        caplog.at_level(log_level, logger=cli.logger.name),
+        patch.object(cli.np, "unique", wraps=cli.np.unique) as unique,
+    ):
+        result = CliRunner().invoke(
+            cli.export_camera_ground_mesh,
+            ["--input", str(fused_ply_path), "--output", str(output_path), "--road-class-id", str(ROAD_CLASS_ID)],
+            catch_exceptions=False,
+        )
     assert result.exit_code == 0
+    unique.assert_not_called()
 
     assert captured["meshing"] == {
         "enable_downsampling": True,

@@ -518,6 +518,14 @@ def _stamp_inactive_lidar_tile_rays_inplace(
     (gsplat's elevation-major grid — see
     :attr:`CameraToLidarTileMapping.lidar_tile_grid_shape`). Only the *rank* and the total
     tile count can be validated here; a transposed mask is indistinguishable by shape.
+
+    The stamp ORs ``INVALID * inactive`` (an int32 raster that is INVALID on inactive rays and 0
+    elsewhere) into every flag, rather than gathering, OR-ing and scattering the selected flags
+    with a boolean mask. OR with 0 leaves a flag unchanged, so the flags are the boolean mask's bit
+    for bit; the boolean ``index`` and ``index_put_`` would each read the selected-ray count back
+    to the host (a device sync right after the camera render was queued), the bit-or reads nothing
+    back. The stamp's shape must equal the flags' shape exactly, as a boolean index would require,
+    instead of broadcasting.
     """
     if ray_flags.dtype != torch.int32:
         raise TypeError(f"ray_flags must be int32, got {ray_flags.dtype}")
@@ -554,8 +562,17 @@ def _stamp_inactive_lidar_tile_rays_inplace(
     inactive_rays = assigned.unsqueeze(0) & ~per_pixel_active  # (B, n_rows, n_cols)
 
     if ray_flags.ndim == 4:
-        ray_flags[inactive_rays.unsqueeze(-1)] |= RayFlags.INVALID.value
+        stamp = inactive_rays.unsqueeze(-1)  # (B, n_rows, n_cols, 1)
     else:  # 2-D; ndim already validated above.
         if B != 1:
             raise ValueError(f"2D ray_flags require B == 1, got active_tile_mask with B={B}")
-        ray_flags[inactive_rays.squeeze(0)] |= RayFlags.INVALID.value
+        stamp = inactive_rays.squeeze(0)  # (n_rows, n_cols)
+
+    # The in-place bit-or would broadcast a B == 1 stamp over a larger batch, where a boolean index
+    # refuses a shape mismatch, so the shapes are checked explicitly.
+    if tuple(stamp.shape) != tuple(ray_flags.shape):
+        raise ValueError(
+            f"inactive-ray stamp shape {tuple(stamp.shape)} does not match ray_flags shape "
+            f"{tuple(ray_flags.shape)} (active_tile_mask batch {B})"
+        )
+    ray_flags.bitwise_or_(stamp.to(ray_flags.dtype) * RayFlags.INVALID.value)

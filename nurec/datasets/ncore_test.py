@@ -4,8 +4,11 @@
 """Tests for NCORE point-cloud coloring and training frame mapping."""
 
 import inspect
+import logging
 import unittest
 
+from collections import defaultdict
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -20,6 +23,8 @@ from PIL import Image
 
 import nurec.datasets.ncore as ncore_module
 
+from ncore.data import OpenCVPinholeCameraModelParameters, ShutterType
+from ncore.sensors import camera_model_from_parameters
 from nurec.config.image_resolution import AbsoluteCameraImageResolutionConfig, CameraImageResolutionGroupConfig
 from nurec.datasets.base import ActiveTileMappingPrewarmEntry, ActiveTileMappingPrewarmPlan
 from nurec.datasets.ncore import (
@@ -30,14 +35,145 @@ from nurec.datasets.ncore import (
     UniqueSensorId,
     _CameraRGBMode,
     _fov_to_lo_hi,
+    _pose_interpolation_range,
+    _scene_pose_window,
+    _sensor_frame_range,
     compute_effective_samples_per_epoch,
 )
 from nurec.datasets.samplers.base import BaseBatchSampler, BaseCameraPixelSampler
 from nurec.datasets.samplers.holdout import compute_holdout_training_frame_mask
 from nurec.datasets.samplers.image_crop import ImageCropCameraPixelSampler
+from nurec.datasets.track_split import TrackSplitChild, TrackSplitMetadata
+from nurec.datasets.tracks import CuboidTracks, TrackFlags
+from nurec.datasets.utils import compute_camera_frustum_corners
+from nurec.ncore_backends import UnsupportedBackendOperationError
 from nurec.utils.batch import RectSubsampled
+from nurec.utils.geometry import quat_to_so3_matrix
 from nurec.utils.image_resolution import ImageResolutionTransform
-from nurec.utils.types import RayFlags
+from nurec.utils.types import FrameConversion, HalfClosedInterval, RayFlags
+
+
+def _check_shared_cuboids(rank: int, rendezvous: str) -> None:
+    torch.distributed.init_process_group(
+        "gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30)
+    )
+    try:
+        source = NCOREDataSource.__new__(NCOREDataSource)
+        split = TrackSplitMetadata([TrackSplitChild("parent", "b", 1, 2, 0)])
+        tracks = CuboidTracks.Factory.from_numpy(
+            ["a", "b"],
+            [np.stack([np.eye(4, dtype=np.float32)] * 2)] * 2,
+            [np.array([1, 2])] * 2,
+            ["car", "person"],
+            [TrackFlags.NONE, TrackFlags.DYNAMIC],
+            [np.ones(3, dtype=np.float32)] * 2,
+            device=torch.device("cpu"),
+        )
+
+        def build():
+            assert rank == 0
+            source.cuboidtracks_all, source.track_split_metadata = tracks, split
+
+        build_once = MagicMock(side_effect=build)
+        with unittest.mock.patch.object(source, "_compute_cuboid_tracks", build_once):
+            source._share_cuboid_tracks()
+        assert build_once.call_count == int(rank == 0)
+        if rank == 1:
+            # Rank zero no longer participates. Both accesses must be local.
+            source._compute_cuboid_tracks()
+            assert source.cuboidtracks_all is not None and source.cuboidtracks_dynamic is not None
+            assert source.cuboidtracks_all.to_dict() == tracks.to_dict()
+            assert source.cuboidtracks_dynamic.tracks_id == ["b"] and source.track_split_metadata == split
+
+        # A warm rank must hear a cold peer's constructor error before entering the cuboid broadcast.
+        key = MagicMock()
+        with (
+            unittest.mock.patch.dict(ncore_module.DATASOURCE_CACHE, {key: source} if rank == 0 else {}, clear=True),
+            unittest.mock.patch.object(ncore_module.NCoreDatasetConfig, "model_validate", return_value=key),
+            unittest.mock.patch.object(ncore_module, "NCOREDataSource", side_effect=OSError("bad camera mask")),
+            unittest.mock.patch.object(source, "_share_cuboid_tracks") as broadcast,
+        ):
+            error = (RuntimeError, "rank 1: OSError: bad camera mask") if rank == 0 else (OSError, "bad camera mask")
+            with pytest.raises(error[0], match=error[1]):
+                ncore_module.ncore_dataset_factory(MagicMock(), share_cuboid_tracks=True)
+            broadcast.assert_not_called()
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+def test_distributed_cuboid_setup(tmp_path):
+    """Use two CPU ranks to exercise transport and verify rank-only accesses remain safe."""
+    torch.multiprocessing.start_processes(
+        _check_shared_cuboids, args=((tmp_path / "gloo").as_uri(),), nprocs=2, start_method="fork"
+    )
+
+
+def test_raw_cuboids_after_distributed_restore(monkeypatch):
+    source = NCOREDataSource.__new__(NCOREDataSource)
+    source._cuboids_df, source.cuboidtracks_all = None, MagicMock()
+    source.sequence_loader, source.time_range_us, source.tqdm_disabled = MagicMock(), MagicMock(), True
+    source.cuboid_tracks_params = SimpleNamespace(excluded_class_names=["cone"])
+    raw = MagicMock()
+    monkeypatch.setattr(ncore_module, "compute_filtered_cuboid_df", raw)
+    assert source.cuboids_df is source.cuboids_df is raw.return_value
+    raw.assert_called_once_with(
+        source.sequence_loader, source.time_range_us, True, serialize_observation=False, excluded_class_names=["cone"]
+    )
+
+
+def test_empty_lidar_frame_does_not_restore_raw_cuboids(monkeypatch):
+    source = NCOREDataSource.__new__(NCOREDataSource)
+    source._cuboids_df = None
+    source.cuboidtracks_all = source.cuboidtracks_dynamic = MagicMock()
+    source.lidar_dynamic_points_params = SimpleNamespace(method="dynamic_tracks")
+    source.lidar_sensors = {"lidar": SimpleNamespace(get_frame_ray_bundle_count=lambda _: 0)}
+    source.lidar_frame_ranges = {"lidar": range(1)}
+    source.lidars_frame_valid_points_masks = {"lidar": {}}
+    source.lidars_frame_non_dynamic_points_masks = defaultdict(dict)
+    source.tqdm_disabled = True
+    monkeypatch.setattr(source, "_compute_cuboid_tracks", lambda: None)
+    read = MagicMock()
+    monkeypatch.setattr(ncore_module, "compute_filtered_cuboid_df", read)
+    source._compute_lidarpoints_dynamic()
+    read.assert_not_called()
+    assert source.lidars_frame_non_dynamic_points_masks["lidar"][0].unpacked().size == 0
+
+
+@pytest.mark.parametrize(("cameras", "stride", "scans"), [(["b", "a"], 4, 1), (["a"], 4, 2), (["a", "b"], 2, 2)])
+def test_reuse_matching_split_visibility(monkeypatch, cameras, stride, scans):
+    """Only a classification scan with the same cameras and pixel stride can supply split intervals."""
+    ds = NCOREDataSource.__new__(NCOREDataSource)
+    ds.sequence_loader, ds.time_range_us, ds.tqdm_disabled = MagicMock(), MagicMock(), True
+    ds.camera_sensors = ds.camera_models = ds.camera_frame_ranges = ds.cameras_all_pixels = ds.cameras_all_rays = {
+        "a": MagicMock(),
+        "b": MagicMock(),
+    }
+    ds.cuboid_tracks_params = SimpleNamespace(
+        camera_visibility=True,
+        visible_track_split=SimpleNamespace(
+            enabled=True,
+            target_label_classes=["person"],
+            camera_ids=cameras,
+            visibility_subsample=stride,
+            min_track_distance_m=None,
+            max_visible_duration_s=5,
+            merge_gap_s=0,
+            min_child_visible_duration_s=0,
+        ),
+    )
+    tracks = MagicMock()
+    monkeypatch.setattr(ncore_module, "compute_cuboid_tracks", MagicMock(return_value=(tracks, None)))
+    monkeypatch.setattr(ncore_module, "classify_dynamic_cuboid_tracks", MagicMock(return_value=(tracks, tracks)))
+    visibility = MagicMock(side_effect=[["classification"], ["split"]])
+    monkeypatch.setattr(ncore_module, "compute_camera_visible_intervals_cuboid_tracks", visibility)
+    monkeypatch.setattr(CuboidTracks.Ops, "mask_by_label_classes", MagicMock(return_value=torch.tensor([True])))
+    split = MagicMock(return_value=tracks)
+    monkeypatch.setattr(CuboidTracks.Ops, "split_by_visible_intervals", split)
+    monkeypatch.setattr(CuboidTracks.Ops, "subset_from_mask", MagicMock(return_value=tracks))
+    ds.cuboidtracks_all = ds.cuboidtracks_dynamic = None
+    ds._compute_cuboid_tracks()
+    assert visibility.call_count == scans
+    assert split.call_args.kwargs["visible_intervals_us"] == (["classification"] if scans == 1 else ["split"])
 
 
 def test_dataset_camera_mask_uses_resolved_backend_and_camera_override(tmp_path: Path) -> None:
@@ -1758,5 +1894,273 @@ class TestActiveTileMappingPrewarmPlan(unittest.TestCase):
         self.assertEqual(plan.entries, ())
 
 
+def _firing_pattern_datasource(get_templates: Any) -> Any:
+    datasource = SimpleNamespace(
+        resolved_dataset=SimpleNamespace(
+            backend=SimpleNamespace(get_lidar_firing_pattern_templates=get_templates), request=None
+        ),
+        lidar_sensors={"lidar": object()},
+        _firing_patterns={},
+        _maybe_init_worker=lambda: None,
+    )
+    for name in ("get_firing_patterns", "_native_firing_patterns"):
+        setattr(datasource, name, getattr(NCOREDataSource, name).__get__(datasource))
+    return datasource
+
+
+def test_firing_patterns_are_recovered_where_the_dataset_has_none(monkeypatch) -> None:
+    recovered = SimpleNamespace(templates=())
+    monkeypatch.setattr(ncore_module, "recover_template_set", lambda sensor: (recovered, "aggregated"))
+    datasource = _firing_pattern_datasource(lambda request, sensor_id: None)
+
+    assert datasource.get_firing_patterns("lidar") == (recovered, "aggregated")
+
+
+def test_firing_patterns_are_not_recovered_where_the_backend_cannot_read_them(monkeypatch) -> None:
+    # Artifact export refuses such a lidar, so training must not run on templates it cannot export.
+    def unsupported(request: Any, sensor_id: str) -> None:
+        raise UnsupportedBackendOperationError("firing-pattern templates require V4")
+
+    monkeypatch.setattr(ncore_module, "recover_template_set", lambda sensor: pytest.fail("recovered"))
+    datasource = _firing_pattern_datasource(unsupported)
+
+    with pytest.raises(UnsupportedBackendOperationError, match="require V4"):
+        datasource.get_firing_patterns("lidar")
+
+
+def _yaw_pose(x: float, yaw_deg: float) -> np.ndarray:
+    c, s = np.cos(np.deg2rad(yaw_deg)), np.sin(np.deg2rad(yaw_deg))
+    T = np.eye(4)
+    T[:2, :2] = [[c, -s], [s, c]]
+    T[0, 3] = x
+    return T
+
+
+def _rig_pose_graph_lidar() -> Any:
+    """A lidar on a pose graph whose rig->world edge has a sample INSIDE its frame [100, 200] us: the rig
+    drives to x=8 without turning by 150 us, then turns 90 degrees by 200 us. A start/end SLERP over the
+    frame would instead put the sensor at x=5 / yaw 45 at 150 us."""
+    T_rig_worlds = np.stack([_yaw_pose(0.0, 0.0), _yaw_pose(8.0, 0.0), _yaw_pose(10.0, 90.0)])
+    T_sensor_rig = np.eye(4)
+    T_sensor_rig[1, 3] = 1.0  # sensor mounted 1 m to the rig's left
+    graph = ncore_module.ncore_transformations.PoseGraphInterpolator(
+        [
+            ncore_module.ncore_transformations.PoseGraphInterpolator.Edge(
+                "rig", "world", T_rig_worlds, np.array([100, 150, 200], dtype=np.uint64)
+            ),
+            ncore_module.ncore_transformations.PoseGraphInterpolator.Edge("lidar", "rig", T_sensor_rig, None),
+        ]
+    )
+    # Stands in for an ncore.data.SensorProtocol: the pose lookup needs only these two members.
+    return SimpleNamespace(sensor_id="lidar", pose_graph=graph)
+
+
+# Scene-centering conversion as NCOREDataSource builds it, plus a scale so its application is observable.
+_WORLD_TO_NUREC = FrameConversion.from_origin_scale_axis(
+    target_origin=np.array([1.0, 2.0, 3.0]), target_scale=2.0, target_axis=[0, 1, 2]
+)
+
+
+def _nurec_pose(x: float, y: float, yaw_deg: float) -> np.ndarray:
+    """The expected NuRec-frame sensor pose at world position (x, y, 0) and yaw, under _WORLD_TO_NUREC."""
+    T = _yaw_pose(0.0, yaw_deg)
+    T[:3, 3] = 2.0 * (np.array([x, y, 0.0]) - [1.0, 2.0, 3.0])
+    return T
+
+
+def test_rays_take_the_pose_graph_sensor_pose_at_their_own_firing() -> None:
+    dataset = SimpleNamespace(datasource=SimpleNamespace(world_to_nurec=_WORLD_TO_NUREC))
+    lidar = _rig_pose_graph_lidar()
+
+    poses = NCOREDataset._sensor_world_poses_at(
+        cast(Any, dataset), lidar, np.array([100, 125, 150, 175, 200], dtype=np.uint64)
+    )
+
+    s45 = np.sin(np.deg2rad(45.0))
+    npt.assert_allclose(poses[0], _nurec_pose(0.0, 1.0, 0.0), atol=1e-5)
+    npt.assert_allclose(poses[1], _nurec_pose(4.0, 1.0, 0.0), atol=1e-5)
+    # The rig's own sample inside the frame, where a start/end SLERP is off by 3 m and 45 degrees.
+    npt.assert_allclose(poses[2], _nurec_pose(8.0, 1.0, 0.0), atol=1e-5)
+    npt.assert_allclose(poses[3], _nurec_pose(9.0 - s45, s45, 45.0), atol=1e-5)
+    npt.assert_allclose(poses[4], _nurec_pose(9.0, 0.0, 90.0), atol=1e-5)
+    assert poses.dtype == np.float32
+
+    # A single firing keeps its batch dimension.
+    assert NCOREDataset._sensor_world_poses_at(cast(Any, dataset), lidar, np.array([150], dtype=np.uint64)).shape == (
+        1,
+        4,
+        4,
+    )
+
+
+def test_no_return_rays_point_along_the_sensor_pose_at_their_own_firing() -> None:
+    # Ray 0 returned; ray 1 fired at 150 us without a return, so its endpoint (and the
+    # sensor-provided motion-compensated direction) is NaN and its direction comes from the pose.
+    lidar = _rig_pose_graph_lidar()
+    T_sensor_world_end = lidar.pose_graph.evaluate_poses("lidar", "world", np.array(200, dtype=np.uint64))
+    lidar.get_frame_ray_bundle_return_intensity = lambda frame, return_index: np.array([1.0, np.nan])
+    lidar.get_frame_ray_bundle_return_valid_mask = lambda frame, return_index: np.array([True, False])
+    lidar.get_frames_T_sensor_target = lambda target, frame, frame_timepoint: T_sensor_world_end
+    lidar.get_frame_ray_bundle_timestamp_us = lambda frame: np.array([200, 150], dtype=np.uint64)
+    lidar.get_frame_point_cloud = lambda *args, **kwargs: SimpleNamespace(
+        xyz_m_start=np.zeros((2, 3)), xyz_m_end=np.array([[1.0, 0.0, 0.0], [np.nan, np.nan, np.nan]])
+    )
+    lidar.get_frame_ray_bundle_direction = lambda frame: np.array([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+    dataset = SimpleNamespace(datasource=SimpleNamespace(world_to_nurec=_WORLD_TO_NUREC))
+    dataset._sensor_world_poses_at = lambda *args: NCOREDataset._sensor_world_poses_at(cast(Any, dataset), *args)
+
+    _, distance, _, rays, _ = NCOREDataset._read_return_rays(
+        cast(Any, dataset), lidar_sensor=lidar, sensor_frame_idx=0, return_index=0, unstructured=True, model_rays=False
+    )
+
+    assert np.isnan(distance[1, 0])
+    # At 150 us the sensor still faces +x; the frame-end pose (yaw 90) would point the ray along +y.
+    npt.assert_allclose(rays[1, 3:], [1.0, 0.0, 0.0], atol=1e-5)
+
+
+def test_get_camera_frusta_yields_the_batched_corners() -> None:
+    params = OpenCVPinholeCameraModelParameters(
+        resolution=np.array([1920, 1080], dtype=np.uint64),
+        shutter_type=ShutterType.ROLLING_TOP_TO_BOTTOM,
+        principal_point=np.array([960.0, 540.0], dtype=np.float32),
+        focal_length=np.array([1000.0, 1000.0], dtype=np.float32),
+        radial_coeffs=np.zeros(6, dtype=np.float32),
+        tangential_coeffs=np.zeros(2, dtype=np.float32),
+        thin_prism_coeffs=np.zeros(4, dtype=np.float32),
+    )
+    generator = torch.Generator().manual_seed(3)
+    n_frames = 20
+    transforms = np.repeat(np.eye(4)[None], 2 * n_frames, 0).astype(np.float32)
+    transforms[:, :3, :3] = quat_to_so3_matrix(torch.randn(2 * n_frames, 4, generator=generator), unbatch=False).numpy()
+    transforms[:, :3, 3] = (torch.rand(2 * n_frames, 3, generator=generator) * 400 - 200).numpy()
+    transforms = transforms.reshape(n_frames, 2, 4, 4)
+    timestamps = (np.arange(n_frames) * 33_000 + 17).astype(np.uint64)
+
+    def poses(target_node: str, frame_indices: Any, frame_timepoint: Any) -> np.ndarray:
+        assert target_node == "world" and frame_timepoint is None
+        return transforms[frame_indices]
+
+    camera_sensor = SimpleNamespace(get_frames_T_sensor_target=poses, get_frames_timestamps_us=lambda: timestamps)
+    ds = NCOREDataSource.__new__(NCOREDataSource)
+    ds.all_camera_ids = ["camera"]
+    ds.camera_sensors = cast(Any, {"camera": camera_sensor})
+    ds.camera_models = {"camera": camera_model_from_parameters(params, device="cpu", dtype=torch.float32)}
+    # Starts past frame 0, like a trimmed range, so a frame index can't be confused with a position.
+    ds.camera_frame_ranges = {"camera": range(4, n_frames)}
+    ds.world_to_nurec = FrameConversion.from_origin_scale_axis(
+        target_origin=np.array([1.0, -2.0, 0.5]), target_scale=2.5, target_axis=[1, 2, 0], dtype=np.float32
+    )
+    cast(Any, ds)._maybe_init_worker = lambda: None
+    cast(Any, ds)._sensor_ids_to_unique_ids = lambda ids, kind: ids
+
+    # Planes other than the defaults and a stride, so each argument has to reach the corner builder.
+    frusta = list(ds.get_camera_frusta(camera_id="camera", near_plane_depth=0.5, far_plane_depth=60.0, step_frame=3))
+    frame_indices = np.arange(4, n_frames, 3)
+    corners, _ = compute_camera_frustum_corners(
+        cast(Any, camera_sensor), ds.camera_models["camera"], frame_indices, ds.world_to_nurec, 0.5, 60.0
+    )
+    assert len(frusta) == len(frame_indices) == 6
+    for (frustum, timestamp_us), frame_corners, index in zip(frusta, corners, frame_indices, strict=True):
+        assert torch.equal(frustum.corners, frame_corners)
+        assert type(timestamp_us) is int and timestamp_us == timestamps[index]
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "expected"),
+    [
+        (105, 125, [100, 110, 120, 130]),
+        (110, 120, [110, 120]),
+        (100, 131, [100, 110, 120, 130]),
+        (130, 131, [120, 130]),
+    ],
+)
+def test_pose_interpolation_retains_native_brackets(start, end, expected):
+    timestamps = np.array([100, 110, 120, 130], dtype=np.int64)
+    selected = _pose_interpolation_range(timestamps, HalfClosedInterval(start, end))
+    np.testing.assert_array_equal(timestamps[selected], expected)
+
+
+@pytest.mark.parametrize(("start", "end"), [(99, 120), (100, 132), (110, 110)])
+def test_pose_interpolation_rejects_missing_support_without_shifting(start, end):
+    timestamps = np.array([100, 110, 120, 130], dtype=np.int64)
+    with pytest.raises(ValueError, match="outside pose support"):
+        _pose_interpolation_range(timestamps, HalfClosedInterval(start, end))
+
+
+@pytest.mark.parametrize(
+    ("requested", "expected_window", "positions_x"),
+    [
+        ((-5_000, 35_000), (0, 30_001), [0, 10, 20, 30]),
+        ((-5_000, 18_000), (0, 18_000), [0, 10]),
+        ((12_000, 35_000), (12_000, 30_001), [20, 30]),
+        ((12_000, 18_000), (12_000, 18_000), [12, 18]),
+        ((22_000, 30_000), (22_000, 30_000), [22, 30]),
+        ((9_000, 21_000), (9_000, 21_000), [10, 20]),
+        ((10_000, 20_000), (10_000, 20_000), [10]),
+        ((30_000, 30_001), (30_000, 30_001), [30]),
+    ],
+)
+def test_scene_pose_window_clips_to_support_and_centers_on_route(requested, expected_window, positions_x, caplog):
+    timestamps = np.array([0, 10_000, 20_000, 30_000], dtype=np.uint64)
+    positions = np.outer([0, 10, 20, 30], [1, 2, 3]).astype(np.float64)
+    window, selected = _scene_pose_window(HalfClosedInterval(*requested), timestamps, positions)
+    assert window == HalfClosedInterval(*expected_window)
+    npt.assert_allclose(selected, np.outer(positions_x, [1, 2, 3]))
+
+    expected_warnings = []
+    if requested != expected_window:
+        message = (
+            f"Rig-to-world pose coverage trimmed the requested interval [{requested[0]}, {requested[1]}) us "
+            f"to [{expected_window[0]}, {expected_window[1]}) us."
+        )
+        expected_warnings.append((ncore_module.__name__, logging.WARNING, message))
+    assert caplog.record_tuples == expected_warnings
+
+
+@pytest.mark.parametrize(("start", "end"), [(-5, 0), (31, 35), (12, 12)])
+def test_scene_pose_window_rejects_empty_overlap(start, end):
+    with pytest.raises(ValueError, match="no overlap"):
+        _scene_pose_window(HalfClosedInterval(start, end), np.array([0, 30]), np.zeros((2, 3)))
+
+
+@pytest.mark.parametrize(("start", "end", "expected"), [(10, 20, [2, 3]), (25, 30, []), (0, 5, [])])
+def test_sensor_frame_range_selects_whole_exposures(start, end, expected):
+    frames = np.array([[5, 9], [8, 11], [10, 15], [15, 19], [15, 20]], dtype=np.uint64)
+    assert list(_sensor_frame_range(frames, HalfClosedInterval(start, end))) == expected
+
+
+def test_rig_trajectory_keeps_cameras_with_no_supported_exposures():
+    ds = MagicMock(spec=NCOREDataSource)
+    cameras = {name: MagicMock() for name in ("active", "cropped")}
+    poses = np.eye(4, dtype=np.float64)
+    for cam in cameras.values():
+        cam.get_T_sensor_rig.return_value = poses
+        cam.frames_timestamps_us = np.array([[10, 11]], dtype=np.int64)
+    cameras["active"].get_frames_T_source_target.return_value = np.tile(poses, (1, 2, 1, 1))
+    ds.sequence_id = "clip"
+    ds.sequence_loader = MagicMock()
+    ds.time_range_us = HalfClosedInterval(10, 20)
+    ds.sequence_loader.pose_graph.get_edge.return_value = SimpleNamespace(
+        T_source_target=np.stack((poses, poses)), timestamps_us=np.array([10, 20])
+    )
+    ds.sequence_loader.generic_meta_data = {}
+    ds.T_world_world_global, ds.world_to_nurec = poses, _WORLD_TO_NUREC
+    ds.all_camera_ids, ds.camera_sensors = list(cameras), cameras
+    ds.camera_frame_ranges = {"active": range(1), "cropped": range(0)}
+    ds.camera_linear_start_frame_indices = {"active": 0, "cropped": 1}
+    ds.camera_unique_ids = {name: UniqueSensorId(name, idx) for idx, name in enumerate(cameras)}
+    ds.camera_model_parameters = dict.fromkeys(cameras)
+    ds.all_lidar_ids, ds.lidar_sensors = [], {}
+
+    trajectory = NCOREDataSource.get_rig_trajectories(ds).rig_trajectories[0]
+    assert trajectory.cameras_frame_T_rig_worlds is not None
+    assert trajectory.cameras_frame_T_rig_worlds["cropped"].shape == (0, 2, 4, 4)
+    assert trajectory.cameras_frame_timestamps_us["cropped"].shape == (0, 2)
+    torch.testing.assert_close(
+        trajectory.cameras_frame_T_rig_worlds["active"], torch.from_numpy(np.tile(poses, (1, 2, 1, 1)))
+    )
+    cameras["cropped"].get_frames_T_source_target.assert_not_called()

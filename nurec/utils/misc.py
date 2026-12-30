@@ -45,6 +45,13 @@ def is_env_true(name: str, default: bool) -> bool:
     return os.environ.get(name, "1" if default else "0").lower() in ["1", "true"]
 
 
+def get_world_size() -> int:
+    """Return the size of the default process group, or one when running locally."""
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        return torch.distributed.get_world_size()
+    return 1
+
+
 def _get_rank() -> int:
     """Helper function to get the rank of the current process
 

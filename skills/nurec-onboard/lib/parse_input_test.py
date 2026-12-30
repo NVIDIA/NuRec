@@ -17,7 +17,7 @@ from lib.parse_input import REQUIRED_PROFILE_SECTIONS, load_defaults, parse_inpu
 
 
 REPO_ROOT = Path(__file__).parents[1]
-_SKELETON = REPO_ROOT / "nurec-onboard" / "steps" / "audit-dataset" / "input-skeleton.yaml"
+_SKELETON = REPO_ROOT / "skills" / "audit-dataset" / "assets" / "input-skeleton.yaml"
 _EXAMPLES = (
     REPO_ROOT / "examples" / "input-pandaset.yaml",
     REPO_ROOT / "examples" / "input-waymo.yaml",
@@ -135,7 +135,6 @@ class ParseInputTest(unittest.TestCase):
         self.assertEqual(parsed["ncore"]["duration_sec"], 2.0)
         self.assertEqual(parsed["nurec"]["lidar_ids"], ["top"])
         self.assertEqual(parsed["nurec"]["dev_deps_image"], defaults["nurec"]["dev_deps_image"])
-        self.assertEqual(parsed["nurec"]["source_dir"], defaults["nurec"]["source_dir"])
         self.assertEqual(parsed["execution"], defaults["execution"])
 
     def test_absent_profile_passes(self) -> None:
@@ -216,15 +215,33 @@ class ParseInputTest(unittest.TestCase):
             "ncore.lidar_ids",
         )
 
-    def test_nurec_lidar_ids_must_have_one_item_for_now(self) -> None:
-        """NuRec LiDAR scope is a one-item list until multi-LiDAR runs land."""
+    def test_nurec_lidar_ids_accept_multiple_lidars(self) -> None:
+        """NuRec LiDAR scope may name several converted LiDARs."""
         doc = _base_input()
+        doc["ncore"]["lidar_ids"] = ["top", "rear"]
         doc["nurec"]["lidar_ids"] = ["top", "rear"]
-        self.assertParseError(
-            doc,
-            "nurec.lidar_ids",
-            "exactly 1 element",
-        )
+        parsed = self._parse_doc(doc)
+        self.assertEqual(parsed["nurec"]["lidar_ids"], ["top", "rear"])
+
+    def test_nurec_lidar_ids_must_not_be_empty(self) -> None:
+        """An empty NuRec LiDAR scope fails instead of meaning 'no LiDAR'."""
+        doc = _base_input()
+        doc["nurec"]["lidar_ids"] = []
+        self.assertParseError(doc, "nurec.lidar_ids", "at least 1 sensor ID")
+
+    def test_nurec_lidar_ids_must_be_distinct(self) -> None:
+        """A repeated NuRec LiDAR ID fails at the repeated element."""
+        doc = _base_input()
+        doc["nurec"]["lidar_ids"] = ["top", "top"]
+        self.assertParseError(doc, "nurec.lidar_ids[1]", "duplicate sensor ID")
+
+    def test_nurec_lidar_ids_allow_repeated_unresolved_placeholders(self) -> None:
+        """Repeated UNRESOLVED placeholders are not duplicate sensor IDs."""
+        doc = _base_input()
+        placeholder = "UNRESOLVED: choose a converted LiDAR"
+        doc["nurec"]["lidar_ids"] = [placeholder, placeholder]
+        parsed = self._parse_doc(doc)
+        self.assertEqual(parsed["nurec"]["lidar_ids"], [placeholder, placeholder])
 
     def test_conversion_window_requires_seek_and_duration_pair(self) -> None:
         """Conversion time windows require both offset and duration."""

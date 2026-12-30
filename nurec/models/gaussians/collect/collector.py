@@ -677,11 +677,13 @@ class LayersData:
 
     Attributes:
         layers: List of per-layer data structures
-        frame_timestamp_us: Global frame timestamp in microseconds (used for Fourier features)
+        frame_timestamp_us: Global frame timestamp in microseconds, or an inference-only
+            CUDA int64 [B] tensor for the camera-batch collector whose layers use
+            camera-major [B*N, ...] rows (used for Fourier features).
     """
 
     layers: list[LayerDataBase]
-    frame_timestamp_us: int
+    frame_timestamp_us: int | torch.Tensor
 
 
 # The returned concatenated tensors.
@@ -741,6 +743,7 @@ class GaussianParameterCollector(ABC):
         layer_indices: Optional[List[int]] = None,
         out: Optional[CollectorResult] = None,
         segments: Optional[List[LayerSegments]] = None,
+        geometry_only: bool = False,
     ) -> CollectorResult:
         """Collect and transform Gaussians from all layers.
 
@@ -768,6 +771,16 @@ class GaussianParameterCollector(ABC):
                 ``whole_layer_segments`` for the layers it wants collected whole. A
                 layer given ``windowed_layer_segments`` is written in place and only
                 within its windows, so a windowed collect is inference-only.
+            geometry_only: When True, only the geometry is collected: positions, rotations,
+                scales and densities (with the track poses and deformations of rigid and
+                deformable layers), by the same per-row code as a full collect. The outputs equal
+                a full collect's and the gradients match within the parity rule collect_test
+                enforces and documents (``_POSED_LAYER_GRAD_MAX_ULPS``). Only the geometry
+                inputs take part in autograd. The extra_signal, camera_extra_signal,
+                lidar_extra_signal and features fields hold stand-ins of the full collect's
+                shapes and dtypes that carry no data (zeros, no gradient): for a renderer that
+                reads geometry only (the depth-only lidar render). A dense collect: it cannot
+                be combined with ``out`` or ``segments``.
 
         Returns:
             CollectorResult containing transformed and concatenated parameters

@@ -25,21 +25,28 @@ from nurec.utils.geometry import tquat_to_se3_matrix
 
 
 # Re-exported from nurec.grpc.serve via the PEP 484 `import X as X` idiom.
-def grpc_pose_to_tquat(pose: grpc_types.Pose) -> torch.Tensor:
+def grpc_pose_to_tquat(pose: grpc_types.Pose, *, normalize_rotation: bool = False) -> torch.Tensor:
     """
     Converts a single gRPC Pose into a 7d tquat (translation + quaternion) defined as [x,y,z,q_x,q_y,q_z,q_w]
 
     Args:
-        single gRPC Pose [grpc_types.Pose]
+        pose: A single gRPC pose.
+        normalize_rotation: Normalize the quaternion for camera rendering.
+            Raises ValueError for a zero quaternion.
 
     Returns:
-        single 7d tquat List[float]
+        A (7,) tensor with the rotation in XYZW order.
     """
     fields = ("vec.x", "vec.y", "vec.z", "quat.x", "quat.y", "quat.z", "quat.w")
     values = [pose.vec.x, pose.vec.y, pose.vec.z, pose.quat.x, pose.quat.y, pose.quat.z, pose.quat.w]
     for field, value in zip(fields, values):
         if not math.isfinite(value):
             raise ValueError(f"Pose component {field} must be finite; got {value}")
+    if normalize_rotation:
+        norm = math.hypot(*values[3:])
+        if norm == 0.0:
+            raise ValueError("Camera pose quaternion must have nonzero norm")
+        values[3:] = [component / norm for component in values[3:]]
     return torch.tensor(values)
 
 

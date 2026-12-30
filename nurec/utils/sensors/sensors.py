@@ -286,6 +286,36 @@ class SensorModelComputations:
         )
 
     @staticmethod
+    def subsampled_timestamps_startend_us_cpu(
+        subsample_rect_points_lb_cpu: Optional[torch.Tensor],
+        subsample_resolution_cpu: Optional[torch.Tensor],
+        frame_timestamps_startend_us_cpu: torch.Tensor,
+        shutter_type: ShutterType,
+        subsample_covers_full_shutter_range: bool,
+    ) -> torch.Tensor:
+        """CPU start/end timestamps (2,) of a frame restricted to an optional (1, 2, 2) subsample rect."""
+        if subsample_rect_points_lb_cpu is None or subsample_resolution_cpu is None:
+            return frame_timestamps_startend_us_cpu
+        if subsample_covers_full_shutter_range:
+            frame_start_timestamp_us = frame_timestamps_startend_us_cpu[0]
+            if shutter_type == ShutterType.GLOBAL:
+                return frame_start_timestamp_us.expand(2).clone()
+            # Slang and the general CPU helper both convert frame duration
+            # through float32 before truncating to int64. Preserve that
+            # established timestamp contract at the full scan-range endpoint.
+            rounded_frame_duration_us = (
+                (frame_timestamps_startend_us_cpu[1] - frame_start_timestamp_us).to(torch.float32).to(torch.int64)
+            )
+            return torch.stack((frame_start_timestamp_us, frame_start_timestamp_us + rounded_frame_duration_us))
+        # Interpolate timestamps on CPU using the helper
+        return CameraModelComputations.interpolate_rect_timestamps_cpu(
+            subsample_rect_points_lb_cpu.squeeze(0),  # (1, 2, 2) -> (2, 2)
+            subsample_resolution_cpu.squeeze(0),  # (1, 2) -> (2,)
+            shutter_type,
+            frame_timestamps_startend_us_cpu,  # (2,)
+        )
+
+    @staticmethod
     def _get_poses_and_timestamps_startend_slang(
         subsample_rect_points_lb: Optional[torch.Tensor],
         subsample_resolution: Optional[torch.Tensor],
@@ -339,39 +369,13 @@ class SensorModelComputations:
         timestamps_startend_us_gpu = timestamps_startend_us.unsqueeze(0)
 
         # Compute timestamps entirely on CPU - no GPU sync needed
-        if subsample_rect_points_lb_cpu is not None and subsample_resolution_cpu is not None:
-            frame_timestamps_startend_us_cpu = timestamps_startend_us_allviews_cpu[unique_frame_idx]
-            if subsample_covers_full_shutter_range:
-                frame_start_timestamp_us = frame_timestamps_startend_us_cpu[0]
-                if shutter_type == ShutterType.GLOBAL:
-                    timestamps_startend_us_cpu = frame_start_timestamp_us.expand(2).clone()
-                else:
-                    # Slang and the general CPU helper both convert frame duration
-                    # through float32 before truncating to int64. Preserve that
-                    # established timestamp contract at the full scan-range endpoint.
-                    rounded_frame_duration_us = (
-                        (frame_timestamps_startend_us_cpu[1] - frame_start_timestamp_us)
-                        .to(torch.float32)
-                        .to(torch.int64)
-                    )
-                    timestamps_startend_us_cpu = torch.stack(
-                        (
-                            frame_start_timestamp_us,
-                            frame_start_timestamp_us + rounded_frame_duration_us,
-                        )
-                    )
-            else:
-                # Interpolate timestamps on CPU using the helper
-                timestamps_startend_us_cpu = CameraModelComputations.interpolate_rect_timestamps_cpu(
-                    subsample_rect_points_lb_cpu.squeeze(0),  # (1, 2, 2) -> (2, 2)
-                    subsample_resolution_cpu.squeeze(0),  # (1, 2) -> (2,)
-                    shutter_type,
-                    frame_timestamps_startend_us_cpu,  # (2,)
-                )
-        else:
-            timestamps_startend_us_cpu = timestamps_startend_us_allviews_cpu[unique_frame_idx]
-
-        timestamps_startend_us_cpu = timestamps_startend_us_cpu.unsqueeze(0)
+        timestamps_startend_us_cpu = SensorModelComputations.subsampled_timestamps_startend_us_cpu(
+            subsample_rect_points_lb_cpu,
+            subsample_resolution_cpu,
+            timestamps_startend_us_allviews_cpu[unique_frame_idx],
+            shutter_type,
+            subsample_covers_full_shutter_range,
+        ).unsqueeze(0)
 
         return SensorModelComputations.PosesAndTimestampsStartendReturn(
             T_sensor_world_startend=T_sensor_world_startend,
@@ -632,7 +636,9 @@ class LidarModelComputations:
 
         # Copy the values in the output variable
         return_var = RowOffsetStructuredSpinningLidarModel.WorldRaysReturn(
-            world_rays=torch.cat(tensors=(world_position_rs, world_ray_directions_rs), dim=1)  # [n_elements, 6])
+            world_rays=torch.cat(tensors=(world_position_rs, world_ray_directions_rs), dim=1),  # [n_elements, 6])
+            # (all rays of structured lidar models are valid)
+            valid_flag=torch.ones(len(sensor_rays), dtype=torch.bool, device=device),
         )
 
         if return_T_sensor_worlds:

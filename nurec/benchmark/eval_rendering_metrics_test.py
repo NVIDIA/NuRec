@@ -31,7 +31,7 @@ from nurec.benchmark.eval_rendering_metrics import (
 )
 
 
-# All tests run on the CPU so they don't require a GPU on the CI runner.
+# The tests do not require a GPU; the CLI tests use CUDA when it is available.
 CPU = torch.device("cpu")
 
 
@@ -611,48 +611,106 @@ if __name__ == "__main__":
     unittest.main()
 
 
-class TestRequireObjectMetrics(unittest.TestCase):
-    """The object-level pass swallows missing videos and per-sequence errors; the flag makes that fatal."""
+class TestObjectLevelPass(unittest.TestCase):
+    """One invocation runs the image-level pass when --gt-dir exists and the object-level pass when requested."""
 
-    def _invoke(self, scored: int, *extra: str):
+    SEQ = "camera_front_wide_120fov"
+
+    def _invoke(self, root: str, scored: int, *extra: str, with_gt: bool = False):
         from unittest.mock import patch
 
         from click.testing import CliRunner
 
         from nurec.benchmark import eval_rendering_metrics as erm
 
-        with tempfile.TemporaryDirectory() as root:
-            os.makedirs(os.path.join(root, "renders", "camera_front_wide_120fov"))
-            open(os.path.join(root, "renders", "camera_front_wide_120fov", "video.mp4"), "w").close()
-            dataset = os.path.join(root, "clip.json")
-            open(dataset, "w").close()
-            with patch.object(erm, "compute_object_level_metrics", return_value=scored):
-                return CliRunner().invoke(
-                    erm.eval_rendering_metrics,
-                    [
-                        "--render-dir",
-                        os.path.join(root, "renders"),
-                        "--output-dir",
-                        os.path.join(root, "out"),
-                        # Required by the CLI even though the object-level path does not read it.
-                        "--gt-dir",
-                        os.path.join(root, "unused_gt"),
-                        "--object-level-metrics",
-                        "--dataset-path",
-                        dataset,
-                        *extra,
-                    ],
-                )
+        render_seq = os.path.join(root, "renders", self.SEQ)
+        os.makedirs(render_seq, exist_ok=True)
+        open(os.path.join(render_seq, "video.mp4"), "w").close()
+        dataset = os.path.join(root, "clip.json")
+        open(dataset, "w").close()
+        if with_gt:
+            os.makedirs(os.path.join(root, "gt", "camera_images", self.SEQ))
+            os.makedirs(os.path.join(root, "gt", "camera_ego_masks"))
+            frame = np.full((8, 8, 3), 128, dtype=np.uint8)
+            _write_png(os.path.join(render_seq, "0001.png"), frame)
+            _write_png(os.path.join(root, "gt", "camera_images", self.SEQ, "0001.png"), frame)
+            _write_png(os.path.join(root, "gt", "camera_ego_masks", self.SEQ + ".png"), np.zeros((8, 8), np.uint8), "L")
+        with patch.object(erm, "compute_object_level_metrics", return_value=scored) as compute:
+            result = CliRunner().invoke(
+                erm.eval_rendering_metrics,
+                [
+                    "--render-dir",
+                    os.path.join(root, "renders"),
+                    "--output-dir",
+                    os.path.join(root, "out"),
+                    "--gt-dir",
+                    os.path.join(root, "gt"),
+                    "--metrics",
+                    "psnr",
+                    "--object-level-metrics",
+                    "--dataset-path",
+                    dataset,
+                    *extra,
+                ],
+            )
+        return result, compute
 
-    def test_no_crops_fails_when_required(self):
-        result = self._invoke(0, "--require-object-metrics")
+    def test_no_crops_fails_by_default(self):
+        with tempfile.TemporaryDirectory() as root:
+            result, _ = self._invoke(root, 0)
         self.assertNotEqual(result.exit_code, 0)
         self.assertIn("no crops were scored", result.output)
 
-    def test_no_crops_still_exits_zero_without_the_flag(self):
-        result = self._invoke(0)
+    def test_no_crops_exits_zero_when_allowed(self):
+        with tempfile.TemporaryDirectory() as root:
+            result, _ = self._invoke(root, 0, "--allow-no-object-metrics")
         self.assertEqual(result.exit_code, 0, result.output)
 
-    def test_scored_crops_pass_when_required(self):
-        result = self._invoke(28, "--require-object-metrics")
+    def test_object_output_dir(self):
+        with tempfile.TemporaryDirectory() as root:
+            objects = os.path.join(root, "objects")
+            result, compute = self._invoke(root, 28, "--object-output-dir", objects)
         self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(compute.call_args.kwargs["output_dir"], os.path.join(objects, self.SEQ))
+
+    def test_without_gt_dir_only_objects_are_scored(self):
+        with tempfile.TemporaryDirectory() as root:
+            result, compute = self._invoke(root, 28, "--save-yaml")
+            with open(os.path.join(root, "out", "rendering_metrics.yaml")) as f:
+                rows = yaml.safe_load(f)
+        self.assertEqual(result.exit_code, 0, result.output)
+        compute.assert_called_once()
+        self.assertNotIn("psnr", json.dumps(rows))
+
+    def test_with_gt_dir_both_passes_run(self):
+        with tempfile.TemporaryDirectory() as root:
+            result, compute = self._invoke(root, 28, "--save-yaml", with_gt=True)
+            with open(os.path.join(root, "out", "rendering_metrics.yaml")) as f:
+                rows = yaml.safe_load(f)
+        self.assertEqual(result.exit_code, 0, result.output)
+        compute.assert_called_once()
+        self.assertIn("psnr", json.dumps(rows))
+
+    def test_image_pass_without_frames_fails(self):
+        from click.testing import CliRunner
+
+        from nurec.benchmark import eval_rendering_metrics as erm
+
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, "renders"))
+            os.makedirs(os.path.join(root, "gt"))
+            result = CliRunner().invoke(
+                erm.eval_rendering_metrics,
+                [
+                    "--render-dir",
+                    os.path.join(root, "renders"),
+                    "--gt-dir",
+                    os.path.join(root, "gt"),
+                    "--output-dir",
+                    os.path.join(root, "out"),
+                    "--metrics",
+                    "psnr",
+                ],
+            )
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertIn("image-level metrics scored no frames", result.output)

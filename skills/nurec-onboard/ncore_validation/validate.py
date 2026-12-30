@@ -300,20 +300,35 @@ def main(
     collector = start_collection()
     ctx: NcoreV4Context | None = None
     try:
-        try:
-            ctx = open_context(component_groups, open_consolidated=open_consolidated)
-        except Exception as e:
-            log.error(f"{FAIL_ICON} Validation failed: could not open sequence")
-            log.error(f"  {type(e).__name__}: {e}")
+        # NCore reports some invalid model parameters, such as LiDAR beams outside the
+        # model's FOV, only through `assert`; with assertions stripped those checks pass.
+        if sys.flags.optimize:
+            message = (
+                "Python assertions are disabled (python -O or PYTHONOPTIMIZE), so NCore's "
+                "assertion-based model checks would pass silently. Unset PYTHONOPTIMIZE and "
+                "rerun without -O."
+            )
+            log.error(f"{FAIL_ICON} Validation failed: {message}")
             collector.failed_checks.append(
-                FailedCheck(
-                    tier="V4 Structure",
-                    group=None,
-                    name="open sequence",
-                    message=f"could not open sequence: {type(e).__name__}: {e}",
-                )
+                FailedCheck(tier="Internal", group=None, name="assertions enabled", message=message)
             )
             exit_code = 1
+
+        if exit_code == 0:
+            try:
+                ctx = open_context(component_groups, open_consolidated=open_consolidated)
+            except Exception as e:
+                log.error(f"{FAIL_ICON} Validation failed: could not open sequence")
+                log.error(f"  {type(e).__name__}: {e}")
+                collector.failed_checks.append(
+                    FailedCheck(
+                        tier="V4 Structure",
+                        group=None,
+                        name="open sequence",
+                        message=f"could not open sequence: {type(e).__name__}: {e}",
+                    )
+                )
+                exit_code = 1
 
         # Record unexpected check exceptions in the sidecar as validation failures.
         if exit_code == 0 and ctx is not None:

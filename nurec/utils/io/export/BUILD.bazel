@@ -13,6 +13,11 @@ py_library(
     name = "pylib_render",
     srcs = [
         "render.py",
+        "render_batch_output.py",
+        "render_batch_plan.py",
+        "render_batch_runner.py",
+        "render_batch_types.py",
+        "render_camera_batch.py",
         "render_helpers.py",
         "render_lidar.py",
         "render_lidar_ply.py",
@@ -35,6 +40,7 @@ py_library(
         "//nurec/utils:pylib_cudaeventtimer",
         "//nurec/utils:pylib_geometry",
         "//nurec/utils:pylib_metrics",
+        "//nurec/utils:pylib_tensor_views",
         "//nurec/utils:pylib_types",
         pip_requirement("click"),
         pip_requirement("imageio"),
@@ -81,6 +87,7 @@ py_library(
     srcs = [
         "artifact_structure.py",
         "camera_ground_mesh.py",
+        "construction_assets.py",
         "custom_rig_trajectory.py",
         "depth.py",
         "ego_mask.py",
@@ -135,6 +142,7 @@ py_library(
         "//nurec/utils:pylib",
         "//nurec/utils:pylib_cli",
         "//nurec/utils:pylib_geometry",
+        "//nurec/utils:pylib_initialization",
         "//nurec/utils:pylib_misc",
         "//nurec/utils:pylib_ncore_utils",
         "//nurec/utils:pylib_types",
@@ -170,6 +178,7 @@ pytest_test(
     name = "render_test",
     size = "medium",
     srcs = [
+        "render_camera_batch_test.py",
         "render_lidar_test.py",
         "render_nsight_test.py",
         "render_test.py",
@@ -180,6 +189,7 @@ pytest_test(
         "//nurec/render:pylib",
         "//nurec/utils:pylib",
         "//nurec/utils:pylib_geometry",
+        "//nurec/utils:pylib_tests",
         "//nurec/utils:pylib_types",
         pip_requirement("click"),
         pip_requirement("numpy"),
@@ -210,6 +220,18 @@ pytest_test(
         "//nurec/artifact:pylib",
         pip_requirement("click"),
         pip_requirement("pyyaml"),
+    ],
+)
+
+pytest_test(
+    name = "construction_assets_test",
+    srcs = ["construction_assets_test.py"],
+    deps = [
+        ":pylib",
+        "//nurec/models/gaussians:pylib",
+        pip_requirement("click"),
+        pip_requirement("pyyaml"),
+        pip_requirement("torch"),
     ],
 )
 
@@ -317,6 +339,7 @@ pytest_test(
     deps = [
         ":pylib",
         pip_requirement("omegaconf"),
+        pip_requirement("torch"),
     ],
 )
 

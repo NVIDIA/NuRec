@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Collect garbage every 100 steps once memory usage reaches 75%.
+# Check every 100 steps; collect above 75% of the process budget or at or below the free-memory floor.
 
 system:
   collect_garbage_mem_usage: 0.75

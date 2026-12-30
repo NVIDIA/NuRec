@@ -189,6 +189,12 @@ class BaseTracksCalib(BaseModel):
         if hasattr(self.config, "start_global_step"):
             self.config.start_global_step = adjust_step_for_world_size(trainer_config, self.config.start_global_step)
             log.info(f"BaseTracksCalib: start_global_step={self.config.start_global_step}")
+            # Read on every training step, where a DictConfig lookup costs microseconds.
+            # Later writes to config.start_global_step don't reach it.
+            self.start_global_step: int = self.config.start_global_step
+
+        # Whether the scheduled parameters train, None until the first training step sets it.
+        self._trainable: bool | None = None
 
     def _watched_tensors(self) -> tuple[torch.Tensor, ...]:
         """The tensors the per-step cache token follows.
@@ -275,6 +281,20 @@ class BaseTracksCalib(BaseModel):
             self._pose_cache.clear()
         return {}
 
+    def _set_trainable(self, trainable: bool) -> None:
+        """Set requires_grad on the parameters when the trainable state changes.
+
+        The state only changes at start_global_step, so the other steps skip the walk over the parameters.
+        A resumed run builds new modules, so its first step sets the state again.
+        Nothing else may set requires_grad on these parameters while this hook runs.
+        Code that does must reset ``_trainable`` to None or stop stepping the module.
+        """
+        if trainable == self._trainable:
+            return
+        for parameter in self.parameters():
+            parameter.requires_grad_(trainable)
+        self._trainable = trainable
+
     def save_tracks_for_visualize(self, tracks: CuboidTracks) -> None:
         if self.visualize:
             self.vis_data.current = tracks
@@ -332,13 +352,8 @@ class DirectTracksCalib(BaseTracksCalib):
 
     def update_step_train_batch_start(self, epoch: int, global_step: int, system, **kwargs) -> dict[str, torch.Tensor]:
         super().update_step_train_batch_start(epoch, global_step, system, **kwargs)
-        if global_step >= self.config.start_global_step:
-            # unfreeze parameters if estimated
-            self.tracks_delta_q.requires_grad_(True)
-            self.tracks_delta_t.requires_grad_(True)
-        else:
-            self.tracks_delta_q.requires_grad_(False)
-            self.tracks_delta_t.requires_grad_(False)
+        # unfreeze parameters if estimated
+        self._set_trainable(global_step >= self.start_global_step)
 
         with torch.no_grad():
             if getattr(system, "logger_enabled", True):
@@ -813,7 +828,7 @@ class ElevationAwareUnicycleTracksCalib(BaseTracksCalib):
 
     def update_step_train_batch_start(self, epoch: int, global_step: int, system, **kwargs) -> dict[str, torch.Tensor]:
         super().update_step_train_batch_start(epoch, global_step, system, **kwargs)
-        self.requires_grad_(global_step >= self.config.start_global_step >= 0)
+        self._set_trainable(global_step >= self.start_global_step >= 0)
 
         with torch.no_grad():
             if self.vis_data.current is not None:

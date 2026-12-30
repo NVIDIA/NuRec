@@ -23,7 +23,9 @@ Semantics overview:
   protection). Layers absent from ``model.layers`` altogether simply
   don't exist: they contribute nothing anywhere and their image
   content is residual (owned by ``background``), exactly as in full
-  training.
+  training. Exception: a Simuli LiDAR-depth twin (``<parent>_depth``)
+  that is not listed inherits its listed parent's entry, since twins are
+  built, frozen and disabled together with their parent.
 
 Camera-supervision controls are nested under
 ``component_only.camera_supervision``:
@@ -553,6 +555,45 @@ def _validate_layer_mask_sources(
         )
 
 
+def depth_twin_parent(layer_id: str, model_layers: Mapping[str, Any]) -> Optional[str]:
+    """The camera parent of a Simuli LiDAR-depth twin (its ``depth_twin_of``), or None for any other layer."""
+    return getattr(model_layers.get(layer_id), "depth_twin_of", None)
+
+
+def depth_twin(parent_id: str, model_layers: Mapping[str, Any]) -> Optional[str]:
+    """The Simuli LiDAR-depth twin of ``parent_id``, or None when it has none."""
+    return next((layer_id for layer_id in model_layers if depth_twin_parent(layer_id, model_layers) == parent_id), None)
+
+
+def component_only_parent(layer_id: str, model_layers: Mapping[str, Any]) -> Optional[str]:
+    """The layer whose component_only entry governs this one, or None for a layer with its own entry.
+
+    That is a Simuli LiDAR-depth twin's parent, and background for a layer that ``extends_background``
+    (Simuli's far field). Neither owns a camera mask region: a twin renders no camera pixels and the far
+    field is part of the residual.
+    """
+    if getattr(model_layers.get(layer_id), "extends_background", False):
+        return BACKGROUND_LAYER_ID
+    return depth_twin_parent(layer_id, model_layers)
+
+
+def inherit_parent_entries(
+    component_only: ComponentOnlyConfig,
+    model_layers: Mapping[str, Any],
+) -> None:
+    """Give every unlisted layer that has a ``component_only_parent`` a copy of its listed parent's entry.
+
+    Such layers are built, frozen and disabled together with their parent, so a parent entry alone is enough;
+    an explicit entry is kept (and must equal the parent's).
+    """
+    if not component_only.enabled:
+        return
+    for layer_id in model_layers:
+        parent_id = component_only_parent(layer_id, model_layers)
+        if parent_id is not None and parent_id in component_only.layers and layer_id not in component_only.layers:
+            component_only.layers[layer_id] = component_only.layers[parent_id].model_copy(deep=True)
+
+
 def validate_component_only(
     component_only: ComponentOnlyConfig,
     model_layers: Mapping[str, Any],
@@ -592,6 +633,23 @@ def validate_component_only(
                 f"and prevents silently training against a non-existent layer."
             )
         layer_config = model_layers[layer_id]
+
+        parent_id = component_only_parent(layer_id, model_layers)
+        if parent_id is not None:
+            # A LiDAR-depth twin or a background extension has no mask region of its own; it is built, frozen and
+            # disabled with its parent and must carry the same entry.
+            if entry != component_only.layers.get(parent_id):
+                raise ValueError(
+                    f"{ctx}: layer is configured differently from its parent '{parent_id}'. "
+                    f"'{layer_id}' is only built, frozen and disabled together with its parent; omit "
+                    f"'{layer_id}' to inherit the parent's entry."
+                )
+            if parent_id == BACKGROUND_LAYER_ID and entry.scope is not None and ScopeRegion.bbox in entry.scope:
+                raise ValueError(
+                    f"{ctx}: a background scope with a 'bbox' region is not supported together with "
+                    f"'{layer_id}' (the region rows are selected on the background layer only)"
+                )
+            continue
 
         if layer_id == BACKGROUND_LAYER_ID:
             if entry.masks is not None or entry.tracks is not None:

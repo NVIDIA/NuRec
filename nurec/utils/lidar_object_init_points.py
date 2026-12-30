@@ -210,7 +210,7 @@ def project_scan(camera: Any, lidar: Any, frame_index: int, size: tuple[int, int
     import torch
 
     from ncore.impl.common.transformations import transform_point_cloud
-    from ncore.sensors import CameraModel
+    from ncore.sensors import camera_model_from_parameters
 
     min_range_m = 1
 
@@ -227,7 +227,7 @@ def project_scan(camera: Any, lidar: Any, frame_index: int, size: tuple[int, int
         device=device,
         dtype=torch.float32,
     )
-    model = CameraModel.from_parameters(camera.model_parameters, device=device, dtype=torch.float32)
+    model = camera_model_from_parameters(camera.model_parameters, device=device, dtype=torch.float32)
     with torch.inference_mode():
         projection = model.world_points_to_image_points_shutter_pose(
             torch.as_tensor(world, device=device, dtype=torch.float32),

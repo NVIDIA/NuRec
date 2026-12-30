@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <type_traits>
 
 // ---------------------------------------------------------------------------------------------
 
@@ -178,10 +179,10 @@ struct BivariateWindshieldModel : ExternalDistortion<BivariateWindshieldModel> {
 
     static constexpr auto N_MAX_POLY_ORDER = 5; // max poly order should be increased as requires
     static constexpr auto N_MAX_POLY_SIZE  = (N_MAX_POLY_ORDER + 2) * (N_MAX_POLY_ORDER + 1) / 2;
-    std::array<float, N_MAX_POLY_SIZE> horizontal_poly;
-    std::array<float, N_MAX_POLY_SIZE> vertical_poly;
-    std::array<float, N_MAX_POLY_SIZE> horizontal_poly_inverse;
-    std::array<float, N_MAX_POLY_SIZE> vertical_poly_inverse;
+    std::array<float, N_MAX_POLY_SIZE> horizontal_poly{};
+    std::array<float, N_MAX_POLY_SIZE> vertical_poly{};
+    std::array<float, N_MAX_POLY_SIZE> horizontal_poly_inverse{};
+    std::array<float, N_MAX_POLY_SIZE> vertical_poly_inverse{};
     int32_t horizontal_poly_order;
     int32_t vertical_poly_order;
 
@@ -249,6 +250,65 @@ using ExternalDistortionVariant = std::variant<BivariateWindshieldModel, std::mo
 // ---------------------------------------------------------------------------------------------
 
 // Camera models
+
+// Host parameter schemas own external-distortion vectors. Device models retain
+// only these explicitly copied lens fields and the inline ExternalDistortionVariant.
+struct DeviceCameraModelParameters {
+    explicit DeviceCameraModelParameters(CameraModelParameters const& parameters)
+        : resolution(parameters.resolution)
+        , shutter_type(parameters.shutter_type) {}
+
+    std::array<uint64_t, 2> resolution;
+    ShutterType shutter_type;
+};
+
+struct DeviceOpenCVPinholeCameraModelParameters : DeviceCameraModelParameters {
+    explicit DeviceOpenCVPinholeCameraModelParameters(OpenCVPinholeCameraModelParameters const& parameters)
+        : DeviceCameraModelParameters(parameters)
+        , principal_point(parameters.principal_point)
+        , focal_length(parameters.focal_length)
+        , radial_coeffs(parameters.radial_coeffs)
+        , tangential_coeffs(parameters.tangential_coeffs)
+        , thin_prism_coeffs(parameters.thin_prism_coeffs) {}
+
+    std::array<float, 2> principal_point;
+    std::array<float, 2> focal_length;
+    std::array<float, 6> radial_coeffs;
+    std::array<float, 2> tangential_coeffs;
+    std::array<float, 4> thin_prism_coeffs;
+};
+
+struct DeviceOpenCVFisheyeCameraModelParameters : DeviceCameraModelParameters {
+    explicit DeviceOpenCVFisheyeCameraModelParameters(OpenCVFisheyeCameraModelParameters const& parameters)
+        : DeviceCameraModelParameters(parameters)
+        , principal_point(parameters.principal_point)
+        , focal_length(parameters.focal_length)
+        , radial_coeffs(parameters.radial_coeffs)
+        , max_angle(parameters.max_angle) {}
+
+    std::array<float, 2> principal_point;
+    std::array<float, 2> focal_length;
+    std::array<float, 4> radial_coeffs;
+    float max_angle;
+};
+
+struct DeviceFThetaCameraModelParameters : DeviceCameraModelParameters {
+    explicit DeviceFThetaCameraModelParameters(FThetaCameraModelParameters const& parameters)
+        : DeviceCameraModelParameters(parameters)
+        , principal_point(parameters.principal_point)
+        , reference_poly(parameters.reference_poly)
+        , pixeldist_to_angle_poly(parameters.pixeldist_to_angle_poly)
+        , angle_to_pixeldist_poly(parameters.angle_to_pixeldist_poly)
+        , max_angle(parameters.max_angle)
+        , linear_cde(parameters.linear_cde) {}
+
+    std::array<float, 2> principal_point;
+    FThetaCameraModelParameters::PolynomialType reference_poly;
+    std::array<float, FThetaCameraModelParameters::PolynomialDegree> pixeldist_to_angle_poly;
+    std::array<float, FThetaCameraModelParameters::PolynomialDegree> angle_to_pixeldist_poly;
+    float max_angle;
+    std::array<float, 3> linear_cde;
+};
 
 template <class DerivedCameraModel>
 struct BaseCameraModel {
@@ -474,7 +534,7 @@ public:
         , parameters(parameters)
         , undistortion_stop_square_error_px2(stop_undistortion_square_error_px2) {}
 
-    OpenCVPinholeCameraModelParameters parameters;
+    DeviceOpenCVPinholeCameraModelParameters parameters;
     float undistortion_stop_square_error_px2;
 
     struct DistortionReturn {
@@ -605,7 +665,7 @@ public:
         approx_backward_poly           = {0.f, parameters.max_angle / max_normalized_dist};
     }
 
-    OpenCVFisheyeCameraModelParameters parameters;
+    DeviceOpenCVFisheyeCameraModelParameters parameters;
     float min_2d_norm;
     std::array<float, 5> forward_poly_odd;
     std::array<float, 5> dforward_poly_even;
@@ -746,7 +806,7 @@ public:
         this->parameters.principal_point[1] += .5f;
     }
 
-    FThetaCameraModelParameters parameters;
+    DeviceFThetaCameraModelParameters parameters;
     float min_2d_norm;
     std::array<float, 5> dreference_poly; // coefficient of first derivative of the reference polynomial
 
@@ -818,3 +878,9 @@ public:
         }
     }
 };
+
+// All kernel camera payloads contain inline values only, including the tagged windshield data.
+static_assert(std::is_trivially_copyable_v<ExternalDistortionVariant>);
+static_assert(std::is_trivially_copyable_v<OpenCVPinholeCameraModel<>>);
+static_assert(std::is_trivially_copyable_v<OpenCVFisheyeCameraModel<>>);
+static_assert(std::is_trivially_copyable_v<FThetaCameraModel<>>);

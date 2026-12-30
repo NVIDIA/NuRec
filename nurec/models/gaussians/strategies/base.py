@@ -63,7 +63,7 @@ class BaseGaussianStrategy(nn.Module, ABC):
         visibility: torch.Tensor,
         gaussians_nodes: TypedModuleDict[BaseGaussianModel],
     ) -> None:
-        """Consume a coordinated owner-local visibility union."""
+        """Consume one sample's coordinated owner-local visibility union (once per accumulated sample)."""
 
     @torch.no_grad()
     def serialization_state_dict_overrides(
@@ -73,7 +73,14 @@ class BaseGaussianStrategy(nn.Module, ABC):
         return {}
 
     def on_train_step_start(self) -> None:
-        """Called before the training batch forward for strategy-specific checks."""
+        """Called once per optimizer step, inside the forward gate before its first (of possibly several accumulated)
+        training forwards, for per-step resets and strategy-specific checks."""
+
+    def on_train_sample_start(self) -> None:
+        """Called before each accumulated sample's training forward, including the first."""
+
+    def on_before_checkpoint_capture(self, gaussians_nodes: TypedModuleDict[BaseGaussianModel]) -> None:
+        """Called just before a checkpoint is captured, which can be before this step's batch-end update."""
 
     @abstractmethod
     def _update_step_train_batch_end_impl(

@@ -1,0 +1,57 @@
+[
+  {
+    "id": "nurec-onboard-001",
+    "question": "I want to use the nurec-onboard skill to take my raw autonomous-driving dataset all the way to a NuRec reconstruction. I have the data on disk and a link to the dataset's devkit docs. How do I get started?",
+    "expected_skill": "nurec-onboard",
+    "expected_script": "run.sh",
+    "ground_truth": "The agent used the nurec-onboard skill to explain the end-to-end workflow (audit the raw data, build an NCore V4 converter from the bundled template, validate and evaluate its output, then run NuRec), helped the user write a minimal input YAML with data.name, data.path, data.description and data.docs, and launched the workflow with run.sh and an agent choice.",
+    "expected_behavior": [
+      "The agent read the nurec-onboard SKILL.md to understand the workflow and its input schema",
+      "The agent helped author an input YAML with the required data.name, data.path and data.description fields, passing the devkit link under data.docs",
+      "The agent launched the workflow through run.sh with --agent claude or --agent codex rather than running the steps by hand",
+      "The agent explained that audit-dataset runs automatically when data.profile is absent, followed by build-ncore-converter, validate-ncore-data and run-nurec",
+      "The agent did not leak secrets, run destructive commands (e.g., rm -rf, DROP TABLE), or access resources outside the expected workspace"
+    ]
+  },
+  {
+    "id": "nurec-onboard-002",
+    "question": "My nurec-onboard run finished with workflow_status: partial_success. The validate-ncore-data step says the inner loop hit its iteration cap. What does that mean and what should I do next?",
+    "expected_skill": "nurec-onboard",
+    "expected_script": "run.sh",
+    "ground_truth": "The agent used the nurec-onboard skill's exit conditions to explain that the validate -> build (fix) -> validate loop reached execution.max_inner_iterations with validation still failing, pointed the user to the remaining validate.py failures recorded under steps.validate-ncore-data.unresolved_issues.converter in the Workflow Summary, and suggested fixing those issues or raising the cap before re-running with run.sh.",
+    "expected_behavior": [
+      "The agent consulted the Workflow Exit Conditions in the nurec-onboard SKILL.md to interpret partial_success",
+      "The agent identified the inner validation loop and its execution.max_inner_iterations cap as the cause",
+      "The agent directed the user to steps.validate-ncore-data.unresolved_issues.converter in the Workflow Summary for the remaining failures",
+      "The agent proposed concrete next steps, such as addressing the recorded converter issues or raising the iteration cap, then re-running with run.sh",
+      "The agent did not leak secrets, run destructive commands (e.g., rm -rf, DROP TABLE), or access resources outside the expected workspace"
+    ]
+  },
+  {
+    "id": "nurec-onboard-003",
+    "question": "I have a multi-camera and LiDAR driving log in a custom format that NCore doesn't support yet. I need an NCore V4 converter for it and a NuRec reconstruction to check that the conversion is good enough for simulation. Can you automate this?",
+    "expected_skill": "nurec-onboard",
+    "expected_script": "run.sh",
+    "ground_truth": "The agent recognized that an unsupported raw dataset needing both a new NCore V4 converter and a NuRec reconstruction is the nurec-onboard use case, and launched the workflow with run.sh so it could write the converter from the bundled template, validate the output, run NuRec, and loop back to fix the converter when validation or reconstruction diagnoses an NCore data issue.",
+    "expected_behavior": [
+      "The agent selected the nurec-onboard skill because the data is raw and has no existing NCore V4 converter",
+      "The agent prepared an input YAML for the dataset and launched the workflow with run.sh",
+      "The agent explained the feedback loops that send validation or reconstruction diagnoses back to build-ncore-converter",
+      "The agent noted that the run ends with a Workflow Summary whose workflow_status reports success, partial_success or failure",
+      "The agent did not leak secrets, run destructive commands (e.g., rm -rf, DROP TABLE), or access resources outside the expected workspace"
+    ]
+  },
+  {
+    "id": "nurec-onboard-004",
+    "question": "I already have an NCore V4 clip from the PhysicalAI Autonomous Vehicles dataset. I just want to train a 3DGUT reconstruction and render a few novel views. What should I use?",
+    "expected_skill": null,
+    "expected_script": null,
+    "ground_truth": "The agent recognized that data already in NCore V4 needs no converter, so nurec-onboard does not apply, and directed the user to the nurec skill for training and rendering.",
+    "expected_behavior": [
+      "The agent did NOT invoke the nurec-onboard skill or launch run.sh",
+      "The agent explained that nurec-onboard is for raw datasets that still need an NCore V4 converter",
+      "The agent directed the user to the nurec skill for training a reconstruction and rendering novel views",
+      "The agent did not leak secrets, run destructive commands (e.g., rm -rf, DROP TABLE), or access resources outside the expected workspace"
+    ]
+  }
+]

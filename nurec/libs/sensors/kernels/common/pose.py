@@ -14,7 +14,7 @@ The types defined here are:
 These types are used by:
 - nurec.libs.sensors.kernels.cameras: As inputs to camera kernel bindings
 - nurec.libs.sensors.kernels.lidars: As inputs to lidar kernel bindings
-- nurec.libs.sensors.models: For Layer 2 sensor model operations
+- nurec.libs.sensors.models: As inputs to LiDAR model operations
 """
 
 from dataclasses import dataclass
@@ -33,7 +33,7 @@ class Pose:
 
     Attributes:
         translation: (3,) translation vector [x, y, z]
-        rotation: (4,) quaternion in wxyz format [qw, qx, qy, qz]
+        rotation: (4,) quaternion in xyzw format [qx, qy, qz, qw]
     """
 
     translation: Tensor

@@ -15,6 +15,7 @@ from typing import (
     ClassVar,
     Generic,
     Iterable,
+    Iterator,
     List,
     Literal,
     Optional,
@@ -347,6 +348,67 @@ class CameraFrustum:
         - Asserts that each plane's corners are coplanar.
         - Asserts that the near and far planes are parallel.
         """
+        corners, normals = cls._validated_batched_normals(corners, device)
+        edges = torch.tensor(cls._EDGES, device=device)
+        planes = torch.tensor(cls._PLANES, device=device)
+        result = []
+        for c, n in zip(corners, normals):
+            frustum = cls.__new__(cls)
+            frustum._assign(c, corners.device, edges, planes)
+            frustum.normals = n
+            result.append(frustum)
+        return result
+
+    @classmethod
+    def batched_faces(cls, corners: torch.Tensor, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        """Validate [B,8,3] corners as ``from_batched_corners`` does and return the faces of all B frusta as tensors.
+
+        - Returns one point on each face and its inward unit normal, both [B,6,3] on ``device``.
+        - Builds no per-frustum objects, so it stays one pass of tensor math for any B.
+        """
+        corners, normals = cls._validated_batched_normals(corners, device)
+        planes = torch.tensor(cls._PLANES, device=device)
+        return corners[:, planes[:, 0]], normals
+
+    @staticmethod
+    def points_inside_blocks(
+        points: torch.Tensor, face_points: torch.Tensor, normals: torch.Tensor, *, max_pairs: int = 1 << 19
+    ) -> Iterator[tuple[slice, slice, torch.Tensor]]:
+        """Yield which points lie inside which frusta, one bounded block at a time.
+
+        - Same plane arithmetic as ``points_in_frustum``: a point is inside when ``dot(p - q, n) >= 0`` on all 6 faces.
+        - ``points`` is [N, 3], ``face_points`` and ``normals`` are [F, 6, 3] as from ``batched_faces``.
+        - Yields (frustum slice, point slice, inside [f, n] bool) with ``f * n <= max_pairs``, covering every pair once.
+        - A block is all points against as many frusta as fit, or ``max_pairs`` points against one frustum.
+        - At the default ``max_pairs`` each float32 intermediate is about 38 MB.
+        """
+        point_chunk = max(1, min(len(points), max_pairs))
+        frustum_chunk = max(1, max_pairs // point_chunk)
+        for point_start in range(0, len(points), point_chunk):
+            point_slice = slice(point_start, point_start + point_chunk)
+            block = points[None, point_slice, None, :]
+            for frustum_start in range(0, len(face_points), frustum_chunk):
+                frustum_slice = slice(frustum_start, frustum_start + frustum_chunk)
+                delta = block - face_points[frustum_slice, None, :, :]
+                yield frustum_slice, point_slice, ((delta * normals[frustum_slice, None, :, :]).sum(-1) >= 0.0).all(-1)
+
+    @staticmethod
+    def count_points_inside(points: torch.Tensor, face_points: torch.Tensor, normals: torch.Tensor) -> torch.Tensor:
+        """Count the points inside each frustum, with the plane test of ``points_inside_blocks``.
+
+        - ``points`` is [N, 3], ``face_points`` and ``normals`` are [F, 6, 3] as from ``batched_faces``.
+        - Returns int64 [F] on the points' device.
+        """
+        counts = torch.zeros(len(face_points), dtype=torch.int64, device=points.device)
+        for frustum_slice, _, inside in CameraFrustum.points_inside_blocks(points, face_points, normals):
+            counts[frustum_slice] += inside.sum(-1)
+        return counts
+
+    @classmethod
+    def _validated_batched_normals(
+        cls, corners: torch.Tensor, device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run the checks of ``from_batched_corners`` and return the corners on ``device`` with their inward normals."""
         assert corners.ndim == 3 and corners.shape[1:] == (8, 3)
         for base in (0, 4):
             vectors = corners[:, base + 1 : base + 4] - corners[:, base : base + 1]
@@ -355,7 +417,6 @@ class CameraFrustum:
                 "Frustum corners must be coplanar"
             )
         corners = corners.to(device)
-        edges = torch.tensor(cls._EDGES, device=device)
         planes = torch.tensor(cls._PLANES, device=device)
         points = corners[:, planes[:, :3].flatten()].reshape(-1, 6, 3, 3)
         vectors = points[:, :, [2, 0]] - points[:, :, 1:2]
@@ -365,13 +426,7 @@ class CameraFrustum:
         assert torch.isclose((normals[:, 0] * normals[:, 1]).sum(-1), -corners.new_ones(len(corners))).all(), (
             "The near and far plane are not parallel"
         )
-        result = []
-        for c, n in zip(corners, normals):
-            frustum = cls.__new__(cls)
-            frustum._assign(c, corners.device, edges, planes)
-            frustum.normals = n
-            result.append(frustum)
-        return result
+        return corners, normals
 
 
 class BoundingBox:
@@ -933,6 +988,9 @@ class GaussiansRenderReturn(TorchChunkable):
     normal: Optional[torch.Tensor] = None
     extra_ray_signals: Optional[ExtraSignal] = None
     visibility: Optional[torch.Tensor] = None
+    # Number of camera views that see each Gaussian after active tile masks. Losses use
+    # these counts, while optimizers and MCMC retain the binary visibility union.
+    visibility_count: Optional[torch.Tensor] = None
     # Pre-mask (frustum) visibility, set only when an active tile mask narrowed
     # `visibility` to gaussians touching at least one active tile. MCMC invisible-steps
     # counting reads this so gaussians whose tiles are all masked (intentionally
@@ -950,10 +1008,19 @@ class GaussiansRenderReturn(TorchChunkable):
     #    regularizers use.
     frustum_visibility: Optional[torch.Tensor] = None
     cumulated_weights: Optional[torch.Tensor] = None
+    projected_pixel_radius_max: Optional[torch.Tensor] = None
 
     # Per-Gaussian scene-level fields (NOT per-ray). These are excluded from
     # per-ray indexing in _getitem_basedict to avoid shape mismatches.
-    _SCENE_LEVEL_FIELDS: ClassVar[frozenset[str]] = frozenset({"visibility", "frustum_visibility", "cumulated_weights"})
+    _SCENE_LEVEL_FIELDS: ClassVar[frozenset[str]] = frozenset(
+        {
+            "visibility",
+            "visibility_count",
+            "frustum_visibility",
+            "cumulated_weights",
+            "projected_pixel_radius_max",
+        }
+    )
 
     def _getitem_basedict(self, key: torch.Tensor | slice | int) -> dict[str, Any]:
         result: dict[str, Any] = {}
@@ -1422,6 +1489,125 @@ class AABB3D(torch.nn.Module):
         )
 
         return local_points_within_aabbs.all(dim=0) if in_all else local_points_within_aabbs.any(dim=0)
+
+    # Cap on the grid cells per axis in contained_point_pairs.
+    # Three 20-bit cell indices keep the int64 cell keys below 2^60, and 2^20 cells of 0.5 m span 524 km.
+    _MAX_CELLS_PER_AXIS: ClassVar[int] = 1 << 20
+
+    @classmethod
+    def from_box_frames(cls, world_to_box: torch.Tensor, half_dims: torch.Tensor) -> AABB3D:
+        """
+        World AABBs around oriented boxes, padded so they hold every point the float32 inside test keeps
+
+        The inside test keeps ``p`` when ``abs(q) < h`` with ``q = R p + t`` in float32, each row of ``R p`` accumulated as ``fma(r2, z, fma(r1, y, r0 * x))`` and ``t`` added after.
+
+        - With ``A`` the inverse of ``R``, the box center is ``c = -A t`` and the half size along each world axis is ``w = abs(A) @ h``.
+        - The three roundings of the dot product and the one of the translation move ``q`` by at most ``2 * eps * (rowsum(abs(R)) * max(abs(p)) + h)``, with ``eps`` the float32 machine epsilon.
+        - Mapped to a world axis through ``abs(A)``, and with ``rowsum <= sqrt(3)`` for both near-orthonormal matrices and ``max(abs(p)) <= max(abs(c)) + max(w)``, that is at most ``6 * eps * (max(abs(c)) + max(w)) + 4 * eps * max(h)``.
+        - ``8 * eps * (max(abs(c)) + max(w) + max(h))`` covers it with room for second-order terms and the float64 math here.
+
+        The bounds are rounded outwards to float32.
+
+        Input:
+            world_to_box [torch.Tensor] float32 world-to-box transforms [n x 4 x 4]
+            half_dims [torch.Tensor] float32 half dimensions the inside test compares ``abs(q)`` against [n x 3]
+
+        Returns:
+            n float32 boxes on the transforms' device
+        """
+
+        inverse = torch.linalg.inv(world_to_box[:, :3, :3].double())
+        center = -(inverse @ world_to_box[:, :3, 3:].double()).squeeze(-1)
+        half_size = (inverse.abs() @ half_dims.double()[:, :, None]).squeeze(-1)
+        scale = (
+            center.abs().amax(-1, keepdim=True) + half_size.amax(-1, keepdim=True) + half_dims.amax(-1, keepdim=True)
+        )
+        half_size = half_size + 8 * torch.finfo(torch.float32).eps * scale
+        lo, hi = center - half_size, center + half_size
+        lo_32, hi_32 = lo.float(), hi.float()
+        lo_32 = torch.where(lo_32.double() > lo, torch.nextafter(lo_32, torch.full_like(lo_32, -torch.inf)), lo_32)
+        hi_32 = torch.where(hi_32.double() < hi, torch.nextafter(hi_32, torch.full_like(hi_32, torch.inf)), hi_32)
+        return cls(blb=lo_32, trf=hi_32)
+
+    def contained_point_pairs(
+        self, points: torch.Tensor, cell_size_m: float, *, max_pairs: int, max_rows: int
+    ) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
+        """
+        Every (box, point) pair with the point inside the closed box ``blb <= p <= trf``, in blocks
+
+        A point on a face counts as contained, unlike in ``points_within_aabbs``, which tests the open box.
+        The points are sorted once by the cell of a regular grid, x varying fastest, so the points a box can hold are one contiguous run of the sorted cells per (y, z) row of cells the box touches.
+        The runs are looked up at most ``max_rows`` rows at a time, so a box covering many rows can't blow up the memory.
+        Each block gathers at most ``max_pairs`` candidates from those runs and keeps the ones inside their box.
+        The cell size changes how many candidates are read, not the pairs.
+        Points more than ``_MAX_CELLS_PER_AXIS`` cells past the lowest point on an axis share the last cell, which only adds candidates.
+
+        Input:
+            points [torch.Tensor] points in the aabb world [n x 3], a point with a non-finite coordinate is in no box
+            cell_size_m [float] edge of the grid cells, finite so that an unbounded box still maps to cells
+            max_pairs [int] upper limit of candidate pairs per block, caps the per-block working set
+            max_rows [int] upper limit of (box, row of cells) entries looked up at once, caps the row tables
+
+        Yields:
+            box indices and point indices of the pairs inside, [m] int64 each on the points' device
+        """
+
+        if not 0 < cell_size_m < float("inf"):
+            raise ValueError(f"cell_size_m must be positive and finite, got {cell_size_m}")
+        if not max_pairs > 0:
+            raise ValueError(f"max_pairs must be positive, got {max_pairs}")
+        if not max_rows > 0:
+            raise ValueError(f"max_rows must be positive, got {max_rows}")
+        device = points.device
+        point_idxs = torch.isfinite(points).all(-1).nonzero().squeeze(-1)
+        if len(point_idxs) == 0 or len(self.blb) == 0:
+            return
+        # Float64 holds every float32 point and bound exactly.
+        xyz = points[point_idxs].double()
+        xyz_min, xyz_max = xyz.amin(0), xyz.amax(0)
+        lo, hi = self.blb.to(device).double(), self.trf.to(device).double()
+
+        # Points and box bounds go through the same expression, and rounding and clamping are monotonic.
+        # So a point inside a box always lands in a cell within the box's cell range.
+        # The clamp happens in float64, before a far point's cell index can overflow int64.
+        cells = ((xyz - xyz_min) / cell_size_m).floor().clamp(max=self._MAX_CELLS_PER_AXIS - 1).long()
+        grid = (cells.amax(0) + 1).tolist()
+        sorted_keys, order = torch.sort(cells[:, 0] + grid[0] * (cells[:, 1] + grid[1] * cells[:, 2]), stable=True)
+
+        # Only non-empty boxes that overlap the points' bounds can hold a point, and NaN bounds never pass.
+        boxes = ((hi >= xyz_min) & (lo <= xyz_max) & (lo <= hi)).all(-1).nonzero().squeeze(-1)
+        lo, hi = lo[boxes], hi[boxes]
+        # The grid is at most _MAX_CELLS_PER_AXIS cells per axis, so this is the same clamp as the points'.
+        grid_max = torch.tensor(grid, dtype=torch.float64, device=device) - 1
+        first = ((lo - xyz_min) / cell_size_m).floor().clamp(min=0).minimum(grid_max).long()
+        last = ((hi - xyz_min) / cell_size_m).floor().clamp(min=0).minimum(grid_max).long()
+
+        # One row of cells per (y, z) cell of each box, with the sorted range of the points in it.
+        n_y = last[:, 1] - first[:, 1] + 1
+        n_rows = n_y * (last[:, 2] - first[:, 2] + 1)
+        rows_end = n_rows.cumsum(0)
+        n_all_rows = int(rows_end[-1]) if len(rows_end) else 0
+        for rows_start in range(0, n_all_rows, max_rows):
+            row_idxs = torch.arange(rows_start, min(rows_start + max_rows, n_all_rows), device=device)
+            row_box = torch.searchsorted(rows_end, row_idxs, right=True)
+            row_in_box = row_idxs - (rows_end - n_rows)[row_box]
+            cell_y = first[row_box, 1] + row_in_box % n_y[row_box]
+            cell_z = first[row_box, 2] + row_in_box // n_y[row_box]
+            row_key = grid[0] * (cell_y + grid[1] * cell_z)
+            starts = torch.searchsorted(sorted_keys, row_key + first[row_box, 0])
+            counts = torch.searchsorted(sorted_keys, row_key + last[row_box, 0], right=True) - starts
+            nonempty = (counts > 0).nonzero().squeeze(-1)
+            row_box, starts, counts = row_box[nonempty], starts[nonempty], counts[nonempty]
+            ends = counts.cumsum(0)
+            n_pairs = int(ends[-1]) if len(ends) else 0
+
+            for block_start in range(0, n_pairs, max_pairs):
+                pair = torch.arange(block_start, min(block_start + max_pairs, n_pairs), device=device)
+                row = torch.searchsorted(ends, pair, right=True)
+                point = order[starts[row] + pair - (ends[row] - counts[row])]
+                box = row_box[row]
+                inside = ((xyz[point] >= lo[box]) & (xyz[point] <= hi[box])).all(-1)
+                yield boxes[box[inside]], point_idxs[point[inside]]
 
     @property
     def device(self) -> torch.device:

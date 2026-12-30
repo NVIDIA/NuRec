@@ -23,12 +23,14 @@ import torchvision
 import tqdm
 
 from scipy import ndimage
+from scipy.spatial.transform import Rotation
 
 import ncore.data
 import ncore.impl.common.transformations as ncore_transformations
 import ncore.sensors
 import nurec.utils.ncore_utils as ncore_utils
 
+from ncore.impl.sensors.common import rotmat_to_unitquat, unitquat_slerp, unitquat_to_rotmat
 from nurec.config import (
     CuboidTracksConfig,
     ValidPixelsCuboidTrackConfig,
@@ -44,7 +46,6 @@ from nurec.ncore_backends import DatasetBackend
 from nurec.utils.batch import RectSubsampled
 from nurec.utils.geometry import (
     PoseLinearVelocityInterpolator,
-    quat_to_euler,
     se3_matrix_to_se3,
     se3_matrix_to_tquat,
 )
@@ -58,7 +59,15 @@ from nurec.utils.misc import (
 
 # MorphOp is re-exported here for backwards compatibility.
 from nurec.utils.morph import MorphOp
-from nurec.utils.types import AABB3D, CuboidTracksData, HalfClosedInterval, PointCloud, TracksData
+from nurec.utils.types import (
+    AABB3D,
+    CameraFrustum,
+    CuboidTracksData,
+    FrameConversion,
+    HalfClosedInterval,
+    PointCloud,
+    TracksData,
+)
 from nurec.visualdebugger import get_visualdebugger
 
 
@@ -529,6 +538,23 @@ def compute_cuboid_df(
     return cuboids_df.sort_values(by=["track_id", "timestamp_us"], ascending=[True, True])
 
 
+def compute_filtered_cuboid_df(
+    sequence_loader: ncore.data.SequenceLoaderProtocol,
+    time_range_us: HalfClosedInterval,
+    tqdm_disabled: bool,
+    *,
+    serialize_observation: bool,
+    excluded_class_names: list[str],
+) -> pd.DataFrame:
+    """Read time-ordered observations, omitting classes owned by separate model layers."""
+    cuboids_df = compute_cuboid_df(
+        sequence_loader, time_range_us, tqdm_disabled, serialize_observation=serialize_observation
+    )
+    if excluded_class_names:
+        return cuboids_df.loc[~cuboids_df["class_id"].isin(excluded_class_names)].copy()
+    return cuboids_df
+
+
 def _transform_cuboid_observations_native(
     bboxes: np.ndarray,
     T_reference_world: np.ndarray,
@@ -760,14 +786,13 @@ def compute_cuboid_tracks(
     Returns:
         CuboidTracks: All extracted cuboid tracks, as well as a dataframe of all cuboid observations
     """
-    cuboids_df = compute_cuboid_df(
+    cuboids_df = compute_filtered_cuboid_df(
         sequence_loader,
         time_range_us,
         tqdm_disabled,
         serialize_observation=serialize_observation,
+        excluded_class_names=cuboid_tracks_params.excluded_class_names,
     )
-    if cuboid_tracks_params.excluded_class_names:
-        cuboids_df = cuboids_df.loc[~cuboids_df["class_id"].isin(cuboid_tracks_params.excluded_class_names)].copy()
     all_tracks = consolidate_cuboid_tracks(
         cuboids_df=cuboids_df,
         sequence_loader=sequence_loader,
@@ -1377,11 +1402,93 @@ def compute_camera_visible_intervals_cuboid_tracks(
     ]
 
 
+def compute_camera_frustum_corners(
+    camera_sensor: ncore.data.CameraSensorProtocol,
+    camera_model: ncore.sensors.CameraModel,
+    frame_indices: npt.NDArray[np.int64],
+    world_to_nurec: FrameConversion,
+    near_plane_depth: float = 0.1,
+    far_plane_depth: float = 150.0,
+    dtype: torch.dtype | None = None,
+) -> tuple[torch.Tensor, npt.NDArray[np.int64]]:
+    """Return the frustum corners of a camera's frames in the NuRec frame as [F, 8, 3] and their end timestamps as [F].
+
+    - Each frustum is seen from the frame's mean pose, start and end interpolated at t = 0.5 as
+      ``CameraModel.pixels_to_world_rays_mean_pose`` does, and spans ``near_plane_depth`` to ``far_plane_depth`` in camera z.
+    - Corners 0-3 lie on the near plane and 4-7 on the far plane, ordered as ``CameraFrustum`` expects, one frustum per
+      entry of ``frame_indices``. One pose query and one pass of tensor math cover all frames.
+    - ``dtype`` defaults to the camera model's.
+    - The rays are rotated elementwise, not with a matmul, so ``torch.set_float32_matmul_precision`` can't change them.
+    """
+
+    assert near_plane_depth < far_plane_depth, "Near plane depth of camera frustum is larger than far plane depth"
+    dtype = camera_model.dtype if dtype is None else dtype
+    w = int(camera_model.resolution[0].item())
+    h = int(camera_model.resolution[1].item())
+    corner_pixels = torch.tensor([[0, h], [0, 0], [w, 0], [w, h]], dtype=torch.int32)
+    camera_rays = camera_model.pixels_to_camera_rays(corner_pixels).camera_rays.to(dtype)  # [4, 3]
+    near_plane_dists = near_plane_depth / camera_rays[:, 2:3]
+    far_plane_dists = far_plane_depth / camera_rays[:, 2:3]
+
+    timestamps_us = camera_sensor.get_frames_timestamps_us()[frame_indices].astype(np.int64)
+    if len(frame_indices) == 0:
+        return torch.empty((0, 8, 3), dtype=dtype, device=camera_model.device), timestamps_us
+
+    T_sensor_world = camera_sensor.get_frames_T_sensor_target(
+        target_node="world", frame_indices=frame_indices, frame_timepoint=None
+    )  # [F, 2, 4, 4]
+    T_sensor_nurec = world_to_nurec.transform_poses(T_sensor_world.reshape(-1, 4, 4)).reshape(-1, 2, 4, 4)
+    poses = to_torch(T_sensor_nurec, device=camera_model.device, dtype=dtype)
+    # The mean pose of each frame, interpolated at t = 0.5 as CameraModel.pixels_to_world_rays_mean_pose does.
+    start_quats = rotmat_to_unitquat(poses[:, 0, :3, :3])
+    end_quats = rotmat_to_unitquat(poses[:, 1, :3, :3])
+    t = torch.full((len(poses),), 0.5, device=camera_model.device, dtype=dtype)
+    rotations = unitquat_to_rotmat(unitquat_slerp(start_quats, end_quats, t))  # [F, 3, 3]
+    translations = (1 - 0.5) * poses[:, 0, :3, 3] + 0.5 * poses[:, 1, :3, 3]  # [F, 3]
+    origins = translations[:, None, :].expand(-1, len(camera_rays), -1)  # [F, 4, 3]
+    # Summed in the order of ncore's small per-frame matmul in pixels_to_world_rays_mean_pose.
+    # A batched float32 matmul this size can run in bfloat16 on the CPU under "medium".
+    rotations, rays = rotations[:, None, :, :], camera_rays[None, :, None, :]  # [F, 1, 3, 3], [1, 4, 1, 3]
+    directions = (
+        rotations[..., 0] * rays[..., 0] + rotations[..., 1] * rays[..., 1] + rotations[..., 2] * rays[..., 2]
+    )  # [F, 4, 3]
+
+    corners = torch.cat(
+        [
+            origins + directions * near_plane_dists * world_to_nurec.target_scale,
+            origins + directions * far_plane_dists * world_to_nurec.target_scale,
+        ],
+        dim=1,
+    )
+    return corners, timestamps_us
+
+
+def compute_visible_time_range_us(
+    points: torch.Tensor,
+    face_points: torch.Tensor,
+    normals: torch.Tensor,
+    timestamps_us: npt.NDArray[np.int64],
+    min_visible_fraction: float,
+) -> tuple[int, int] | None:
+    """Return the first and last timestamp of the frames that see ``points``, or None if no frame does.
+
+    - A frame sees the points when more than ``min_visible_fraction`` of them are inside its frustum.
+    - ``points`` is [N, 3], ``face_points`` and ``normals`` are [F, 6, 3] as from ``CameraFrustum.batched_faces``,
+      ``timestamps_us`` is [F].
+    """
+
+    counts = CameraFrustum.count_points_inside(points, face_points, normals)
+    visible_timestamps_us = timestamps_us[(counts > min_visible_fraction * points.shape[0]).cpu().numpy()]
+    if len(visible_timestamps_us) == 0:
+        return None
+    return int(visible_timestamps_us.min()), int(visible_timestamps_us.max())
+
+
 def compute_valid_lidarpoints_trafficlight_cameravisible(
     aux_loader: ncore_utils.AuxShardDataLoader,
     lidar_sensors: dict[str, ncore.data.LidarSensorProtocol],
     all_camera_ids: list[str],
-    time_range_us: HalfClosedInterval,
+    lidar_frame_ranges: dict[str, range],
     sensor_trafficlight_class_ids: dict[str, int],
     lidars_frame_valid_points_masks: dict[str, dict[int, PackedMask]],
     tqdm_disabled: bool,
@@ -1393,8 +1500,7 @@ def compute_valid_lidarpoints_trafficlight_cameravisible(
         aux_loader (AuxShardDataLoader): Used for the semantic segmentation and lidar-camera visibility
         lidar_sensors (dict[str, LidarSensorProtocol]): Used for the frame timestamps
         all_camera_ids (list[str]): A list of camera ids to use for the lidar-camera visibility masks
-        time_range_us (HalfClosedInterval): Specifies the range of lidar frames with timestamps
-        valid_pixels_traffic_light_params (ValidPixelsTrafficLightConfig): Specifies the kernel size for dilation
+        lidar_frame_ranges (dict[str, range]): Selected exposure indices for each lidar.
         sensor_trafficlight_class_ids (dict[str, int]): Class IDs to compare to the semantic segmentation.
         lidars_frame_valid_points_masks (dict[str, dict[int, PackedMask]]): The valid point masks. This input will be updated in place.
         tqdm_disabled (bool): If true, will not show progress bars
@@ -1403,13 +1509,13 @@ def compute_valid_lidarpoints_trafficlight_cameravisible(
         dict[str, dict[int, PackedMask]]. Updated lidars_frame_valid_points_masks
     """
 
-    for lidar_id in lidar_sensors.keys():
+    for lidar_id, lidar_frame_range in lidar_frame_ranges.items():
         lidar_frame_valid_points_masks = lidars_frame_valid_points_masks[lidar_id]
 
         lidar_sensor = lidar_sensors[lidar_id]
 
         for lidar_frame_idx in tqdm.tqdm(
-            time_range_us.cover_range(lidar_sensor.get_frames_timestamps_us()),
+            lidar_frame_range,
             desc="Traffic Light Masks [lidars->frames]",
             disable=tqdm_disabled,
         ):
@@ -1594,6 +1700,134 @@ class BBox3Provider(Protocol):
     bbox3: ncore.data.BBox3
 
 
+# Grid cell edge for the box lookups of _points_inside_any_bbox, a fifth to a quarter of a padded car's width and height (2.5 m and 1.9 m median).
+# Smaller cells read fewer points outside a box but add rows of cells per box, and 0.25 to 0.5 m was the fastest of the sizes tried.
+_INSIDE_TRACKS_CELL_M = 0.5
+# Candidate (box, point) pairs per block, the fastest of the sizes tried (2^19 to 2^22), and it bounds the memory of one block.
+_INSIDE_TRACKS_MAX_PAIRS = 1 << 20
+# (box, row of cells) entries looked up at once, about 75 bytes each, so the row tables stay under about 300 MiB whatever the box sizes.
+# A real clip's boxes cover well under this many rows, so they are looked up in one go.
+# Background init and the lidar path both use these three values.
+_INSIDE_TRACKS_MAX_ROWS = 1 << 22
+
+
+def _bbox_frames(
+    bboxes: npt.NDArray[np.float32], track_padding_m: list[float]
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    Poses and padded dimensions of array-encoded boxes, as the inside tests use them
+
+    The poses match ncore's ``bbox_pose`` per box, and the inverses come from the same lietorch path for every box, so the values don't depend on how the boxes are batched.
+
+    Args:
+        bboxes: (N, 9) float32 rows laid out as ``ncore.data.BBox3.to_array`` lays them out, centroid, dimensions, then "xyz" Euler angles in radians.
+        track_padding_m: Length-3 list [dx, dy, dz] of padding (meters) added to the cuboid dimensions.
+
+    Returns:
+        tuple:
+            - cuboid_to_world: (N, 4, 4) float32 cuboid-to-world transforms on CUDA.
+            - world_to_cuboid: (N, 4, 4) float32 inverses of ``cuboid_to_world`` on CUDA.
+            - track_dims_padded_m: (N, 3) float32 padded dimensions on CUDA.
+    """
+
+    # Rows are float32 as BBox3.to_array makes them, so the Euler angles and padded dimensions round the same way.
+    # Float64 rows would give slightly different boxes and could flip points that sit on a box face.
+    assert bboxes.dtype == np.float32, f"bboxes must be float32, got {bboxes.dtype}"
+    poses = np.tile(np.eye(4), (len(bboxes), 1, 1))
+    poses[:, :3, :3] = Rotation.from_euler("xyz", bboxes[:, 6:9]).as_matrix()
+    poses[:, :3, 3] = bboxes[:, :3]
+    cuboid_to_world = torch.from_numpy(poses).to(dtype=torch.float32, device="cuda")
+    world_to_cuboid = se3_matrix_to_se3(cuboid_to_world, unbatch=False).inv().matrix()
+    track_dim = torch.from_numpy(bboxes[:, 3:6]) + torch.tensor(track_padding_m, dtype=torch.float32)
+    return cuboid_to_world, world_to_cuboid, track_dim.to(device="cuda")
+
+
+def _fma_float32(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+    """
+    ``a * b + c`` of float32 tensors rounded once to float32, as a fused multiply-add does it
+
+    The product is exact in float64 and TwoSum gives the exact error of the float64 sum.
+    Rounding to odd in float64 then to nearest in float32 rounds the exact sum once, since float64 keeps more than two extra bits.
+    """
+
+    # The float64 product is only exact for float32 inputs.
+    assert a.dtype == b.dtype == c.dtype == torch.float32, (
+        f"inputs must be float32, got {a.dtype}, {b.dtype}, {c.dtype}"
+    )
+    x = a.double() * b.double()
+    y = c.double()
+    s = x + y
+    s_minus_x = s - x
+    error = (x - (s - s_minus_x)) + (y - s_minus_x)
+    bits = s.view(torch.int64)
+    inexact = error != 0
+    # Step one float64 below in magnitude when s rounded away from zero, then set the last bit to make it odd.
+    bits = (bits - (inexact & ((error < 0) != (s < 0))).long()) | inexact.long()
+    return bits.view(torch.float64).float()
+
+
+def _points_to_box_frame(world_to_cuboid: torch.Tensor, points: torch.Tensor) -> torch.Tensor:
+    """
+    Each point in the frame of its box, the values ncore's ``transform_point_cloud`` gives when cuBLAS runs it in float32
+
+    ncore's ``transform_point_cloud`` runs a float32 cuBLAS matmul, which accumulates each output as ``fma(r2, z, fma(r1, y, r0 * x))`` and adds the translation after.
+    Elementwise math gives those values whatever the matmul precision, where cuBLAS may pick TF32 by shape.
+
+    Args:
+        world_to_cuboid: (M, 4, 4) float32 world-to-cuboid transforms.
+        points: (M, 3) float32 world points, one per transform.
+
+    Returns:
+        (M, 3) float32 points in their box frame.
+    """
+
+    rotation = world_to_cuboid[:, :3, :3]
+    x, y, z = points[:, None, 0], points[:, None, 1], points[:, None, 2]
+    rotated = _fma_float32(rotation[..., 2], z, _fma_float32(rotation[..., 1], y, rotation[..., 0] * x))
+    return rotated + world_to_cuboid[:, :3, 3]
+
+
+def _points_inside_any_bbox(
+    points: torch.Tensor,
+    world_to_cuboid: torch.Tensor,
+    track_dim: torch.Tensor,
+    cell_size_m: float = _INSIDE_TRACKS_CELL_M,
+    max_pairs: int = _INSIDE_TRACKS_MAX_PAIRS,
+    max_rows: int = _INSIDE_TRACKS_MAX_ROWS,
+) -> torch.Tensor:
+    """
+    Whether each point is inside at least one padded box, ``abs(q) < track_dim / 2`` on every axis with ``q`` the point in the box's frame
+
+    ``q`` is rounded as ncore's ``transform_point_cloud`` rounds it in float32 (see ``_points_to_box_frame``).
+    Only the points in each box's world bounds get the inside test, found through a grid of the points (``AABB3D.contained_point_pairs``).
+
+    Args:
+        points: (N, 3) float32 world points on CUDA.
+        world_to_cuboid: (M, 4, 4) float32 world-to-cuboid transforms on CUDA, see ``_bbox_frames``.
+        track_dim: (M, 3) float32 padded box dimensions on CUDA, see ``_bbox_frames``.
+        cell_size_m: Edge of the grid cells.
+        max_pairs: Upper limit of candidate (box, point) pairs per block.
+        max_rows: Upper limit of (box, row of cells) entries looked up at once.
+
+    Returns:
+        (N,) boolean tensor, True where the point is inside a box.
+    """
+
+    inside = torch.zeros(len(points), dtype=torch.bool, device=points.device)
+    # Each box is open and centered at the origin of its frame.
+    half_dims = track_dim / 2
+    aabbs = AABB3D.from_box_frames(world_to_cuboid, half_dims)
+    for box_idxs, point_idxs in aabbs.contained_point_pairs(
+        points, cell_size_m=cell_size_m, max_pairs=max_pairs, max_rows=max_rows
+    ):
+        # Consecutive poses of a track overlap, so most points are found inside early and need no further test.
+        untested = ~inside[point_idxs]
+        box_idxs, point_idxs = box_idxs[untested], point_idxs[untested]
+        local = _points_to_box_frame(world_to_cuboid[box_idxs], points[point_idxs])
+        inside[point_idxs[(local.abs() < half_dims[box_idxs]).all(-1)]] = True
+    return inside
+
+
 def compute_points_outside_tracks(
     points: npt.NDArray | torch.Tensor,
     bbox_labels: List[BBox3Provider] | List[ncore.data.BBox3] | List[ncore.data.CuboidTrackObservation],
@@ -1601,6 +1835,8 @@ def compute_points_outside_tracks(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Determine which points lie outside all provided track-aligned cuboid volumes.
+
+    The inside test is elementwise (see ``_points_inside_any_bbox``), so its answer doesn't depend on the matmul precision.
 
     Args:
         points: (N, 3) array or tensor of point positions in the same world frame
@@ -1614,7 +1850,7 @@ def compute_points_outside_tracks(
         tuple:
             - outside_point_mask: (N,) boolean tensor, True where the point is
               outside all provided (padded) track cuboids.
-            - cuboid_transforms: (T, 4, 4) float32 tensor of SE(3) transforms,
+            - cuboid_to_world: (T, 4, 4) float32 tensor of SE(3) transforms,
               mapping track-local coordinates to world coordinates for each track.
             - track_dims_padded_m: (T, 3) float32 tensor of padded cuboid
               dimensions [length, width, height] used for testing.
@@ -1630,30 +1866,16 @@ def compute_points_outside_tracks(
         else:
             raise TypeError(f"compute_points_outside_tracks: unsupported bbox_label type {type(bbox_label)}")
 
-    cuboid_transforms = torch.from_numpy(
-        np.stack([ncore_transformations.bbox_pose(bbox.to_array()) for bbox in bboxes])
-    ).to(dtype=torch.float32, device="cuda")
-
-    track_dim = torch.stack([torch.tensor(bbox.dim) + torch.tensor(track_padding_m) for bbox in bboxes]).to(
-        dtype=torch.float32, device="cuda"
+    cuboid_to_world, world_to_cuboid, track_dim = _bbox_frames(
+        np.stack([bbox.to_array() for bbox in bboxes]), track_padding_m
     )
-
-    # Create the track AABBs centered at [0,0,0]
-    track_abbs = AABB3D.from_center_extent(center=torch.zeros_like(track_dim), extent=track_dim)
 
     if isinstance(points, np.ndarray):
-        points = to_torch(points, device="cuda")
+        points = to_torch(points, device="cuda", dtype=torch.float32)
 
-    # TODO: extend ncore_transformations.se3_inverse to support batched inputs and torch
-    point_in_track_coords = ncore_transformations.transform_point_cloud(
-        points.unsqueeze(0),
-        se3_matrix_to_se3(cuboid_transforms, unbatch=False).inv().matrix(),
-    )
+    outside_point_mask = ~_points_inside_any_bbox(points, world_to_cuboid, track_dim)
 
-    # Check if point is in any of the tracks
-    outside_point_mask = ~track_abbs.points_within_aabbs(point_in_track_coords, in_all=False)
-
-    return outside_point_mask, cuboid_transforms, track_dim
+    return outside_point_mask, cuboid_to_world, track_dim
 
 
 def compute_point_cloud_inside_tracks_mask(
@@ -1661,12 +1883,12 @@ def compute_point_cloud_inside_tracks_mask(
     time_range_us: HalfClosedInterval,
     cuboidtracks_dynamic: CuboidTracks,
     track_padding_m: list[float],
-    batch_size: int,
-    tqdm_disabled: bool,
     restrict_to_class_ids: Optional[list[int]] = None,
 ) -> torch.Tensor:
     """
     Compute a boolean mask for points that are INSIDE dynamic tracks over a time range.
+
+    Every track pose in the time range is one box, tested as ``compute_points_outside_tracks`` tests it.
 
     Args:
         point_cloud: Point cloud in the nurec frame; uses `xyz_end` (N, 3) and `n_points`.
@@ -1674,8 +1896,6 @@ def compute_point_cloud_inside_tracks_mask(
         cuboidtracks_dynamic: Dynamic tracks in the same reference frame as the point cloud.
         track_padding_m: Length-3 list [dx, dy, dz] of padding (meters) to expand
             each track cuboid before testing containment.
-        batch_size: Batch size for the cuboids used to filter the point cloud.
-        tqdm_disabled: If True, disables progress bars.
         restrict_to_class_ids: If provided, only points with semantic_class_id in this
             list are checked for track intersection; others always return False. Typically
             set to dynamic classes (person, car, bicycle) to skip static infrastructure
@@ -1690,7 +1910,6 @@ def compute_point_cloud_inside_tracks_mask(
         point_cloud = point_cloud.to(device=device)
 
     inside_tracks_mask = torch.full((point_cloud.n_points,), False, device=device, dtype=torch.bool)
-    batch_size = max(1, int(batch_size))
 
     check_indices = torch.arange(point_cloud.n_points, device=device)
     points_xyz = point_cloud.xyz_end
@@ -1703,40 +1922,28 @@ def compute_point_cloud_inside_tracks_mask(
         check_indices = torch.where(restrict_mask)[0]
         points_xyz = point_cloud.xyz_end[check_indices]
 
-    if points_xyz.numel() == 0:
+    if points_xyz.numel() == 0 or cuboidtracks_dynamic.n_tracks == 0:
         return inside_tracks_mask
 
     # Move track metadata to host once; per-pose conversions would sync the device for every pose.
     packinfo = cuboidtracks_dynamic.tracks_packinfo.cpu().numpy()
     timestamps = cuboidtracks_dynamic.tracks_timestamps_us.cpu().numpy()
-    poses = cuboidtracks_dynamic.tracks_poses.vec()
-    centroids = poses[:, :3].cpu().numpy().astype(float)
-    rotations = quat_to_euler(poses[:, 3:]).cpu().numpy().astype(float)
-    dimensions = cuboidtracks_dynamic.cuboids_dims.cpu().numpy().astype(float)
-    labels: list[ncore.data.BBox3] = []
-    for i, (start_idx, n_poses) in enumerate(packinfo):
-        track_times = timestamps[start_idx : start_idx + n_poses]
-        selected = np.flatnonzero((track_times >= time_range_us.start) & (track_times < time_range_us.end))
-        labels.extend(
-            ncore.data.BBox3(
-                centroid=tuple(centroids[start_idx + pose_idx]),
-                dim=tuple(dimensions[i]),
-                rot=tuple(rotations[start_idx + pose_idx]),
-            )
-            for pose_idx in selected
-        )
+    poses = cuboidtracks_dynamic.tracks_poses.data
+    centroids = poses[:, :3].cpu().numpy()
+    # BBox3 rotations are "xyz" Euler angles (see ncore's bbox_pose / pose_bbox).
+    rotations = Rotation.from_quat(poses[:, 3:].cpu().numpy()).as_euler("xyz")
+    dimensions = cuboidtracks_dynamic.cuboids_dims.cpu().numpy()
+    pose_idxs = np.flatnonzero((timestamps >= time_range_us.start) & (timestamps < time_range_us.end))
+    if len(pose_idxs) == 0:
+        return inside_tracks_mask
+    track_idxs = np.searchsorted(packinfo[:, 0], pose_idxs, side="right") - 1
+    # The rows ncore.data.BBox3.to_array gives for these poses.
+    bboxes = np.concatenate(
+        [centroids[pose_idxs], dimensions[track_idxs], rotations[pose_idxs]], axis=1, dtype=np.float32
+    )
 
-    for start_idx in tqdm.tqdm(
-        range(0, len(labels), batch_size),
-        desc="Inside Track Points [label-batches]",
-        disable=tqdm_disabled,
-    ):
-        outside_mask = compute_points_outside_tracks(
-            points_xyz, labels[start_idx : start_idx + batch_size], track_padding_m
-        )[0]
-        inside_tracks_mask[check_indices] = torch.logical_or(
-            inside_tracks_mask[check_indices],
-            ~outside_mask,
-        )
-
+    # CuboidTracks.pose_aabbs and rounding_padding_m don't fit here, they build boxes from the track quaternions and pad for an R^T (p - c) test.
+    # Keeping the mask unchanged needs these Euler angles and ncore's R p + t rounding instead.
+    _, world_to_cuboid, track_dim = _bbox_frames(bboxes, track_padding_m)
+    inside_tracks_mask[check_indices] = _points_inside_any_bbox(points_xyz, world_to_cuboid, track_dim)
     return inside_tracks_mask

@@ -36,6 +36,7 @@ py_library(
         "simready_gaussians.py",
         "variant_animation.py",
     ],
+    visibility = DEFAULT_VISIBILITY + [],
     deps = [
         ":pylib_schema",
         pip_requirement("numpy"),

@@ -16,6 +16,13 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> build_grid_mesh_mean(
     return build_grid_mesh_mean_cu(points, colors, cell_size, min_points_per_cell, hole_fill_min_neighbors);
 }
 
+std::tuple<torch::Tensor, torch::Tensor> consolidate_flat_grid_mesh(
+    const torch::Tensor& vertices,
+    const torch::Tensor& triangles,
+    const double cell_size) {
+    return consolidate_flat_grid_mesh_cu(vertices, triangles, cell_size);
+}
+
 torch::Tensor smooth_mesh_along_axis(
     const torch::Tensor& vertices,
     const torch::Tensor& edges,
@@ -79,6 +86,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("cell_size")               = 0.1,
           py::arg("min_points_per_cell")     = 1,
           py::arg("hole_fill_min_neighbors") = 6);
+    m.def("consolidate_flat_grid_mesh",
+          &consolidate_flat_grid_mesh,
+          py::arg("vertices"),
+          py::arg("triangles"),
+          py::arg("cell_size"));
     m.def("smooth_mesh_along_axis",
           &smooth_mesh_along_axis,
           py::arg("vertices"),

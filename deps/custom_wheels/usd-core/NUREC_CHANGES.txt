@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+usd-core 26.3 - statement of changes
+
+This wheel is built from OpenUSD (https://github.com/PixarAnimationStudios/OpenUSD) at tag
+v26.03. The file below was modified by NVIDIA CORPORATION & AFFILIATES, 2026.
+
+Changes applied by the NuRec build:
+- cmake/defaults/gccclangshareddefaults.cmake: remove the Clang-only -Wmismatched-tags warning
+  from the shared GCC/Clang flags so the source builds with GCC.
+
+The build disables imaging, MaterialX, tools, examples, and tutorials; enables Python dynamic
+lookup; and sets PXR_INSTALL_LOCATION to ../pxr/pluginfo. The wheel is repaired with auditwheel
+and upstream build_scripts/pypi/updatePluginfos.py updates its plugin metadata.

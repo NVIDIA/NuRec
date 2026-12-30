@@ -127,7 +127,7 @@ cc_binary(
     visibility = ["//visibility:public"],
     deps = [
         ":tracy_utils_disabled",
-        "@numpyeigen_pybind11//:pybind11",
+        "@pybind11",
         "@rules_python//python/cc:current_py_cc_headers",
         # No Tracy or CUDA/CUPTI dependencies
     ],
@@ -147,7 +147,7 @@ cc_binary(
     visibility = ["//visibility:public"],
     deps = [
         ":tracy_utils",
-        "@numpyeigen_pybind11//:pybind11",
+        "@pybind11",
         "@rules_python//python/cc:current_py_cc_headers",
     ],
 )
@@ -166,7 +166,7 @@ cc_binary(
         ":tracy_utils_cuda",
         ":tracy_utils_gpu",
         "@cuda",
-        "@numpyeigen_pybind11//:pybind11",
+        "@pybind11",
         "@rules_cuda//cuda:runtime",
         "@rules_python//python/cc:current_py_cc_headers",
     ],

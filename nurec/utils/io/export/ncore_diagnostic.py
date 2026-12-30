@@ -205,8 +205,8 @@ def ncore_get_metadata(
             "duration_sec": duration_sec,
             "overall_fps": (frame_count - 1) / duration_sec if duration_sec > 0 else 0,
         }
-        if detailed and sensor.T_sensor_rig is not None:
-            T_sensor_rig = np.asarray(sensor.T_sensor_rig)
+        if detailed and (T_sensor_rig := sensor.get_T_sensor_rig()) is not None:
+            T_sensor_rig = np.asarray(T_sensor_rig)
             meta["sensors"][sensor.sensor_id]["T_sensor_rig"] = T_sensor_rig.tolist()
             meta["sensors"][sensor.sensor_id]["T_rig_sensor"] = np.linalg.inv(T_sensor_rig).tolist()
 

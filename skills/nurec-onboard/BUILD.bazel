@@ -11,12 +11,20 @@ exports_files(
         "defaults.yaml",
         "examples/input-pandaset.yaml",
         "examples/input-waymo.yaml",
-        "nurec-onboard/SKILL.md",
-        "nurec-onboard/steps/audit-dataset/input-skeleton.yaml",
-        "nurec-onboard/steps/run-nurec/config-skeleton.yaml",
-        "nurec-onboard/steps/run-nurec/SKILL.md",
+        "skills/nurec-onboard/SKILL.md",
+        "skills/audit-dataset/assets/input-skeleton.yaml",
+        "skills/run-nurec/assets/3dgut_template.yaml",
+        "skills/run-nurec/assets/_dynamic_layers_mixin.yaml",
+        "skills/run-nurec/assets/_workflow_lidar.yaml",
+        "skills/run-nurec/SKILL.md",
     ],
     visibility = ["//skills/nurec-onboard:__subpackages__"],
+)
+
+# run-nurec's app config template and its mixins.
+filegroup(
+    name = "run_nurec_config_assets",
+    srcs = glob(["skills/run-nurec/assets/*.yaml"]),
 )
 
 # Every checkout path the launcher reads.
@@ -29,7 +37,7 @@ filegroup(
         "defaults.yaml",
         "run.sh",
         "//skills/nurec-onboard/lib:launcher_sources",
-    ] + glob(["nurec-onboard/**"]),
+    ] + glob(["skills/**"]),
 )
 
 # Asserts the converter template's toolchain versions and NCore pin match the

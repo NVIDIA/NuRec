@@ -8,6 +8,17 @@ load("//bazel/slang:defs.bzl", "slangtorch_library")
 package(default_visibility = ["//:core_package_group"])
 
 py_library(
+    name = "pylib_dense_collector_index_contract",
+    srcs = ["dense_collector_index_contract.py"],
+)
+
+pytest_test(
+    name = "dense_collector_index_contract_test",
+    srcs = ["dense_collector_index_contract_test.py"],
+    deps = [":pylib_dense_collector_index_contract"],
+)
+
+py_library(
     name = "pylib",
     srcs = [
         "__init__.py",
@@ -15,6 +26,7 @@ py_library(
         "collector_slang.py",
     ],
     deps = [
+        ":pylib_dense_collector_index_contract",
         "//nurec/libs/slang_gaussians:pylib",
         "//nurec/libs/slang_utils:pylib_utils",
         "//nurec/models:pylib_tracks_calib",

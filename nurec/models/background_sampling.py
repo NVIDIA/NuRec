@@ -41,6 +41,30 @@ _SEAMLESS_PADDING_PER_AXIS = 2 * _SEAMLESS_BORDER_WIDTH
 _FUSED_SAMPLER_CHANNEL_COUNT = 3
 
 
+def sample_camera_env_map(
+    textures: torch.Tensor,
+    directions: torch.Tensor,
+    rotations: torch.Tensor,
+    *,
+    cubemap: bool,
+    face_coordinate_scale: float = 1.0,
+) -> torch.Tensor:
+    """Sample RGB sky radiance without storing per-view world directions.
+
+    Use float32 CUDA tensors on one device, with gradients disabled.
+    Supply a camera-local direction grid [P, 3] with contiguous xyz components
+    (rows may be strided), and unit camera-to-NuRec quaternions [B, 4] in
+    (x, y, z, w) order. With cubemap=True, textures are a padded cubemap
+    [6, S + 2, S + 2, 3] and face_coordinate_scale is S/(S + 2); otherwise an
+    equirectangular map [1, H, W, 3]. Return [B * P, 3] in view order.
+    """
+    if torch.is_grad_enabled():
+        raise ValueError("Camera-local sky sampling supports inference only")
+    return background_sampling_cuda.sample_camera_env_map(
+        textures.contiguous(), directions, rotations.contiguous(), cubemap, face_coordinate_scale
+    )
+
+
 class _CubemapPaddingTopology(NamedTuple):
     border_source_indices: torch.Tensor
     border_destination_indices: torch.Tensor

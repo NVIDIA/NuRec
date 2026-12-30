@@ -29,9 +29,10 @@ defaults:
   - /apps/prod/Hyperion-8.1/options/background_init: accumulated_point_cloud_fused_004_650000
   - /apps/prod/Hyperion-8.1/options/background_ignore_classes: road_traffic_light
   - /apps/prod/Hyperion-8.1/options/dynamic_rigids_init: camera_tracks_300000_step_5
-  - /apps/prod/Hyperion-8.1/options/dynamic_deformables_init: camera_tracks_300000_step_5
-  - /apps/prod/Hyperion-8.1/options/dynamic_deformables_model: interpolated_table_10hz
+  - /apps/prod/Hyperion-8.1/options/dynamic_deformables_init: gemx_body_camera
+  - /apps/prod/Hyperion-8.1/options/dynamic_deformables_model: motion_basis
   - /apps/prod/Hyperion-8.1/options/road_init: camera_ground_mesh_fused_004
+  - /apps/prod/Hyperion-8.1/options/road_init_gaussians: face_multiplier_16_scale_5e-2
   - /apps/prod/Hyperion-8.1/options/road_optimizer: geometry_lrs_position_1e-6_density_1e-2_scale_1e-3_rotation_1e-4
   - /apps/prod/Hyperion-8.1/options/static_rigids_layer: camera_tracks_150000
   - /apps/prod/Hyperion-8.1/options/traffic_light_layer: camera_tracks_step_time
@@ -74,12 +75,13 @@ defaults:
   # would have nothing to crop; camera_invalid_only changes no supervision terms.
   - /apps/prod/Hyperion-8.1/options/active_tile_mask: camera_invalid_only
 
+  - _self_
+  - /nighttime: null
+
   # Config-group overrides inherited from the base recipe.
   - override /model/post_processing@model.post_processing.b: ppisp
   - override /model/post_processing@model.post_processing.c: null
   - override /logger: dummy
-
-  - _self_
 
 dataset:
   # Camera depth and normal losses are disabled in this preset. Keep auxiliary

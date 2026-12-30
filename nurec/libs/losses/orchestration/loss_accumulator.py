@@ -17,6 +17,7 @@ from nurec.libs.losses.orchestration.loss_producers import (
     accumulate_independent_loss,
     configure_losses,
     initialize_losses,
+    require_camera_view_counts,
     update_losses,
 )
 from nurec.models.base import BaseModel
@@ -34,6 +35,9 @@ class LossAccumulator:
         self.in_accumulator = AccumulatorModuleLosses()
         self.accumulator_losses, self.in_accumulator.losses = configure_losses(
             config, trainer_config, self._uses_fused, force_disable_cuda
+        )
+        self.view_growing_names = frozenset(
+            loss.name for loss in self.configured_losses if loss.grows_with_camera_views
         )
 
     def _uses_fused(self, full_name: str, config: LossItemConfig) -> bool:
@@ -62,8 +66,10 @@ class LossAccumulator:
         primitive: BaseInstantNuRecPrimitive | None = None,
         supervision_pack: BaseInstantNuRecSupervisionPack | None = None,
         context: DataAndRenderingBatch | None = None,
+        camera_views: int = 1,
     ) -> LossAccumulatorReturn:
         """Return weighted CUDA slots and independent losses for lazy finalization."""
+        require_camera_view_counts(self.configured_losses, step, results, camera_views)
         if self.in_accumulator.losses:
             if results is None or target is None:
                 raise ValueError("Fused accumulator losses require rendered results and target data.")
@@ -72,7 +78,7 @@ class LossAccumulator:
         else:
             vector = torch.zeros((N_LOSS_SLOTS,), dtype=torch.float32, device=model.device)
             weights = {}
-        result = LossAccumulatorReturn(vector, LOSS_SLOT_BY_NAME, weights)
+        result = LossAccumulatorReturn(vector, LOSS_SLOT_BY_NAME, weights, camera_views, self.view_growing_names)
         for producer in self.accumulator_losses:
             if not producer.should_run_fn(step):
                 continue

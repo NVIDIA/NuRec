@@ -18,7 +18,16 @@ def serialize_checkpoint(checkpoint: Checkpoint, filename: str = "checkpoint.ckp
 
 
 def strip_optimizer_state(checkpoint: Checkpoint) -> Checkpoint:
-    keys_to_pop = ["loops", "callbacks", "optimizer_states", "lr_schedulers", "MixedPrecisionPlugin"]
+    # "system.convergence_tracker": the convergence tracker's resume state (nurec/systems/convergence_tracking.py,
+    # CONVERGENCE_TRACKER_CHECKPOINT_KEY), training-only like the optimizer state.
+    keys_to_pop = [
+        "loops",
+        "callbacks",
+        "optimizer_states",
+        "lr_schedulers",
+        "MixedPrecisionPlugin",
+        "system.convergence_tracker",
+    ]
     return Checkpoint({k: v for k, v in checkpoint.items() if k not in keys_to_pop})
 
 

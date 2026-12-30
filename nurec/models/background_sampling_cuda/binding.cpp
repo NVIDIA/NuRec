@@ -5,6 +5,15 @@
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
     module.def(
+        "sample_camera_env_map",
+        &sample_camera_env_map_cuda,
+        py::arg("textures"),
+        py::arg("directions"),
+        py::arg("rotations"),
+        py::arg("cubemap"),
+        py::arg("face_scale"),
+        "Sample RGB sky radiance from a camera-local grid and per-view rotations.");
+    module.def(
         "pad_cubemap_forward",
         &pad_cubemap_forward_cuda,
         py::arg("cubemap"),

@@ -85,5 +85,5 @@ model:
   #       enable_normals: true # Enable normal rendering for normal loss computation
 
 # system:
-#   collect_garbage_mem_usage: 0.75  # Trigger when 75% of GPU memory is used, avoid out-of-memory issues due to memory fragmentation in maglev workflows
+#   collect_garbage_mem_usage: 0.75  # Trigger above 75% of the process budget or at or below the free-memory floor
 #   collect_garbage_check_interval: 100  # Check memory every 100 steps

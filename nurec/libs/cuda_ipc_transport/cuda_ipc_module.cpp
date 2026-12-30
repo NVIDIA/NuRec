@@ -1,16 +1,19 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-// Server-owned CUDA IPC frame pools with fused RGB packing. Writes complete
-// on return unless camera batches opt into exported producer-ready events.
-// Clients must finish reading a buffer before releasing it and unmap every
-// allocation before closing the session.
+// Server-owned CUDA IPC frame pools with fused RGB packing. A session takes
+// frames of exactly its size, or any frame that fits a buffer if it opted into
+// fit-within. Writes complete on return unless camera batches opt into exported
+// producer-ready events. Clients must finish reading a buffer before releasing
+// it and unmap every allocation before closing the session.
 
 #include "nurec/libs/render_pack/render_pack.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <iomanip>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -18,7 +21,9 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <cuda_runtime.h>
@@ -56,6 +61,9 @@ struct Buffer {
     cudaEvent_t ready = nullptr;
 };
 
+// A frame to pack: buffer id, source pointer, source row stride, height, width.
+using Frame = std::tuple<uint32_t, uint64_t, uint64_t, uint32_t, uint32_t>;
+
 struct Session {
     std::vector<Buffer> buffers;
     uint32_t width     = 0;
@@ -63,8 +71,24 @@ struct Session {
     size_t buffer_size = 0; // width * height * 3 (uint8 planar)
     int device         = 0;
     bool event_ordered = false;
+    bool fit_within    = false;
     bool failed        = false;
     std::mutex mu; // serializes write_render_hwc_f32 on this session
+
+    // Exact sessions take frames of the session size; fit-within sessions take any
+    // frame whose packed planes fit a buffer.
+    void require_fit(uint32_t frame_height, uint32_t frame_width) const {
+        const uint64_t pixels = static_cast<uint64_t>(frame_width) * frame_height;
+        const bool fits       = fit_within ? pixels != 0 && pixels <= buffer_size / 3 &&
+                                           frame_width <= kMaxRequestedDimension &&
+                                           frame_height <= kMaxRequestedDimension
+                                           : frame_width == width && frame_height == height;
+        if (!fits)
+            throw std::invalid_argument("frame dimensions " + std::to_string(frame_width) + "x" +
+                                        std::to_string(frame_height) + " do not fit the " +
+                                        (fit_within ? "fit-within" : "exact") + " CUDA IPC session of " +
+                                        std::to_string(width) + "x" + std::to_string(height));
+    }
 
     ~Session() {
         int prev = -1;
@@ -118,7 +142,11 @@ public:
 
     // Returns (session_id, cuda_ipc_mem_handles, buffer_size, device_uuid, actual_width, actual_height).
     std::tuple<std::string, std::vector<py::bytes>, uint64_t, py::bytes, uint32_t, uint32_t>
-    open_session(uint32_t width, uint32_t height, uint32_t buffer_count, bool event_ordered = false) {
+    open_session(uint32_t width,
+                 uint32_t height,
+                 uint32_t buffer_count,
+                 bool event_ordered = false,
+                 bool fit_within    = false) {
         if (width == 0 || height == 0)
             throw std::runtime_error("requested_width/requested_height must be > 0");
         if (width > kMaxRequestedDimension || height > kMaxRequestedDimension)
@@ -140,6 +168,7 @@ public:
         sess->height                   = height;
         sess->buffer_size              = static_cast<size_t>(width) * static_cast<size_t>(height) * 3u;
         sess->event_ordered            = event_ordered;
+        sess->fit_within               = fit_within;
         const uint64_t allocated_bytes = allocation_size(width, height);
 
         cudaError_t cerr = cudaSetDevice(device_);
@@ -209,6 +238,11 @@ public:
         return {s->width, s->height, s->event_ordered};
     }
 
+    // Throws unless a frame of this size can be written into the session's buffers.
+    void require_fit(const std::string& session_id, uint32_t height, uint32_t width) {
+        get_session(session_id)->require_fit(height, width);
+    }
+
     // Fused: mark released_buffer_id free (if given), pick a free buffer, run
     // the shared render-pack kernel to scale+saturate+permute the renderer's
     // (H, W, 3) float32 GPU tensor directly into it, return its id.
@@ -222,10 +256,7 @@ public:
         std::lock_guard<std::mutex> lk(s->mu);
 
         require_blocking_session(*s);
-        if (width != s->width || height != s->height)
-            throw std::runtime_error("render size (" + std::to_string(width) + "x" + std::to_string(height) +
-                                     ") does not match session buffer size (" + std::to_string(s->width) + "x" +
-                                     std::to_string(s->height) + ")");
+        s->require_fit(height, width);
 
         if (released_buffer_id.has_value()) {
             const uint32_t rid = *released_buffer_id;
@@ -294,8 +325,9 @@ public:
     // and claim the buffers in one lock acquisition -- without this, checking free count
     // and then writing per-item later would race against any other request against the
     // same session (another render_rgb call, or a concurrent batch) in between.
-    // released_buffer_ids are marked free even if the reservation itself then fails, so a
-    // rejected batch doesn't strand buffers the client already said it was done with.
+    // released_buffer_ids are marked free even if the reservation then fails for lack of
+    // free buffers, so a rejected batch doesn't strand buffers the client already said it
+    // was done with. An invalid release rejects the call with nothing changed.
     // Returns the reserved buffer ids, in ascending order; the caller writes into them via
     // write_reserved_buffer.
     std::vector<uint32_t> reserve_buffers(const std::string& session_id,
@@ -305,36 +337,53 @@ public:
         py::gil_scoped_release release;
         std::lock_guard<std::mutex> lk(s->mu);
 
-        if (s->failed)
-            throw std::runtime_error("CUDA IPC session failed; close it and restart the server");
+        validate_released(*s, released_buffer_ids);
+        apply_released(*s, released_buffer_ids);
+        require_free(*s, session_id, count);
+        std::vector<uint32_t> reserved(count);
+        std::generate(reserved.begin(), reserved.end(), [&] { return take_free(*s); });
+        return reserved;
+    }
 
-        for (uint32_t rid : released_buffer_ids) {
-            if (rid >= s->buffers.size())
-                throw std::runtime_error("released_buffer_id out of range: " + std::to_string(rid));
-            // Same trust boundary as write_render_hwc_f32's released_buffer_id handling above:
-            // no check that rid was actually in_use, so a buggy or malicious client can mark a
-            // buffer free while it's still reading it. Accepted for a same-node, co-located
-            // client -- see the comment there for the full rationale.
-            s->buffers[rid].in_use = false;
+    // The multi-session form: one buffer per (session id, released buffer id) item, taken
+    // from the session that item names after its released buffer, if any, is freed. Every
+    // session involved is locked, in id order, before anything changes, so either every
+    // item gets a buffer or none does. An invalid release (failed session or out-of-range
+    // id) rejects the batch with nothing changed; releases are still applied when the batch
+    // is rejected only for lack of free buffers.
+    std::vector<uint32_t>
+    reserve_batch(const std::vector<std::pair<std::string, std::optional<uint32_t>>>& items) {
+        struct Wanted {
+            std::shared_ptr<Session> session;
+            std::vector<uint32_t> released;
+            uint32_t count = 0;
+        };
+        std::map<std::string, Wanted> wanted; // ordered: the lock order
+        for (const auto& [session_id, released] : items) {
+            Wanted& w = wanted[session_id];
+            if (!w.session)
+                w.session = get_session(session_id);
+            if (released.has_value())
+                w.released.push_back(*released);
+            ++w.count;
         }
 
+        py::gil_scoped_release release;
+        std::vector<std::unique_lock<std::mutex>> locks;
+        locks.reserve(wanted.size());
+        for (auto& [session_id, w] : wanted)
+            locks.emplace_back(w.session->mu);
+
+        for (auto& [session_id, w] : wanted)
+            validate_released(*w.session, w.released);
+        for (auto& [session_id, w] : wanted)
+            apply_released(*w.session, w.released);
+        for (auto& [session_id, w] : wanted)
+            require_free(*w.session, session_id, w.count);
         std::vector<uint32_t> reserved;
-        for (uint32_t i = 0; i < s->buffers.size() && reserved.size() < count; ++i) {
-            if (!s->buffers[i].in_use)
-                reserved.push_back(i);
-        }
-        if (reserved.size() < count) {
-            uint32_t free_count = 0;
-            for (const auto& b : s->buffers)
-                if (!b.in_use)
-                    ++free_count;
-            throw std::runtime_error("insufficient free CUDA IPC buffers: requested " + std::to_string(count) +
-                                     ", " + std::to_string(free_count) + " free of " +
-                                     std::to_string(s->buffers.size()) + " total in session " + session_id);
-        }
-
-        for (uint32_t id : reserved)
-            s->buffers[id].in_use = true;
+        reserved.reserve(items.size());
+        for (const auto& item : items)
+            reserved.push_back(take_free(*wanted.at(item.first).session));
         return reserved;
     }
 
@@ -351,10 +400,7 @@ public:
         std::lock_guard<std::mutex> lk(s->mu);
 
         require_blocking_session(*s);
-        if (width != s->width || height != s->height)
-            throw std::runtime_error("render size (" + std::to_string(width) + "x" + std::to_string(height) +
-                                     ") does not match session buffer size (" + std::to_string(s->width) + "x" +
-                                     std::to_string(s->height) + ")");
+        s->require_fit(height, width);
         if (buffer_id >= s->buffers.size())
             throw std::runtime_error("buffer_id out of range: " + std::to_string(buffer_id));
         if (!s->buffers[buffer_id].in_use)
@@ -384,34 +430,31 @@ public:
     // storage alive until packing completes, e.g. with Tensor.record_stream.
     // Blocking sessions wait once for the batch; event sessions publish per-buffer readiness.
     void write_reserved_buffers(const std::string& session_id,
-                                const std::vector<uint32_t>& buffer_ids,
-                                const std::vector<uint64_t>& source_ptrs,
-                                const std::vector<uint64_t>& row_strides,
-                                uint32_t height, uint32_t width, uint64_t stream_ptr) {
+                                const std::vector<Frame>& frames,
+                                uint64_t stream_ptr) {
         auto s = get_session(session_id);
         py::gil_scoped_release release;
         std::lock_guard<std::mutex> lk(s->mu);
         if (s->failed)
             throw std::runtime_error("CUDA IPC session failed; close it and restart the server");
-        if (width != s->width || height != s->height || buffer_ids.size() != source_ptrs.size() ||
-            buffer_ids.size() != row_strides.size())
-            throw std::invalid_argument("IPC batch layout does not match the session");
-        for (size_t i = 0; i < buffer_ids.size(); ++i) {
-            if (buffer_ids[i] >= s->buffers.size() || !s->buffers[buffer_ids[i]].in_use ||
-                !source_ptrs[i] || row_strides[i] < static_cast<uint64_t>(width) * 3)
+        for (size_t i = 0; i < frames.size(); ++i) {
+            const auto& [buffer_id, source_ptr, row_stride, height, width] = frames[i];
+            s->require_fit(height, width);
+            if (buffer_id >= s->buffers.size() || !s->buffers[buffer_id].in_use || !source_ptr ||
+                row_stride < static_cast<uint64_t>(width) * 3)
                 throw std::invalid_argument("invalid reserved IPC buffer or source layout");
             for (size_t j = 0; j < i; ++j)
-                if (buffer_ids[i] == buffer_ids[j])
+                if (buffer_id == std::get<0>(frames[j]))
                     throw std::invalid_argument("duplicate reserved IPC buffer");
         }
         check_cuda(cudaSetDevice(s->device), "cudaSetDevice");
         auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
         try {
-            for (size_t i = 0; i < buffer_ids.size(); ++i) {
-                auto& buffer = s->buffers[buffer_ids[i]];
+            for (const auto& [buffer_id, source_ptr, row_stride, height, width] : frames) {
+                auto& buffer = s->buffers[buffer_id];
                 check_cuda(nurec_render_pack::launch_render_pack_hwc_f32_to_chw_u8(
-                               reinterpret_cast<const float*>(source_ptrs[i]), static_cast<uint8_t*>(buffer.ptr),
-                               width, height, stream, row_strides[i]),
+                               reinterpret_cast<const float*>(source_ptr), static_cast<uint8_t*>(buffer.ptr),
+                               width, height, stream, row_stride),
                            "render_pack kernel launch");
                 if (s->event_ordered)
                     check_cuda(cudaEventRecord(buffer.ready, stream), "cudaEventRecord");
@@ -476,6 +519,38 @@ private:
         if (session.failed)
             throw std::runtime_error("CUDA IPC session failed; close it and restart the server");
     }
+
+    static void validate_released(const Session& s, const std::vector<uint32_t>& released_buffer_ids) {
+        if (s.failed)
+            throw std::runtime_error("CUDA IPC session failed; close it and restart the server");
+        for (uint32_t rid : released_buffer_ids)
+            if (rid >= s.buffers.size())
+                throw std::runtime_error("released_buffer_id out of range: " + std::to_string(rid));
+    }
+
+    // Frees the buffers a client hands back. Nothing checks that they were in use: a
+    // client that releases a buffer it is still reading can have it overwritten, the same
+    // trust boundary as in write_render_hwc_f32.
+    static void apply_released(Session& s, const std::vector<uint32_t>& released_buffer_ids) {
+        for (uint32_t rid : released_buffer_ids)
+            s.buffers[rid].in_use = false;
+    }
+
+    static void require_free(const Session& s, const std::string& session_id, uint32_t count) {
+        const auto free_count =
+            std::count_if(s.buffers.begin(), s.buffers.end(), [](const Buffer& b) { return !b.in_use; });
+        if (free_count < static_cast<std::ptrdiff_t>(count))
+            throw std::runtime_error("insufficient free CUDA IPC buffers: requested " + std::to_string(count) +
+                                     ", " + std::to_string(free_count) + " free of " +
+                                     std::to_string(s.buffers.size()) + " total in session " + session_id);
+    }
+
+    // Marks the lowest free buffer in use; the caller has checked one is free.
+    static uint32_t take_free(Session& s) {
+        const auto it = std::find_if(s.buffers.begin(), s.buffers.end(), [](const Buffer& b) { return !b.in_use; });
+        it->in_use    = true;
+        return static_cast<uint32_t>(it - s.buffers.begin());
+    }
     // Returns a shared_ptr so callers keep the Session alive for the duration of
     // their operation even if a concurrent close_session removes it from the map
     // (the object is destroyed only when the last reference drops).
@@ -507,12 +582,14 @@ PYBIND11_MODULE(_nre_cuda_ipc, m) {
         .def("open_session", &IpcManager::open_session,
              py::arg("width"),
              py::arg("height"),
-             py::arg("buffer_count"), py::arg("event_ordered") = false)
+             py::arg("buffer_count"), py::arg("event_ordered") = false, py::arg("fit_within") = false)
         .def("ready_event_handles", &IpcManager::ready_event_handles)
         .def("layout", &IpcManager::layout)
+        .def("require_fit", &IpcManager::require_fit,
+             py::arg("session_id"), py::arg("height"), py::arg("width"))
         .def("write_reserved_buffers", &IpcManager::write_reserved_buffers,
-             py::arg("session_id"), py::arg("buffer_ids"), py::arg("source_ptrs"),
-             py::arg("row_strides"), py::arg("height"), py::arg("width"), py::arg("stream_ptr"))
+             py::arg("session_id"), py::arg("frames"), py::arg("stream_ptr"))
+        .def("reserve_batch", &IpcManager::reserve_batch, py::arg("items"))
         .def("write_render_hwc_f32", &IpcManager::write_render_hwc_f32,
              py::arg("session_id"),
              py::arg("released_buffer_id"),

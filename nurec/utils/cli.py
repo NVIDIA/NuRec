@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from functools import wraps
 from pathlib import Path
-from typing import Any, Callable, Optional, Union, cast, get_args, get_origin
+from typing import Any, Callable, Literal, Optional, Union, cast, get_args, get_origin
 
 import click
 
@@ -103,6 +103,8 @@ def config_to_cli_options(config: BaseConfigSchema) -> list:
                 return RendererBackend(value.lower())
 
             field_type = click.Choice([str(enum_value.value) for enum_value in RendererBackend], case_sensitive=False)
+        elif get_origin(field_type) is Literal:
+            field_type = click.Choice(get_args(field_type))
         elif get_origin(field_type) is tuple:
             field_type = click.Tuple(get_args(field_type))
 

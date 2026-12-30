@@ -4,6 +4,7 @@
 import json
 
 from pathlib import Path
+from typing import Literal, cast
 from unittest.mock import Mock, patch
 
 import pytest
@@ -11,6 +12,7 @@ import pytest
 from upath import UPath
 
 import ncore.data.v4
+import ncore.geometry
 
 from nurec.ncore_backends import (
     DatasetRequest,
@@ -152,7 +154,65 @@ def test_resolved_dataset_constructs_public_loader(tmp_path: Path) -> None:
         intrinsics_component_group_name="default",
         masks_component_group_name="default",
         cuboids_component_group_name="default",
+        motion_compensator_parameters=ncore.geometry.MotionCompensator.Parameters(
+            ncore.geometry.MotionCompensator.Parameters.Method.INTERPOLATED
+        ),
     )
+
+
+@pytest.mark.parametrize(
+    ("method", "expected"),
+    [
+        ("exact", ncore.geometry.MotionCompensator.Parameters.Method.EXACT),
+        ("interpolated", ncore.geometry.MotionCompensator.Parameters.Method.INTERPOLATED),
+    ],
+)
+def test_motion_compensation_method_reaches_the_loader(
+    tmp_path: Path,
+    method: Literal["exact", "interpolated"],
+    expected: ncore.geometry.MotionCompensator.Parameters.Method,
+) -> None:
+    """The requested motion compensation method configures the point clouds of the opened sequence."""
+    metadata_path = tmp_path / "sequence.json"
+    _write_metadata(metadata_path)
+    resolved = resolve_dataset(DatasetRequest(metadata_path=UPath(metadata_path), motion_compensation_method=method))
+
+    with (
+        patch.object(ncore.data.v4, "SequenceComponentGroupsReader"),
+        patch("ncore.data.v4.SequenceLoaderV4") as loader_type,
+    ):
+        resolved.create_sequence_loader()
+
+    parameters = loader_type.call_args.kwargs["motion_compensator_parameters"]
+    assert parameters.method is expected
+    assert parameters == ncore.geometry.MotionCompensator.Parameters(expected)
+
+
+def test_default_motion_compensation_is_interpolated() -> None:
+    request = DatasetRequest(metadata_path=UPath("unused.json"))
+    assert request.motion_compensation_method == "interpolated"
+    # without a tolerance, NCore's default applies
+    assert request.motion_compensator_parameters() == ncore.geometry.MotionCompensator.Parameters(
+        ncore.geometry.MotionCompensator.Parameters.Method.INTERPOLATED
+    )
+
+
+def test_interpolation_tolerance_reaches_the_loader(tmp_path: Path) -> None:
+    metadata_path = tmp_path / "sequence.json"
+    _write_metadata(metadata_path)
+    resolved = resolve_dataset(
+        DatasetRequest(metadata_path=UPath(metadata_path), motion_compensation_interpolation_tolerance_m=3e-4)
+    )
+
+    with (
+        patch.object(ncore.data.v4, "SequenceComponentGroupsReader"),
+        patch("ncore.data.v4.SequenceLoaderV4") as loader_type,
+    ):
+        resolved.create_sequence_loader()
+
+    parameters = loader_type.call_args.kwargs["motion_compensator_parameters"]
+    assert parameters.method is ncore.geometry.MotionCompensator.Parameters.Method.INTERPOLATED
+    assert parameters.interpolation_tolerance == 3e-4
 
 
 def test_public_loader_is_one_sequence_part() -> None:
@@ -199,3 +259,10 @@ def test_backend_reads_by_dataset_and_sensor_id_without_a_sensor() -> None:
     request = DatasetRequest(metadata_path=UPath("unused.json"))
     assert backend.get_lidar_firing_pattern_templates(request, "front") is patterns
     loader.assert_called_once_with(request, "front")
+
+
+def test_lidar_model_parameters_reject_unsupported_sensors_with_type_error() -> None:
+    # TypeError, not ValueError: the CW/CCW fallback of get_lidar_model_parameters_with_fallbacks only handles the
+    # ValueError of NCore's parameter validation, so unsupported sensors must not reach it
+    with pytest.raises(TypeError, match="Unsupported NCore lidar sensor type"):
+        NCORE_V4_BACKEND.get_lidar_model_parameters(cast(ncore.data.LidarSensorProtocol, object()))

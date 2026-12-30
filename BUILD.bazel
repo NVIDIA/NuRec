@@ -22,6 +22,12 @@ alias(
     actual = "//bazel/format:custom_check",
 )
 
+# CI launcher tests consume the actual default variable values.
+exports_files(
+    [".gitlab-ci.yml"],
+    visibility = [],
+)
+
 # Linter configuration files visible to //bazel/format/ targets.
 exports_files(
     [".shellcheckrc"],
@@ -139,6 +145,7 @@ py_binary(
     visibility = [
         # Add visibility for the AV Benchmark workflow
         "//workflows/av_benchmark:__pkg__",
+        "//apps/av/benchmark:__pkg__",
     ],
     deps = [":pylib"],
 )

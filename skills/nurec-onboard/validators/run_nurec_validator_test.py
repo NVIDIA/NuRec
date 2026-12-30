@@ -13,9 +13,8 @@ Covers:
 * ``_validate_metrics`` per-key bool-as-numeric exclusion (a metric
   value of ``True`` must not be accepted as numeric, even though
   ``bool`` subclasses ``int`` in Python).
-* The decisions ``run-nurec/config-skeleton.yaml`` encodes, which are
-  otherwise only prose in the step's SKILL and are what the authored
-  config inherits on every run.
+* The composition order and settings that the authored app config inherits
+  from ``run-nurec/assets/``.
 * The ``reconstruction_status`` partition on error severity: a
   warning-severity finding belongs on a successful run, so only a
   ``severity: error`` entry forces ``issues_detected``.
@@ -39,8 +38,10 @@ from validators.run_nurec_validator import (
 from validators.validator_test_helpers import ValidatorTestCase
 
 
-_STEP_DIR = Path(__file__).parents[1] / "nurec-onboard" / "steps" / "run-nurec"
-_CONFIG_SKELETON = _STEP_DIR / "config-skeleton.yaml"
+_STEP_DIR = Path(__file__).parents[1] / "skills" / "run-nurec"
+_TEMPLATE = _STEP_DIR / "assets" / "3dgut_template.yaml"
+_DYNAMIC_LAYERS = _STEP_DIR / "assets" / "_dynamic_layers_mixin.yaml"
+_LIDAR_WORKFLOW = _STEP_DIR / "assets" / "_workflow_lidar.yaml"
 
 
 def _issue_entry(**overrides: object) -> dict[str, object]:
@@ -337,9 +338,9 @@ class TestStatusSeverityPartition(ValidatorTestCase):
 
 
 class TestConfigSkeleton(unittest.TestCase):
-    """Pin the decisions ``config-skeleton.yaml`` encodes.
+    """Pin the shared 3DGUT settings and the workflow-specific LiDAR settings.
 
-    The skeleton is what every authored config starts from, so a field
+    Every run starts from the template, so a field
     silently dropped or flipped here changes every subsequent run with
     nothing else to catch it. These assertions cover choices NuRec Onboard
     made; the shard-dependent values stay placeholders and are the
@@ -347,14 +348,30 @@ class TestConfigSkeleton(unittest.TestCase):
     """
 
     doc: dict[str, Any]
+    lidar: dict[str, Any]
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.doc = yaml.safe_load(_CONFIG_SKELETON.read_text())
+        """Load the template and mixins as YAML."""
+        cls.doc = yaml.safe_load(_TEMPLATE.read_text())
+        cls.lidar = yaml.safe_load(_LIDAR_WORKFLOW.read_text())
 
     def test_parses_with_expected_top_level_blocks(self) -> None:
-        """The skeleton is loadable YAML carrying its four blocks."""
-        self.assertEqual(sorted(self.doc), ["dataset", "defaults", "model", "system"])
+        """Verify the template's four top-level blocks and that ``dataset`` contains only ``camera_ids``."""
+        self.assertEqual(sorted(self.doc), ["checkpoint", "dataset", "defaults", "system"])
+        self.assertEqual(sorted(self.doc["dataset"]), ["camera_ids"])
+
+    def test_template_orders_base_mixins_and_shared_values(self) -> None:
+        """Apply the base before mixins and the template's own fields last."""
+        defaults = self.doc["defaults"]
+        self.assertEqual(defaults[0], "<base_config>")
+        self.assertLess(defaults.index("<dynamic_layers_mixin>"), defaults.index("<workflow_mixin>"))
+        self.assertEqual(defaults[-1], "_self_")
+
+    def test_lidar_workflow_adds_only_lidar_ids(self) -> None:
+        """Keep the LiDAR workflow-specific mixin limited to its sensor IDs."""
+        self.assertEqual(sorted(self.lidar), ["dataset"])
+        self.assertEqual(sorted(self.lidar["dataset"]), ["lidar_ids"])
 
     def test_ssim_and_lpips_are_enabled(self) -> None:
         """Both metrics NuRec leaves off are turned on.
@@ -362,33 +379,25 @@ class TestConfigSkeleton(unittest.TestCase):
         A config inheriting NuRec's defaults reports PSNR alone. The
         workflow documents and diagnoses against all three, and the
         workflow summary requires all three at ``workflow_status:
-        success``, so the skeleton has to enable the other two.
+        success``, so the template has to enable the other two.
         """
         metrics = self.doc["system"]["test"]["metrics"]
         self.assertIs(metrics["ssim"]["enabled"], True)
         self.assertIs(metrics["lpips"]["enabled"], True)
 
-    def test_all_three_subsample_factors_are_full_resolution(self) -> None:
-        """Every image-subsample knob is pinned to 1.
-
-        NuRec expects the validation and train-sequential factors to
-        match the pixel sampler's. Two of the three inherit 4 from
-        ``/dataset: ncore``, so a dropped field here quietly returns the
-        run to quarter resolution rather than failing.
-        """
-        dataset = self.doc["dataset"]
-        self.assertEqual(dataset["n_val_image_subsample"], 1)
-        self.assertEqual(dataset["n_train_sequential_image_subsample"], 1)
-        self.assertEqual(dataset["samplers"]["batch_sampler"]["camera_pixel_sampler"]["subsample"], 1)
-
     def test_prod_option_blocks_are_present(self) -> None:
         """Every SQA option block the step's prose explains is listed.
 
-        The subsampling block is deliberately absent: NuRec ships only
-        ``batch_sampler_2`` and ``batch_sampler_4``, so full resolution
-        has no block to select.
+        The subsampling block is deliberately absent: it selects only the
+        training sampler's resolution, which the template's override sets.
         """
-        listed = {key for entry in self.doc["defaults"] if isinstance(entry, dict) for key in entry}
+        listed = {
+            key
+            for entry in self.doc["defaults"]
+            if isinstance(entry, dict)
+            for key in entry
+            if key.startswith("/apps/prod/options/")
+        }
         self.assertEqual(
             listed,
             {
@@ -398,9 +407,31 @@ class TestConfigSkeleton(unittest.TestCase):
             },
         )
 
-    def test_skill_references_the_skeleton(self) -> None:
-        """The SKILL points at the file, so extracting it left a link."""
-        self.assertIn("config-skeleton.yaml", (_STEP_DIR / "SKILL.md").read_text())
+    def test_strategy_is_budgeted_mcmc(self) -> None:
+        """MCMC replaces the base config's gsplat densification.
+
+        The base 3DGUT configs inherit gsplat, which has no Gaussian
+        budget; MCMC keeps a fixed one. Dropping the mixin keeps the strategy but loses its
+        regularizers, and dropping the strategy block silently returns the
+        run to gsplat. The budget and schedule are the strategy's own
+        defaults, so the template selects no block that overrides them.
+        """
+        defaults = self.doc["defaults"]
+        self.assertIn("/apps/AV/module_mixins/_mcmc_mixin.yaml", defaults)
+        self.assertIn({"/apps/prod/Hyperion-8.1/options/strategy": "mcmc"}, defaults)
+        for group in ("mcmc_max_gaussians", "mcmc_schedule", "samples_per_epoch"):
+            with self.subTest(group=group):
+                self.assertFalse(
+                    any(isinstance(e, dict) and f"/apps/prod/Hyperion-8.1/options/{group}" in e for e in defaults)
+                )
+        self.assertNotIn("strategy", self.doc.get("model") or {})
+
+    def test_skill_references_the_template_and_mixins(self) -> None:
+        """Verify the SKILL links to every file used to author the app config."""
+        skill = (_STEP_DIR / "SKILL.md").read_text()
+        for path in (_TEMPLATE, _DYNAMIC_LAYERS, _LIDAR_WORKFLOW):
+            with self.subTest(path=path.name):
+                self.assertIn(f"assets/{path.name}", skill)
 
 
 if __name__ == "__main__":

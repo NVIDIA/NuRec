@@ -101,7 +101,7 @@ class ArtifactConfig(BaseConfigSchema):
         )
 
         class GroundMeshConfig(BaseConfigSchema):
-            """Settings of the Delaunay meshing pipeline that aims to reconstruct a drivable ground without holes"""
+            """Settings of the ground-mesh pipeline written into the artifact."""
 
             enabled: bool = Field(
                 default=False,
@@ -171,6 +171,14 @@ class ArtifactConfig(BaseConfigSchema):
                 description="Voxel size (in world units) for point cloud downsampling to be applied before meshing",
             )
             min_points_per_voxel: int = Field(gt=0, default=1, description="Minimum number of points per voxel")
+            mesh_topology: Literal["delaunay", "grid"] = Field(
+                default="delaunay",
+                description=(
+                    "Triangulation used when this artifact reconstructs a ground mesh. "
+                    "delaunay is the default convex-hull fill. "
+                    "grid is opt-in and stays inside occupied BEV cells."
+                ),
+            )
             smoothing_passes: int = Field(gt=0, default=10, description="Number of mesh smoothing passes to apply")
             verbose: bool = Field(default=False, description="Verbose mode")
             colored: bool = Field(

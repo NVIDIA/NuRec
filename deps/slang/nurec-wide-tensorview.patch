@@ -1,0 +1,1228 @@
+Widen TensorView sizes/strides to 64 bits (TensorView64) for the torch binding.
+
+Applies on top of v2026.4 after pr11040-emit-bfloat16.patch and
+prelude-bfloat16.patch. Changes the CUDA/torch preludes, diff.meta.slang,
+the torch emitter and type layout so tensors with more than 2^32 elements
+or bytes index correctly, and tags the compiler version. The CUDA array
+overloads preserve the rank of 64-bit indices.
+
+diff --git a/cmake/slang_git_version b/cmake/slang_git_version
+index 353306b..42fe780 100644
+--- a/cmake/slang_git_version
++++ b/cmake/slang_git_version
+@@ -1 +1 @@
+-$Format:%(describe:tags=true,match=v20[2-9][0-9].[0-9]*)$
++v2026.4-nre-tv64-array-r01
+diff --git a/prelude/slang-cuda-prelude.h b/prelude/slang-cuda-prelude.h
+index b259c94..10d7531 100644
+--- a/prelude/slang-cuda-prelude.h
++++ b/prelude/slang-cuda-prelude.h
+@@ -5861,8 +5861,8 @@ static const int kSlangTorchTensorMaxDim = 5;
+ struct TensorView
+ {
+     uint8_t* data;
+-    uint32_t strides[kSlangTorchTensorMaxDim];
+-    uint32_t sizes[kSlangTorchTensorMaxDim];
++    uint64_t strides[kSlangTorchTensorMaxDim];
++    uint64_t sizes[kSlangTorchTensorMaxDim];
+     uint32_t dimensionCount;
+ 
+     template<typename T>
+@@ -5872,7 +5872,7 @@ struct TensorView
+     }
+ 
+     template<typename T>
+-    __device__ T* data_ptr_at(uint32_t index)
++    __device__ T* data_ptr_at(uint64_t index)
+     {
+         uint64_t offset = strides[0] * index;
+         return reinterpret_cast<T*>(data + offset);
+@@ -5912,12 +5912,12 @@ struct TensorView
+     }
+ 
+     template<typename T>
+-    __device__ T& load(uint32_t x)
++    __device__ T& load(uint64_t x)
+     {
+         return *reinterpret_cast<T*>(data + strides[0] * x);
+     }
+     template<typename T>
+-    __device__ T& load(uint32_t x, uint32_t y)
++    __device__ T& load(uint64_t x, uint64_t y)
+     {
+         return *reinterpret_cast<T*>(data + strides[0] * x + strides[1] * y);
+     }
+@@ -5927,7 +5927,7 @@ struct TensorView
+         return *reinterpret_cast<T*>(data + strides[0] * index.x + strides[1] * index.y);
+     }
+     template<typename T>
+-    __device__ T& load(uint32_t x, uint32_t y, uint32_t z)
++    __device__ T& load(uint64_t x, uint64_t y, uint64_t z)
+     {
+         return *reinterpret_cast<T*>(data + strides[0] * x + strides[1] * y + strides[2] * z);
+     }
+@@ -5938,7 +5938,7 @@ struct TensorView
+             data + strides[0] * index.x + strides[1] * index.y + strides[2] * index.z);
+     }
+     template<typename T>
+-    __device__ T& load(uint32_t x, uint32_t y, uint32_t z, uint32_t w)
++    __device__ T& load(uint64_t x, uint64_t y, uint64_t z, uint64_t w)
+     {
+         return *reinterpret_cast<T*>(
+             data + strides[0] * x + strides[1] * y + strides[2] * z + strides[3] * w);
+@@ -5951,7 +5951,7 @@ struct TensorView
+             strides[3] * index.w);
+     }
+     template<typename T>
+-    __device__ T& load(uint32_t i0, uint32_t i1, uint32_t i2, uint32_t i3, uint32_t i4)
++    __device__ T& load(uint64_t i0, uint64_t i1, uint64_t i2, uint64_t i3, uint64_t i4)
+     {
+         return *reinterpret_cast<T*>(
+             data + strides[0] * i0 + strides[1] * i1 + strides[2] * i2 + strides[3] * i3 +
+@@ -5971,12 +5971,12 @@ struct TensorView
+     }
+ 
+     template<typename T>
+-    __device__ void store(uint32_t x, T val)
++    __device__ void store(uint64_t x, T val)
+     {
+         *reinterpret_cast<T*>(data + strides[0] * x) = val;
+     }
+     template<typename T>
+-    __device__ void store(uint32_t x, uint32_t y, T val)
++    __device__ void store(uint64_t x, uint64_t y, T val)
+     {
+         *reinterpret_cast<T*>(data + strides[0] * x + strides[1] * y) = val;
+     }
+@@ -5986,7 +5986,7 @@ struct TensorView
+         *reinterpret_cast<T*>(data + strides[0] * index.x + strides[1] * index.y) = val;
+     }
+     template<typename T>
+-    __device__ void store(uint32_t x, uint32_t y, uint32_t z, T val)
++    __device__ void store(uint64_t x, uint64_t y, uint64_t z, T val)
+     {
+         *reinterpret_cast<T*>(data + strides[0] * x + strides[1] * y + strides[2] * z) = val;
+     }
+@@ -5997,7 +5997,7 @@ struct TensorView
+             data + strides[0] * index.x + strides[1] * index.y + strides[2] * index.z) = val;
+     }
+     template<typename T>
+-    __device__ void store(uint32_t x, uint32_t y, uint32_t z, uint32_t w, T val)
++    __device__ void store(uint64_t x, uint64_t y, uint64_t z, uint64_t w, T val)
+     {
+         *reinterpret_cast<T*>(
+             data + strides[0] * x + strides[1] * y + strides[2] * z + strides[3] * w) = val;
+@@ -6010,7 +6010,7 @@ struct TensorView
+             strides[3] * index.w) = val;
+     }
+     template<typename T>
+-    __device__ void store(uint32_t i0, uint32_t i1, uint32_t i2, uint32_t i3, uint32_t i4, T val)
++    __device__ void store(uint64_t i0, uint64_t i1, uint64_t i2, uint64_t i3, uint64_t i4, T val)
+     {
+         *reinterpret_cast<T*>(
+             data + strides[0] * i0 + strides[1] * i1 + strides[2] * i2 + strides[3] * i3 +
+@@ -6028,7 +6028,107 @@ struct TensorView
+         }
+         *reinterpret_cast<T*>(data + offset) = val;
+     }
++
++    // Wide-coordinate overloads: Slang uint64_t vectors emit CUDA ulonglongN.
++    template<typename T>
++    __device__ T* data_ptr_at(ulonglong2 index)
++    {
++        uint64_t offset = strides[0] * index.x + strides[1] * index.y;
++        return reinterpret_cast<T*>(data + offset);
++    }
++
++    template<typename T>
++    __device__ T* data_ptr_at(ulonglong3 index)
++    {
++        uint64_t offset = strides[0] * index.x + strides[1] * index.y + strides[2] * index.z;
++        return reinterpret_cast<T*>(data + offset);
++    }
++
++    template<typename T>
++    __device__ T* data_ptr_at(ulonglong4 index)
++    {
++        uint64_t offset = strides[0] * index.x + strides[1] * index.y + strides[2] * index.z +
++                          strides[3] * index.w;
++        return reinterpret_cast<T*>(data + offset);
++    }
++
++    template<typename T, unsigned int N>
++    __device__ T* data_ptr_at(const uint64_t (&index)[N])
++    {
++        uint64_t offset = 0;
++        for (unsigned int i = 0; i < N; ++i)
++        {
++            offset += strides[i] * index[i];
++        }
++        return reinterpret_cast<T*>(data + offset);
++    }
++
++    template<typename T>
++    __device__ T& load(ulonglong2 index)
++    {
++        return *reinterpret_cast<T*>(data + strides[0] * index.x + strides[1] * index.y);
++    }
++
++    template<typename T>
++    __device__ T& load(ulonglong3 index)
++    {
++        return *reinterpret_cast<T*>(
++            data + strides[0] * index.x + strides[1] * index.y + strides[2] * index.z);
++    }
++
++    template<typename T>
++    __device__ T& load(ulonglong4 index)
++    {
++        return *reinterpret_cast<T*>(
++            data + strides[0] * index.x + strides[1] * index.y + strides[2] * index.z +
++            strides[3] * index.w);
++    }
++
++    template<typename T, unsigned int N>
++    __device__ T& load(const uint64_t (&index)[N])
++    {
++        uint64_t offset = 0;
++        for (unsigned int i = 0; i < N; ++i)
++        {
++            offset += strides[i] * index[i];
++        }
++        return *reinterpret_cast<T*>(data + offset);
++    }
++
++    template<typename T>
++    __device__ void store(ulonglong2 index, T val)
++    {
++        *reinterpret_cast<T*>(data + strides[0] * index.x + strides[1] * index.y) = val;
++    }
++
++    template<typename T>
++    __device__ void store(ulonglong3 index, T val)
++    {
++        *reinterpret_cast<T*>(
++            data + strides[0] * index.x + strides[1] * index.y + strides[2] * index.z) = val;
++    }
++
++    template<typename T>
++    __device__ void store(ulonglong4 index, T val)
++    {
++        *reinterpret_cast<T*>(
++            data + strides[0] * index.x + strides[1] * index.y + strides[2] * index.z +
++            strides[3] * index.w) = val;
++    }
++
++    template<typename T, unsigned int N>
++    __device__ void store(const uint64_t (&index)[N], T val)
++    {
++        uint64_t offset = 0;
++        for (unsigned int i = 0; i < N; ++i)
++        {
++            offset += strides[i] * index[i];
++        }
++        *reinterpret_cast<T*>(data + offset) = val;
++    }
+ };
++static_assert(sizeof(TensorView) == 96, "TensorView wide ABI size mismatch");
++static_assert(alignof(TensorView) == 8, "TensorView wide ABI alignment mismatch");
+ 
+ // Implementations for texture fetch/load functions using tex PTX intrinsics
+ // These are used for read-only texture access with integer coordinates.
+diff --git a/prelude/slang-torch-prelude.h b/prelude/slang-torch-prelude.h
+index e1a0e08..605109f 100644
+--- a/prelude/slang-torch-prelude.h
++++ b/prelude/slang-torch-prelude.h
+@@ -9,6 +9,8 @@
+ #include <stdexcept>
+ #include <string>
+ #include <vector>
++#include <cstddef>
++#include <limits>
+ 
+ #ifdef SLANG_LLVM
+ #include "slang-llvm.h"
+@@ -67,6 +69,13 @@
+ #include "slang-cpp-types-core.h"
+ 
+ 
++// Torch UInt64 emission and CUDA ulonglong must retain the same exact width.
++// This guard checks packing without changing TensorView or kernel arithmetic.
++static_assert(
++    sizeof(unsigned long long) == sizeof(uint64_t) &&
++        std::numeric_limits<unsigned long long>::digits == 64,
++    "Torch/CUDA UInt64 requires an exact unsigned 64-bit scalar");
++
+ static const int kSlangTorchTensorMaxDim = 5;
+ 
+ // NOTE: If you change this struct's layout, also update the hard-coded size/alignment
+@@ -74,10 +83,16 @@ static const int kSlangTorchTensorMaxDim = 5;
+ struct TensorView
+ {
+     uint8_t* data;
+-    uint32_t strides[kSlangTorchTensorMaxDim];
+-    uint32_t sizes[kSlangTorchTensorMaxDim];
++    uint64_t strides[kSlangTorchTensorMaxDim];
++    uint64_t sizes[kSlangTorchTensorMaxDim];
+     uint32_t dimensionCount;
+ };
++static_assert(sizeof(TensorView) == 96, "TensorView wide ABI size mismatch");
++static_assert(alignof(TensorView) == 8, "TensorView wide ABI alignment mismatch");
++static_assert(offsetof(TensorView, data) == 0, "TensorView data offset mismatch");
++static_assert(offsetof(TensorView, strides) == 8, "TensorView strides offset mismatch");
++static_assert(offsetof(TensorView, sizes) == 48, "TensorView sizes offset mismatch");
++static_assert(offsetof(TensorView, dimensionCount) == 88, "TensorView dimensions offset mismatch");
+ 
+ 
+ TensorView make_tensor_view(
+@@ -106,7 +121,6 @@ TensorView make_tensor_view(
+         throw std::runtime_error(std::string(name).append(": tensor is not contiguous.").c_str());
+ 
+     TensorView res = {};
+-    res.dimensionCount = val.dim();
+     res.data = nullptr;
+     size_t elementSize = 4;
+ 
+@@ -158,10 +172,23 @@ TensorView make_tensor_view(
+                                      .append(")")
+                                      .c_str());
+ 
+-    bool isEmpty = true;
++    res.dimensionCount = static_cast<uint32_t>(val.dim());
++    bool hasZeroExtent = false;
++    for (int i = 0; i < val.dim(); ++i)
++        hasZeroExtent = hasZeroExtent || val.size(i) == 0;
++    uint64_t maxByteOffset = 0;
++    const uint64_t addressLimit = static_cast<uint64_t>(std::numeric_limits<intptr_t>::max());
++    const bool isEmpty = hasZeroExtent;
+     for (int i = 0; i < val.dim(); ++i)
+     {
+-        res.strides[i] = val.stride(i) * elementSize;
++        const int64_t sourceStride = val.stride(i);
++        const int64_t sourceSize = val.size(i);
++        if (sourceStride < 0 || sourceSize < 0)
++            throw std::runtime_error(std::string(name).append(": negative tensor extent or stride."));
++        const uint64_t stride = static_cast<uint64_t>(sourceStride);
++        if (stride > std::numeric_limits<uint64_t>::max() / elementSize)
++            throw std::runtime_error(std::string(name).append(": byte stride exceeds uint64 representation."));
++        res.strides[i] = stride * static_cast<uint64_t>(elementSize);
+         if (res.strides[i] == 0)
+             throw std::runtime_error(
+                 std::string(name)
+@@ -169,9 +196,24 @@ TensorView make_tensor_view(
+                             "tensor.contiguous() to make tensor whole)")
+                     .c_str());
+ 
+-        res.sizes[i] = val.size(i);
+-        if (res.sizes[i] > 0)
+-            isEmpty = false;
++        res.sizes[i] = static_cast<uint64_t>(sourceSize);
++        if (!hasZeroExtent && res.sizes[i] > 0)
++        {
++            const uint64_t lastIndex = res.sizes[i] - 1;
++            if (lastIndex != 0 && res.strides[i] > (addressLimit - maxByteOffset) / lastIndex)
++                throw std::runtime_error(std::string(name).append(": tensor view exceeds pointer-offset representation."));
++            maxByteOffset += res.strides[i] * lastIndex;
++        }
++    }
++
++    if (!hasZeroExtent && !isEmpty)
++    {
++        if (elementSize - 1 > addressLimit - maxByteOffset)
++            throw std::runtime_error(std::string(name).append(": tensor element exceeds pointer-offset representation."));
++        const uint64_t lastByte = maxByteOffset + elementSize - 1;
++        const uintptr_t baseAddress = reinterpret_cast<uintptr_t>(res.data);
++        if (lastByte > std::numeric_limits<uintptr_t>::max() - baseAddress)
++            throw std::runtime_error(std::string(name).append(": tensor view address wraps uintptr representation."));
+     }
+ 
+     if (!res.data && !isEmpty)
+diff --git a/source/slang/diff.meta.slang b/source/slang/diff.meta.slang
+index 0d08049..4a6b61c 100644
+--- a/source/slang/diff.meta.slang
++++ b/source/slang/diff.meta.slang
+@@ -218,7 +218,7 @@ struct TensorView
+ 
+     [__NoSideEffect]
+     [require(cuda)]
+-    Ptr<T> data_ptr_at(uint index)
++    Ptr<T> data_ptr_at(uint64_t index)
+     {
+         __target_switch
+         {
+@@ -230,7 +230,7 @@ struct TensorView
+     __generic<let N : int>
+     [__NoSideEffect]
+     [require(cuda)]
+-    Ptr<T> data_ptr_at(vector<uint, N> index)
++    Ptr<T> data_ptr_at(vector<uint64_t, N> index)
+     {
+         __target_switch
+         {
+@@ -245,7 +245,7 @@ struct TensorView
+ 
+     [__NoSideEffect]
+     [require(cuda)]
+-    T load(uint x)
++    T load(uint64_t x)
+     {
+         __target_switch
+         {
+@@ -256,7 +256,7 @@ struct TensorView
+ 
+     [__NoSideEffect]
+     [require(cuda)]
+-    T load(uint x, uint y)
++    T load(uint64_t x, uint64_t y)
+     {
+         __target_switch
+         {
+@@ -267,7 +267,7 @@ struct TensorView
+ 
+     [__NoSideEffect]
+     [require(cuda)]
+-    T load(uint x, uint y, uint z)
++    T load(uint64_t x, uint64_t y, uint64_t z)
+     {
+         __target_switch
+         {
+@@ -278,7 +278,7 @@ struct TensorView
+ 
+     [__NoSideEffect]
+     [require(cuda)]
+-    T load(uint x, uint y, uint z, uint w)
++    T load(uint64_t x, uint64_t y, uint64_t z, uint64_t w)
+     {
+         __target_switch
+         {
+@@ -289,7 +289,7 @@ struct TensorView
+ 
+     [__NoSideEffect]
+     [require(cuda)]
+-    T load(uint i0, uint i1, uint i2, uint i3, uint i4)
++    T load(uint64_t i0, uint64_t i1, uint64_t i2, uint64_t i3, uint64_t i4)
+     {
+         __target_switch
+         {
+@@ -301,7 +301,7 @@ struct TensorView
+     __generic<let N : int>
+     [__NoSideEffect]
+     [require(cuda)]
+-    T load(vector<uint, N> index)
++    T load(vector<uint64_t, N> index)
+     {
+         __target_switch
+         {
+@@ -311,7 +311,7 @@ struct TensorView
+     }
+ 
+     [require(cuda)]
+-    void store(uint x, T val)
++    void store(uint64_t x, T val)
+     {
+         __target_switch
+         {
+@@ -321,7 +321,7 @@ struct TensorView
+     }
+ 
+     [require(cuda)]
+-    void store(uint x, uint y, T val)
++    void store(uint64_t x, uint64_t y, T val)
+     {
+         __target_switch
+         {
+@@ -331,7 +331,7 @@ struct TensorView
+     }
+ 
+     [require(cuda)]
+-    void store(uint x, uint y, uint z, T val)
++    void store(uint64_t x, uint64_t y, uint64_t z, T val)
+     {
+         __target_switch
+         {
+@@ -341,7 +341,7 @@ struct TensorView
+     }
+ 
+     [require(cuda)]
+-    void store(uint x, uint y, uint z, uint w, T val)
++    void store(uint64_t x, uint64_t y, uint64_t z, uint64_t w, T val)
+     {
+         __target_switch
+         {
+@@ -351,7 +351,7 @@ struct TensorView
+     }
+ 
+     [require(cuda)]
+-    void store(uint i0, uint i1, uint i2, uint i3, uint i4, T val)
++    void store(uint64_t i0, uint64_t i1, uint64_t i2, uint64_t i3, uint64_t i4, T val)
+     {
+         __target_switch
+         {
+@@ -362,7 +362,7 @@ struct TensorView
+ 
+     __generic<let N : int>
+     [require(cuda)]
+-    void store(vector<uint, N> index, T val)
++    void store(vector<uint64_t, N> index, T val)
+     {
+         __target_switch
+         {
+@@ -372,7 +372,7 @@ struct TensorView
+     }
+ 
+     [require(cuda)]
+-    void InterlockedAdd(uint index, T val, out T oldVal)
++    void InterlockedAdd(uint64_t index, T val, out T oldVal)
+     {
+         __target_switch
+         {
+@@ -382,7 +382,7 @@ struct TensorView
+ 
+     __generic<let N:int>
+     [require(cuda)]
+-    void InterlockedAdd(vector<uint, N> index, T val, out T oldVal)
++    void InterlockedAdd(vector<uint64_t, N> index, T val, out T oldVal)
+     {
+         __target_switch
+         {
+@@ -402,7 +402,7 @@ struct TensorView
+ 
+     [__readNone]
+     [require(cuda)]
+-    uint size(uint i)
++    uint64_t size(uint i)
+     {
+         __target_switch
+         {
+@@ -412,7 +412,7 @@ struct TensorView
+ 
+     [__readNone]
+     [require(cuda)]
+-    uint stride(uint i)
++    uint64_t stride(uint i)
+     {
+         __target_switch
+         {
+@@ -420,7 +420,7 @@ struct TensorView
+         }
+     }
+ 
+-    __subscript(uint index) -> T
++    __subscript(uint64_t index) -> T
+     {
+         [ForceInline] [__NoSideEffect] get { return load(index); }
+ 
+@@ -441,7 +441,7 @@ struct TensorView
+             }
+         }
+     }
+-    __subscript(uint i1, uint i2) -> T
++    __subscript(uint64_t i1, uint64_t i2) -> T
+     {
+         [ForceInline] [__NoSideEffect] get { return load(i1, i2); }
+ 
+@@ -462,7 +462,7 @@ struct TensorView
+             }
+         }
+     }
+-    __subscript(uint2 i) -> T
++    __subscript(vector<uint64_t, 2> i) -> T
+     {
+         [ForceInline] [__NoSideEffect] get { return load(i.x, i.y); }
+ 
+@@ -484,7 +484,7 @@ struct TensorView
+             }
+         }
+     }
+-    __subscript(uint i1, uint i2, uint i3) -> T
++    __subscript(uint64_t i1, uint64_t i2, uint64_t i3) -> T
+     {
+         [ForceInline] [__NoSideEffect] get { return load(i1, i2, i3); }
+ 
+@@ -506,7 +506,7 @@ struct TensorView
+             }
+         }
+     }
+-    __subscript(uint3 i) -> T
++    __subscript(vector<uint64_t, 3> i) -> T
+     {
+         [ForceInline] [__NoSideEffect] get { return load(i.x, i.y, i.z); }
+ 
+@@ -528,7 +528,7 @@ struct TensorView
+             }
+         }
+     }
+-    __subscript(uint i1, uint i2, uint i3, uint i4) -> T
++    __subscript(uint64_t i1, uint64_t i2, uint64_t i3, uint64_t i4) -> T
+     {
+         [ForceInline]
+         [__NoSideEffect]
+@@ -551,7 +551,7 @@ struct TensorView
+             }
+         }
+     }
+-    __subscript(uint4 i) -> T
++    __subscript(vector<uint64_t, 4> i) -> T
+     {
+         [__NoSideEffect][ForceInline] get { return load(i.x, i.y, i.z, i.w); }
+ 
+@@ -572,7 +572,7 @@ struct TensorView
+             }
+         }
+     }
+-    __subscript(uint i1, uint i2, uint i3, uint i4, uint i5) -> T
++    __subscript(uint64_t i1, uint64_t i2, uint64_t i3, uint64_t i4, uint64_t i5) -> T
+     {
+         [ForceInline] [__NoSideEffect] get { return load(i1, i2, i3, i4, i5); }
+ 
+@@ -605,7 +605,7 @@ extension TensorView<$(atomicIntegerTypeName)>
+     typealias __Element = $(atomicIntegerTypeName);
+ 
+     [require(cuda)]
+-    void InterlockedMin(uint index, __Element val, out __Element oldVal)
++    void InterlockedMin(uint64_t index, __Element val, out __Element oldVal)
+     {
+         __target_switch
+         {
+@@ -615,7 +615,7 @@ extension TensorView<$(atomicIntegerTypeName)>
+ 
+     __generic<let N : int>
+     [require(cuda)]
+-    void InterlockedMin(vector<uint, N> index, __Element val, out __Element oldVal)
++    void InterlockedMin(vector<uint64_t, N> index, __Element val, out __Element oldVal)
+     {
+         __target_switch
+         {
+@@ -624,7 +624,7 @@ extension TensorView<$(atomicIntegerTypeName)>
+     }
+ 
+     [require(cuda)]
+-    void InterlockedMax<T>(uint index, __Element val, out __Element oldVal)
++    void InterlockedMax<T>(uint64_t index, __Element val, out __Element oldVal)
+     {
+         __target_switch
+         {
+@@ -634,7 +634,7 @@ extension TensorView<$(atomicIntegerTypeName)>
+ 
+     __generic<let N : int>
+     [require(cuda)]
+-    void InterlockedMax(vector<uint, N> index, __Element val, out __Element oldVal)
++    void InterlockedMax(vector<uint64_t, N> index, __Element val, out __Element oldVal)
+     {
+         __target_switch
+         {
+@@ -643,7 +643,7 @@ extension TensorView<$(atomicIntegerTypeName)>
+     }
+ 
+     [require(cuda)]
+-    void InterlockedAnd<T>(uint index, __Element val, out __Element oldVal)
++    void InterlockedAnd<T>(uint64_t index, __Element val, out __Element oldVal)
+     {
+         __target_switch
+         {
+@@ -653,7 +653,7 @@ extension TensorView<$(atomicIntegerTypeName)>
+ 
+     __generic<let N : int>
+     [require(cuda)]
+-    void InterlockedAnd(vector<uint, N> index, __Element val, out __Element oldVal)
++    void InterlockedAnd(vector<uint64_t, N> index, __Element val, out __Element oldVal)
+     {
+         __target_switch
+         {
+@@ -662,7 +662,7 @@ extension TensorView<$(atomicIntegerTypeName)>
+     }
+ 
+     [require(cuda)]
+-    void InterlockedOr<T>(uint index, __Element val, out __Element oldVal)
++    void InterlockedOr<T>(uint64_t index, __Element val, out __Element oldVal)
+     {
+         __target_switch
+         {
+@@ -672,7 +672,7 @@ extension TensorView<$(atomicIntegerTypeName)>
+ 
+     __generic<let N : int>
+     [require(cuda)]
+-    void InterlockedOr(vector<uint, N> index, __Element val, out __Element oldVal)
++    void InterlockedOr(vector<uint64_t, N> index, __Element val, out __Element oldVal)
+     {
+         __target_switch
+         {
+@@ -681,7 +681,7 @@ extension TensorView<$(atomicIntegerTypeName)>
+     }
+ 
+     [require(cuda)]
+-    void InterlockedXor<T>(uint index, __Element val, out __Element oldVal)
++    void InterlockedXor<T>(uint64_t index, __Element val, out __Element oldVal)
+     {
+         __target_switch
+         {
+@@ -691,7 +691,7 @@ extension TensorView<$(atomicIntegerTypeName)>
+ 
+     __generic<let N : int>
+     [require(cuda)]
+-    void InterlockedXor(vector<uint, N> index, __Element val, out __Element oldVal)
++    void InterlockedXor(vector<uint64_t, N> index, __Element val, out __Element oldVal)
+     {
+         __target_switch
+         {
+@@ -700,7 +700,7 @@ extension TensorView<$(atomicIntegerTypeName)>
+     }
+ 
+     [require(cuda)]
+-    void InterlockedExchange(uint index, __Element va, out __Element oldVall)
++    void InterlockedExchange(uint64_t index, __Element va, out __Element oldVall)
+     {
+         __target_switch
+         {
+@@ -710,7 +710,7 @@ extension TensorView<$(atomicIntegerTypeName)>
+ 
+     __generic<let N:int>
+     [require(cuda)]
+-    void InterlockedExchange(vector<uint, N> index, __Element val, out __Element oldVal)
++    void InterlockedExchange(vector<uint64_t, N> index, __Element val, out __Element oldVal)
+     {
+         __target_switch
+         {
+@@ -719,7 +719,7 @@ extension TensorView<$(atomicIntegerTypeName)>
+     }
+ 
+     [require(cuda)]
+-    void InterlockedCompareExchange(uint index, __Element compare, __Element val)
++    void InterlockedCompareExchange(uint64_t index, __Element compare, __Element val)
+     {
+         __target_switch
+         {
+@@ -729,7 +729,7 @@ extension TensorView<$(atomicIntegerTypeName)>
+ 
+     __generic<let N:int>
+     [require(cuda)]
+-    void InterlockedCompareExchange(vector<uint, N> index, __Element compare, __Element val)
++    void InterlockedCompareExchange(vector<uint64_t, N> index, __Element compare, __Element val)
+     {
+         __target_switch
+         {
+@@ -745,7 +745,7 @@ $}
+ extension TensorView<float>
+ {
+     [require(cuda)]
+-    float InterlockedExchange(uint index, float val, out float oldVal)
++    float InterlockedExchange(uint64_t index, float val, out float oldVal)
+     {
+         __target_switch
+         {
+@@ -755,7 +755,7 @@ extension TensorView<float>
+ 
+     __generic<let N:int>
+     [require(cuda)]
+-    float InterlockedExchange(vector<uint, N> index, float val, out float oldVal)
++    float InterlockedExchange(vector<uint64_t, N> index, float val, out float oldVal)
+     {
+         __target_switch
+         {
+@@ -764,7 +764,7 @@ extension TensorView<float>
+     }
+ 
+     [require(cuda)]
+-    void InterlockedCompareExchange(uint index, float compare, float val)
++    void InterlockedCompareExchange(uint64_t index, float compare, float val)
+     {
+         __target_switch
+         {
+@@ -774,7 +774,7 @@ extension TensorView<float>
+ 
+     __generic<let N : int>
+     [require(cuda)]
+-    void InterlockedCompareExchange(vector<uint, N> index, float compare, float val)
++    void InterlockedCompareExchange(vector<uint64_t, N> index, float compare, float val)
+     {
+         __target_switch
+         {
+@@ -788,28 +788,28 @@ interface IDiffTensorWrapper
+     // Derivatives for universal load/store operations.
+ 
+     __generic<T : __BuiltinFloatingPointType>
+-    T load_forward(uint i);
++    T load_forward(uint64_t i);
+ 
+     __generic<T : __BuiltinFloatingPointType, let N : int>
+-    T load_forward(vector<uint, N> i);
++    T load_forward(vector<uint64_t, N> i);
+ 
+     __generic<T : __BuiltinFloatingPointType>
+-    void load_backward(uint i, T dOut);
++    void load_backward(uint64_t i, T dOut);
+ 
+     __generic<T : __BuiltinFloatingPointType, let N : int>
+-    void load_backward(vector<uint, N> i, T dOut);
++    void load_backward(vector<uint64_t, N> i, T dOut);
+ 
+     __generic<T : __BuiltinFloatingPointType>
+-    void store_forward(uint i, T dx);
++    void store_forward(uint64_t i, T dx);
+ 
+     __generic<T : __BuiltinFloatingPointType, let N : int>
+-    void store_forward(vector<uint, N> i, T dx);
++    void store_forward(vector<uint64_t, N> i, T dx);
+ 
+     __generic<T : __BuiltinFloatingPointType>
+-    T store_backward(uint i);
++    T store_backward(uint64_t i);
+ 
+     __generic<T : __BuiltinFloatingPointType, let N : int>
+-    T store_backward(vector<uint, N> i);
++    T store_backward(vector<uint64_t, N> i);
+ 
+     // Derivatives for loadOnce/storeOnce operations. These operations
+     // are designed to only run once per-address and don't need atomic
+@@ -817,28 +817,28 @@ interface IDiffTensorWrapper
+     //
+ 
+     __generic<T : __BuiltinFloatingPointType>
+-    T loadOnce_forward(uint i);
++    T loadOnce_forward(uint64_t i);
+ 
+     __generic<T : __BuiltinFloatingPointType, let N : int>
+-    T loadOnce_forward(vector<uint, N> i);
++    T loadOnce_forward(vector<uint64_t, N> i);
+ 
+     __generic<T : __BuiltinFloatingPointType>
+-    void loadOnce_backward(uint i, T dOut);
++    void loadOnce_backward(uint64_t i, T dOut);
+ 
+     __generic<T : __BuiltinFloatingPointType, let N : int>
+-    void loadOnce_backward(vector<uint, N> i, T dOut);
++    void loadOnce_backward(vector<uint64_t, N> i, T dOut);
+ 
+     __generic<T : __BuiltinFloatingPointType>
+-    void storeOnce_forward(uint i, T dx);
++    void storeOnce_forward(uint64_t i, T dx);
+ 
+     __generic<T : __BuiltinFloatingPointType, let N : int>
+-    void storeOnce_forward(vector<uint, N> i, T dx);
++    void storeOnce_forward(vector<uint64_t, N> i, T dx);
+ 
+     __generic<T : __BuiltinFloatingPointType>
+-    T storeOnce_backward(uint i);
++    T storeOnce_backward(uint64_t i);
+ 
+     __generic<T : __BuiltinFloatingPointType, let N : int>
+-    T storeOnce_backward(vector<uint, N> i);
++    T storeOnce_backward(vector<uint64_t, N> i);
+ };
+ 
+ struct AtomicAdd : IDiffTensorWrapper
+@@ -848,45 +848,45 @@ struct AtomicAdd : IDiffTensorWrapper
+     // Derivatives for universal load/store operations.
+ 
+     __generic<T : __BuiltinFloatingPointType>
+-    T load_forward(uint i)
++    T load_forward(uint64_t i)
+     {
+         return __realCast<T, float>(diff.load(i));
+     }
+ 
+     __generic<T : __BuiltinFloatingPointType, let N : int>
+-    T load_forward(vector<uint, N> i)
++    T load_forward(vector<uint64_t, N> i)
+     {
+         return __realCast<T, float>(diff.load(i));
+     }
+ 
+     __generic<T : __BuiltinFloatingPointType>
+-    void load_backward(uint i, T dOut)
++    void load_backward(uint64_t i, T dOut)
+     {
+         float oldVal;
+         diff.InterlockedAdd(i, __realCast<float, T>(dOut), oldVal);
+     }
+ 
+     __generic<T : __BuiltinFloatingPointType, let N : int>
+-    void load_backward(vector<uint, N> i, T dOut)
++    void load_backward(vector<uint64_t, N> i, T dOut)
+     {
+         float oldVal;
+         diff.InterlockedAdd(i, __realCast<float, T>(dOut), oldVal);
+     }
+ 
+     __generic<T : __BuiltinFloatingPointType>
+-    void store_forward(uint i, T dx)
++    void store_forward(uint64_t i, T dx)
+     {
+         diff.store(i, __realCast<float, T>(dx));
+     }
+ 
+     __generic<T : __BuiltinFloatingPointType, let N : int>
+-    void store_forward(vector<uint, N> i, T dx)
++    void store_forward(vector<uint64_t, N> i, T dx)
+     {
+         diff.store(i, __realCast<float, T>(dx));
+     }
+ 
+     __generic<T : __BuiltinFloatingPointType>
+-    T store_backward(uint i)
++    T store_backward(uint64_t i)
+     {
+         float oldVal;
+         diff.InterlockedExchange(i, (float)0, oldVal);
+@@ -894,7 +894,7 @@ struct AtomicAdd : IDiffTensorWrapper
+     }
+ 
+     __generic<T : __BuiltinFloatingPointType, let N : int>
+-    T store_backward(vector<uint, N> i)
++    T store_backward(vector<uint64_t, N> i)
+     {
+         float oldVal;
+         diff.InterlockedExchange(i, (float)0, oldVal);
+@@ -907,49 +907,49 @@ struct AtomicAdd : IDiffTensorWrapper
+     //
+ 
+     __generic<T : __BuiltinFloatingPointType>
+-    T loadOnce_forward(uint i)
++    T loadOnce_forward(uint64_t i)
+     {
+         return __realCast<T, float>(diff.load(i));
+     }
+ 
+     __generic<T : __BuiltinFloatingPointType, let N : int>
+-    T loadOnce_forward(vector<uint, N> i)
++    T loadOnce_forward(vector<uint64_t, N> i)
+     {
+         return __realCast<T, float>(diff.load(i));
+     }
+ 
+     __generic<T : __BuiltinFloatingPointType>
+-    void loadOnce_backward(uint i, T dOut)
++    void loadOnce_backward(uint64_t i, T dOut)
+     {
+         diff.store(i, __realCast<float, T>(dOut));
+     }
+ 
+     __generic<T : __BuiltinFloatingPointType, let N : int>
+-    void loadOnce_backward(vector<uint, N> i, T dOut)
++    void loadOnce_backward(vector<uint64_t, N> i, T dOut)
+     {
+         diff.store(i, __realCast<float, T>(dOut));
+     }
+ 
+     __generic<T : __BuiltinFloatingPointType>
+-    void storeOnce_forward(uint i, T dx)
++    void storeOnce_forward(uint64_t i, T dx)
+     {
+         diff.store(i, __realCast<float, T>(dx));
+     }
+ 
+     __generic<T : __BuiltinFloatingPointType, let N : int>
+-    void storeOnce_forward(vector<uint, N> i, T dx)
++    void storeOnce_forward(vector<uint64_t, N> i, T dx)
+     {
+         diff.store(i, __realCast<float, T>(dx));
+     }
+ 
+     __generic<T : __BuiltinFloatingPointType>
+-    T storeOnce_backward(uint i)
++    T storeOnce_backward(uint64_t i)
+     {
+         return __realCast<T, float>(diff.load(i));
+     }
+ 
+     __generic<T : __BuiltinFloatingPointType, let N : int>
+-    T storeOnce_backward(vector<uint, N> i)
++    T storeOnce_backward(vector<uint64_t, N> i)
+     {
+         return __realCast<T, float>(diff.load(i));
+     }
+@@ -961,7 +961,7 @@ struct DiffTensorView
+     TensorView<T> primal;
+     A diff;
+ 
+-    uint size(uint i)
++    uint64_t size(uint i)
+     {
+         return primal.size(i);
+     }
+@@ -971,7 +971,7 @@ struct DiffTensorView
+         return primal.dims();
+     }
+ 
+-    uint stride(uint i)
++    uint64_t stride(uint i)
+     {
+         return primal.stride(i);
+     }
+@@ -993,35 +993,35 @@ struct DiffTensorView
+     [BackwardDerivative(__load_backward)]
+     [ForwardDerivative(__load_forward)]
+     [NoDiffThis]
+-    T load(uint i) { return primal.load(i); }
++    T load(uint64_t i) { return primal.load(i); }
+ 
+     [BackwardDerivative(__load_backward)]
+     [ForwardDerivative(__load_forward)]
+     [NoDiffThis]
+     __generic<let N : int>
+-    T load(vector<uint, N> i) { return primal.load(i); }
++    T load(vector<uint64_t, N> i) { return primal.load(i); }
+ 
+-    DifferentialPair<T> __load_forward(uint x)
++    DifferentialPair<T> __load_forward(uint64_t x)
+     {
+         return diffPair(primal.load(x), reinterpret<T.Differential, T>(diff.load_forward<T>(x)));
+     }
+ 
+     [ForceInline]
+     __generic<let N : int>
+-    DifferentialPair<T> __load_forward(vector<uint, N> x)
++    DifferentialPair<T> __load_forward(vector<uint64_t, N> x)
+     {
+         return diffPair(primal.load(x), reinterpret<T.Differential, T>(diff.load_forward<T, N>(x)));
+     }
+ 
+     [ForceInline]
+-    void __load_backward(uint x, T.Differential dOut)
++    void __load_backward(uint64_t x, T.Differential dOut)
+     {
+         diff.load_backward<T>(x, reinterpret<T, T.Differential>(dOut));
+     }
+ 
+     [ForceInline]
+     __generic<let N : int>
+-    void __load_backward(vector<uint, N> x, T.Differential dOut)
++    void __load_backward(vector<uint64_t, N> x, T.Differential dOut)
+     {
+         diff.load_backward<T, N>(x, reinterpret<T, T.Differential>(dOut));
+     }
+@@ -1029,41 +1029,41 @@ struct DiffTensorView
+     [BackwardDerivative(__store_backward)]
+     [ForwardDerivative(__store_forward)]
+     [NoDiffThis]
+-    void store(uint x, T val) { primal.store(x, val); }
++    void store(uint64_t x, T val) { primal.store(x, val); }
+ 
+     [BackwardDerivative(__store_backward)]
+     [ForwardDerivative(__store_forward)]
+     [NoDiffThis]
+     __generic<let N : int>
+-    void store(vector<uint, N> x, T val) { primal.store(x, val); }
++    void store(vector<uint64_t, N> x, T val) { primal.store(x, val); }
+ 
+-    void __store_forward(uint x, DifferentialPair<T> dpval)
++    void __store_forward(uint64_t x, DifferentialPair<T> dpval)
+     {
+         primal.store(x, dpval.p);
+         diff.store_forward<T>(x, reinterpret<T, T.Differential>(dpval.d));
+     }
+ 
+     __generic<let N : int>
+-    void __store_forward(vector<uint, N> x, DifferentialPair<T> dpval)
++    void __store_forward(vector<uint64_t, N> x, DifferentialPair<T> dpval)
+     {
+         primal.store(x, dpval.p);
+         diff.store_forward<T, N>(x, reinterpret<T, T.Differential>(dpval.d));
+     }
+ 
+     [ForceInline]
+-    void __store_backward(uint x, inout DifferentialPair<T> dpval)
++    void __store_backward(uint64_t x, inout DifferentialPair<T> dpval)
+     {
+         dpval = diffPair(dpval.p, reinterpret<T.Differential, T>(diff.store_backward<T>(x)));
+     }
+ 
+     [ForceInline]
+     __generic<let N : int>
+-    void __store_backward(vector<uint, N> x, inout DifferentialPair<T> dpval)
++    void __store_backward(vector<uint64_t, N> x, inout DifferentialPair<T> dpval)
+     {
+         dpval = diffPair(dpval.p, reinterpret<T.Differential, T>(diff.store_backward<T, N>(x)));
+     }
+ 
+-    __subscript(uint index)->T
++    __subscript(uint64_t index)->T
+     {
+         [__unsafeForceInlineEarly] [Differentiable] [__NoSideEffect] get { return load(index); }
+         [__unsafeForceInlineEarly] [Differentiable] [nonmutating] set { store(index, newValue); }
+@@ -1073,7 +1073,7 @@ struct DiffTensorView
+         ref;
+     }
+ 
+-    __subscript(uint2 index)->T
++    __subscript(vector<uint64_t, 2> index)->T
+     {
+         [__unsafeForceInlineEarly] [Differentiable] [__NoSideEffect] get { return load(index); }
+         [__unsafeForceInlineEarly] [Differentiable] [nonmutating] set { store(index, newValue); }
+@@ -1083,17 +1083,17 @@ struct DiffTensorView
+         ref;
+     }
+ 
+-    __subscript(uint x, uint y)->T
++    __subscript(uint64_t x, uint64_t y)->T
+     {
+-        [__unsafeForceInlineEarly] [Differentiable] [__NoSideEffect] get { return load(uint2(x, y)); }
+-        [__unsafeForceInlineEarly] [Differentiable] [nonmutating] set { store(uint2(x, y), newValue); }
++        [__unsafeForceInlineEarly] [Differentiable] [__NoSideEffect] get { return load(vector<uint64_t, 2>(x, y)); }
++        [__unsafeForceInlineEarly] [Differentiable] [nonmutating] set { store(vector<uint64_t, 2>(x, y), newValue); }
+ 
+         [__NoSideEffect]
+         [nonmutating]
+         ref;
+     }
+ 
+-    __subscript(uint3 index)->T
++    __subscript(vector<uint64_t, 3> index)->T
+     {
+         [__unsafeForceInlineEarly] [Differentiable] [__NoSideEffect] get { return load(index); }
+         [__unsafeForceInlineEarly] [Differentiable] [nonmutating] set { store(index, newValue); }
+@@ -1103,17 +1103,17 @@ struct DiffTensorView
+         ref;
+     }
+ 
+-    __subscript(uint x, uint y, uint z)->T
++    __subscript(uint64_t x, uint64_t y, uint64_t z)->T
+     {
+-        [__unsafeForceInlineEarly] [Differentiable] [__NoSideEffect] get { return load(uint3(x, y, z)); }
+-        [__unsafeForceInlineEarly] [Differentiable] [nonmutating] set { store(uint3(x, y, z), newValue); }
++        [__unsafeForceInlineEarly] [Differentiable] [__NoSideEffect] get { return load(vector<uint64_t, 3>(x, y, z)); }
++        [__unsafeForceInlineEarly] [Differentiable] [nonmutating] set { store(vector<uint64_t, 3>(x, y, z), newValue); }
+ 
+         [__NoSideEffect]
+         [nonmutating]
+         ref;
+     }
+ 
+-    __subscript(uint4 index)->T
++    __subscript(vector<uint64_t, 4> index)->T
+     {
+         [__unsafeForceInlineEarly] [Differentiable] [__NoSideEffect] get { return load(index); }
+         [__unsafeForceInlineEarly] [Differentiable] [nonmutating] set { store(index, newValue); }
+@@ -1123,10 +1123,10 @@ struct DiffTensorView
+         ref;
+     }
+ 
+-    __subscript(uint x, uint y, uint z, uint w)->T
++    __subscript(uint64_t x, uint64_t y, uint64_t z, uint64_t w)->T
+     {
+-        [__unsafeForceInlineEarly] [Differentiable] [__NoSideEffect] get { return load(uint4(x, y, z, w)); }
+-        [__unsafeForceInlineEarly] [Differentiable] [nonmutating] set { store(uint4(x, y, z, w), newValue); }
++        [__unsafeForceInlineEarly] [Differentiable] [__NoSideEffect] get { return load(vector<uint64_t, 4>(x, y, z, w)); }
++        [__unsafeForceInlineEarly] [Differentiable] [nonmutating] set { store(vector<uint64_t, 4>(x, y, z, w), newValue); }
+ 
+         [__NoSideEffect]
+         [nonmutating]
+@@ -1140,34 +1140,34 @@ struct DiffTensorView
+     [BackwardDerivative(__loadOnce_backward)]
+     [ForwardDerivative(__loadOnce_forward)]
+     [NoDiffThis]
+-    T loadOnce(uint i) { return primal.load(i); }
++    T loadOnce(uint64_t i) { return primal.load(i); }
+ 
+     [BackwardDerivative(__loadOnce_backward)]
+     [ForwardDerivative(__loadOnce_forward)]
+     [NoDiffThis]
+     __generic<let N : int>
+-    T loadOnce(vector<uint, N> i) { return primal.load(i); }
++    T loadOnce(vector<uint64_t, N> i) { return primal.load(i); }
+ 
+-    DifferentialPair<T> __loadOnce_forward(uint x)
++    DifferentialPair<T> __loadOnce_forward(uint64_t x)
+     {
+         return diffPair(primal.load(x), reinterpret<T.Differential, T>(diff.loadOnce_forward<T>(x)));
+     }
+ 
+     __generic<let N : int>
+-    DifferentialPair<T> __loadOnce_forward(vector<uint, N> x)
++    DifferentialPair<T> __loadOnce_forward(vector<uint64_t, N> x)
+     {
+         return diffPair(primal.load(x), reinterpret<T.Differential, T>(diff.loadOnce_forward<T, N>(x)));
+     }
+ 
+     [ForceInline]
+-    void __loadOnce_backward(uint x, T.Differential dOut)
++    void __loadOnce_backward(uint64_t x, T.Differential dOut)
+     {
+         diff.loadOnce_backward<T>(x, reinterpret<T, T.Differential>(dOut));
+     }
+ 
+     [ForceInline]
+     __generic<let N : int>
+-    void __loadOnce_backward(vector<uint, N> x, T.Differential dOut)
++    void __loadOnce_backward(vector<uint64_t, N> x, T.Differential dOut)
+     {
+         diff.loadOnce_backward<T, N>(x, reinterpret<T, T.Differential>(dOut));
+     }
+@@ -1175,36 +1175,36 @@ struct DiffTensorView
+     [BackwardDerivative(__storeOnce_backward)]
+     [ForwardDerivative(__storeOnce_forward)]
+     [NoDiffThis]
+-    void storeOnce(uint x, T val) { primal.store(x, val); }
++    void storeOnce(uint64_t x, T val) { primal.store(x, val); }
+ 
+     [BackwardDerivative(__storeOnce_backward)]
+     [ForwardDerivative(__storeOnce_forward)]
+     [NoDiffThis]
+     __generic<let N : int>
+-    void storeOnce(vector<uint, N> x, T val) { primal.store(x, val); }
++    void storeOnce(vector<uint64_t, N> x, T val) { primal.store(x, val); }
+ 
+-    void __storeOnce_forward(uint x, DifferentialPair<T> dpval)
++    void __storeOnce_forward(uint64_t x, DifferentialPair<T> dpval)
+     {
+         primal.store(x, dpval.p);
+         diff.storeOnce_forward<T>(x, reinterpret<T, T.Differential>(dpval.d));
+     }
+ 
+     __generic<let N : int>
+-    void __storeOnce_forward(vector<uint, N> x, DifferentialPair<T> dpval)
++    void __storeOnce_forward(vector<uint64_t, N> x, DifferentialPair<T> dpval)
+     {
+         primal.store(x, dpval.p);
+         diff.storeOnce_forward<T, N>(x, reinterpret<T, T.Differential>(dpval.d));
+     }
+ 
+     [ForceInline]
+-    void __storeOnce_backward(uint x, inout DifferentialPair<T> dpval)
++    void __storeOnce_backward(uint64_t x, inout DifferentialPair<T> dpval)
+     {
+         dpval = diffPair(dpval.p, reinterpret<T.Differential, T>(diff.storeOnce_backward<T>(x)));
+     }
+ 
+     [ForceInline]
+     __generic<let N : int>
+-    void __storeOnce_backward(vector<uint, N> x, inout DifferentialPair<T> dpval)
++    void __storeOnce_backward(vector<uint64_t, N> x, inout DifferentialPair<T> dpval)
+     {
+         dpval = diffPair(dpval.p, reinterpret<T.Differential, T>(diff.storeOnce_backward<T, N>(x)));
+     }
+diff --git a/source/slang/slang-emit-torch.cpp b/source/slang/slang-emit-torch.cpp
+index 5524e60..dbe7022 100644
+--- a/source/slang/slang-emit-torch.cpp
++++ b/source/slang/slang-emit-torch.cpp
+@@ -195,6 +195,11 @@ SlangResult TorchCppSourceEmitter::calcTypeName(
+ {
+     switch (type->getOp())
+     {
++    // CUDA emits UInt64 as ulonglong (unsigned long long). Using the
++    // platform uint64_t here gives a different C++ kernel symbol on LP64.
++    case kIROp_UInt64Type:
++        out << "unsigned long long";
++        return SLANG_OK;
+     default:
+         return Super::calcTypeName(type, target, out);
+     case kIROp_TensorViewType:
+diff --git a/source/slang/slang-type-layout.cpp b/source/slang/slang-type-layout.cpp
+index 96044ee..e09980e 100644
+--- a/source/slang/slang-type-layout.cpp
++++ b/source/slang/slang-type-layout.cpp
+@@ -5419,10 +5419,11 @@ static TypeLayoutResult _createTypeLayout(TypeLayoutContext& context, Type* type
+     else if (as<TensorViewType>(type))
+     {
+         // TensorView<T> is a __magic_type whose layout is defined in the CUDA prelude
+-        // (slang-cuda-prelude.h) as: uint8_t* data (8) + uint32_t strides[5] (20) +
+-        // uint32_t sizes[5] (20) + uint32_t dimensionCount (4) + padding (4) = 56 bytes.
++        // (slang-cuda-prelude.h) and the Torch host mirror as:
++        // uint8_t* data (8) + uint64_t strides[5] (40) + uint64_t sizes[5] (40) +
++        // uint32_t dimensionCount (4) + tail padding (4) = 96 bytes, alignment 8.
+         return createSimpleTypeLayout(
+-            SimpleLayoutInfo(LayoutResourceKind::Uniform, 56, 8),
++            SimpleLayoutInfo(LayoutResourceKind::Uniform, 96, 8),
+             type,
+             rules);
+     }

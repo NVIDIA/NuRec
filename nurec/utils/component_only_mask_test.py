@@ -167,6 +167,41 @@ class TestBuildMaskSpec(unittest.TestCase):
             build_mask_spec(config, _model_layers(), class_map)
         self.assertIn("sky", str(cm.exception))
 
+    def test_lidar_depth_twins_own_no_camera_region(self) -> None:
+        layers = {
+            **_model_layers(),
+            "background_depth": SimpleNamespace(class_labels=None, tracks=None, depth_twin_of="background"),
+            "dynamic_rigids_depth": SimpleNamespace(class_labels=None, tracks=object(), depth_twin_of="dynamic_rigids"),
+        }
+        config = ComponentOnlyConfig(
+            enabled=True,
+            layers={
+                "background": ComponentOnlyLayerConfig(state=ComponentState.frozen),
+                "background_depth": ComponentOnlyLayerConfig(state=ComponentState.frozen),
+                "dynamic_rigids": ComponentOnlyLayerConfig(),
+                "dynamic_rigids_depth": ComponentOnlyLayerConfig(),
+            },
+        )
+        spec = build_mask_spec(config, layers, CLASS_MAP)
+        assert spec is not None
+        self.assertEqual(set(spec.supervised_layers), {"dynamic_rigids"})
+        self.assertEqual(set(spec.carved_layers), {"road", "traffic_light"})
+        self.assertTrue(spec.include_residual)
+
+    def test_background_far_is_part_of_the_residual(self) -> None:
+        # Visited first: as an unlisted layer it would be carved and need a mask recipe it does not have.
+        layers = {
+            "background_far": SimpleNamespace(class_labels=None, tracks=None, extends_background=True),
+            **_model_layers(),
+        }
+        frozen = ComponentOnlyLayerConfig(state=ComponentState.frozen)
+        config = ComponentOnlyConfig(enabled=True, layers={"background": frozen, "background_far": frozen})
+        spec = build_mask_spec(config, layers, CLASS_MAP)
+        assert spec is not None
+        self.assertNotIn("background_far", spec.supervised_layers)
+        self.assertNotIn("background_far", spec.carved_layers)
+        self.assertTrue(spec.include_residual)
+
     def test_background_state_sugar_sets_residual(self) -> None:
         config = ComponentOnlyConfig(
             enabled=True,

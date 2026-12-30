@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "description": "Source provenance for the copied PPISP math and its preserved upstream license. Hashes are SHA256 of exact file bytes.",
+  "repository": "https://github.com/nv-tlabs/ppisp",
+  "commit": "e963ed1549bae89f4c653f6cc08d62effee36eb1",
+  "version": "1.2.0",
+  "files": [
+    {
+      "path": "ppisp_math.cuh",
+      "upstream_path": "ppisp/src/ppisp_math.cuh",
+      "upstream_url": "https://raw.githubusercontent.com/nv-tlabs/ppisp/e963ed1549bae89f4c653f6cc08d62effee36eb1/ppisp/src/ppisp_math.cuh",
+      "upstream_sha256": "e7da35ced4cab71ae4381995ad644e820c2c61499e918c461ff71d123d5e0bf1",
+      "vendored_sha256": "1ab62be054bafd62609c0b30a7660e1ed7444fbe466f05f95616c114492e2bfb",
+      "transformation": "Whitespace-only formatting; all non-whitespace bytes are identical."
+    },
+    {
+      "path": "LICENSE",
+      "upstream_path": "LICENSE",
+      "upstream_url": "https://raw.githubusercontent.com/nv-tlabs/ppisp/e963ed1549bae89f4c653f6cc08d62effee36eb1/LICENSE",
+      "upstream_sha256": "595bbb9155ab35e0ff891f89c022eec23782cbaed84dc68297afa06df2d7bd4a",
+      "vendored_sha256": "595bbb9155ab35e0ff891f89c022eec23782cbaed84dc68297afa06df2d7bd4a",
+      "transformation": "Unmodified upstream bytes."
+    }
+  ]
+}

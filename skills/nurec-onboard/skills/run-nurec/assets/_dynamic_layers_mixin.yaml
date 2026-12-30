@@ -1,0 +1,51 @@
+# @package _global_
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Mixin for the dynamic_rigids and dynamic_deformables layers, authored by
+# run-nurec for a shard with dynamic cuboids. Write it, filled, to
+# <nurec_output_dir>/_dynamic_layers_mixin.yaml next to the filled app config.
+# On the static base, neither write it nor list it: its blocks configure
+# layers the static base does not build, and composition fails.
+
+defaults:
+  # 10 Hz interpolated-table pedestrian model and its actor-local MCMC policy.
+  # The model block overrides visible_track_split, so that block must precede
+  # it. The policy is named for the LiDAR-free recipe it comes from, but sets
+  # only per-layer MCMC rules, nothing LiDAR-specific. It also covers
+  # vehicle-light layers the AV base configs don't build; MCMC skips layers
+  # that are absent.
+  - /apps/prod/Hyperion-8.1/options/visible_track_split: disabled
+  - /apps/prod/Hyperion-8.1/options/dynamic_deformables_model: interpolated_table_10hz
+  - /apps/prod/Hyperion-8.1/options/mcmc_layer_policy: lidarfree_vehicle_lights_interpolated_deformables
+
+# Pin label_classes to the shard's class_id vocabulary. The bundled lists in
+# configs/model/gaussians/composite/dynamic_gaussians.yaml mix a few source
+# vocabularies ('Car', 'automobile', 'Pedestrian', ...) and match class IDs
+# case-sensitively; NuRec silently drops cuboids whose class is in neither
+# list. Each value replaces its layer's bundled list, so paste that list
+# verbatim, then append the shard's additions.
+#
+# Add each class ID to one layer only, as the bundled split does; a class on
+# both is reconstructed by both. Rigid objects (cars, trucks, buses, trailers,
+# trams) go to dynamic_rigids; people, animals, two-wheelers with or without
+# riders, and personal mobility devices go to dynamic_deformables. When
+# unsure, use the layer of the class's closest bundled counterpart.
+#
+# Drop this whole model block, its `model:` key included, only when every
+# observed class_id is already in the bundled defaults; a bare `model:` key
+# replaces the entire inherited model config with null.
+#
+# Unlike the <...> placeholders elsewhere, these interpolate a missing key, so
+# an unfilled one fails at composition. A <...> string would be a valid class
+# ID that matches no cuboid, and the layer would silently reconstruct nothing.
+model:
+  layers:
+    dynamic_rigids:
+      tracks:
+        # FILL IN: the bundled dynamic_rigids list verbatim, then the shard's rigid class IDs
+        label_classes: ${FILL_IN_rigid_label_classes}
+    dynamic_deformables:
+      tracks:
+        # FILL IN: the bundled dynamic_deformables list verbatim, then the shard's deformable class IDs
+        label_classes: ${FILL_IN_deformable_label_classes}

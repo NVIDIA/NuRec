@@ -74,11 +74,8 @@ class TrainerConfig(BaseConfigSchema):
     # If false, the learning rates specified in the config are used unmodified.
     relative_lr: bool = Field(
         default=True,
-        description="If true, the effective learning rates depend on the world_size. "
-        "The learning rates defined in the config considers world_size==1 (one GPU), "
-        "and is internally scaled so that the resulting model, when trained with world_size>1, "
-        "is similar to the one that would have been obtained when world_size==1. "
-        "If false, the learning rates specified in the config are used unmodified.",
+        description="If true, learning rates scale with world_size * views_per_step and batch_size_scaling_factor. "
+        "If false, learning rates stay unchanged. Adam betas scale in both cases.",
     )
 
     # If true, the effective training schedule is dependent on the world_size.
@@ -88,10 +85,8 @@ class TrainerConfig(BaseConfigSchema):
     # If false, the training schedule is not modified.
     relative_schedule: bool = Field(
         default=True,
-        description="If true, the effective training schedule is dependent on the world_size. "
-        "The training schedule defined in the config considers world_size==1, and is internally "
-        "scaled to compensate from the fact that pytorch lightning divides the number of steps "
-        "per epoch by the world_size. If false, the training schedule is not modified.",
+        description="If true, step thresholds scale with world_size * views_per_step and training_step_scaling_factor. "
+        "If false, step thresholds stay unchanged. Exponential decay gamma scales in both cases.",
     )
 
     # If true, the number of workers created depends on the world_size.
@@ -109,16 +104,29 @@ class TrainerConfig(BaseConfigSchema):
         "subprocesses is multiplied by world_size.",
     )
 
-    # This is a scaling factor that is useful for tuning the effective batch size for distributed training.
+    # Additional factor for world_size * views_per_step in learning-rate and Adam-beta adjustments.
     batch_size_scaling_factor: float = Field(
         default=1.0,
-        description="This is a scaling factor that is useful for tuning the effective batch size for distributed training.",
+        description="Additional factor for world_size * views_per_step in learning-rate and Adam-beta adjustments.",
     )
 
-    # This is a scaling factor that is useful for tuning the effective number of training steps for distributed training.
+    gradient_accumulation_steps: int = Field(
+        default=1,
+        ge=1,
+        description="Number of random training samples whose gradients are averaged per optimizer step.",
+    )
+
+    # Additional factor for world_size * views_per_step in step-threshold and exponential-decay adjustments.
     training_step_scaling_factor: float = Field(
         default=1.0,
-        description="This is a scaling factor that is useful for tuning the effective number of training steps for distributed training.",
+        description="Additional factor for world_size * views_per_step in step-threshold and exponential-decay adjustments.",
+    )
+
+    views_per_step: float = Field(
+        default=1.0,
+        ge=1.0,
+        allow_inf_nan=False,
+        description="Mean camera views per optimizer step on one rank. Training computes this value from the snapshot plan before saving the configuration.",
     )
 
     max_epochs: int

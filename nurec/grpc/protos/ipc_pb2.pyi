@@ -15,25 +15,35 @@ class IpcCompletionMode(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     COMPLETION_ON_RETURN: _ClassVar[IpcCompletionMode]
     EVENT_ORDERED: _ClassVar[IpcCompletionMode]
 
+class IpcFitPolicy(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    FIT_EXACT: _ClassVar[IpcFitPolicy]
+    FIT_WITHIN: _ClassVar[IpcFitPolicy]
+
 COMPLETION_ON_RETURN: IpcCompletionMode
 EVENT_ORDERED: IpcCompletionMode
+FIT_EXACT: IpcFitPolicy
+FIT_WITHIN: IpcFitPolicy
 
 class OpenIpcSessionRequest(_message.Message):
-    __slots__ = ("requested_width", "requested_height", "requested_buffer_count", "completion_mode")
+    __slots__ = ("requested_width", "requested_height", "requested_buffer_count", "completion_mode", "fit_policy")
     REQUESTED_WIDTH_FIELD_NUMBER: _ClassVar[int]
     REQUESTED_HEIGHT_FIELD_NUMBER: _ClassVar[int]
     REQUESTED_BUFFER_COUNT_FIELD_NUMBER: _ClassVar[int]
     COMPLETION_MODE_FIELD_NUMBER: _ClassVar[int]
+    FIT_POLICY_FIELD_NUMBER: _ClassVar[int]
     requested_width: int
     requested_height: int
     requested_buffer_count: int
     completion_mode: IpcCompletionMode
+    fit_policy: IpcFitPolicy
     def __init__(
         self,
         requested_width: _Optional[int] = ...,
         requested_height: _Optional[int] = ...,
         requested_buffer_count: _Optional[int] = ...,
         completion_mode: _Optional[_Union[IpcCompletionMode, str]] = ...,
+        fit_policy: _Optional[_Union[IpcFitPolicy, str]] = ...,
     ) -> None: ...
 
 class OpenIpcSessionResponse(_message.Message):
@@ -48,6 +58,7 @@ class OpenIpcSessionResponse(_message.Message):
         "cuda_ipc_ready_event_handles",
         "linux_boot_id",
         "cuda_runtime_version",
+        "fit_policy",
     )
     SESSION_ID_FIELD_NUMBER: _ClassVar[int]
     CUDA_IPC_MEM_HANDLES_FIELD_NUMBER: _ClassVar[int]
@@ -59,6 +70,7 @@ class OpenIpcSessionResponse(_message.Message):
     CUDA_IPC_READY_EVENT_HANDLES_FIELD_NUMBER: _ClassVar[int]
     LINUX_BOOT_ID_FIELD_NUMBER: _ClassVar[int]
     CUDA_RUNTIME_VERSION_FIELD_NUMBER: _ClassVar[int]
+    FIT_POLICY_FIELD_NUMBER: _ClassVar[int]
     session_id: str
     cuda_ipc_mem_handles: _containers.RepeatedScalarFieldContainer[bytes]
     buffer_size: int
@@ -69,6 +81,7 @@ class OpenIpcSessionResponse(_message.Message):
     cuda_ipc_ready_event_handles: _containers.RepeatedScalarFieldContainer[bytes]
     linux_boot_id: str
     cuda_runtime_version: int
+    fit_policy: IpcFitPolicy
     def __init__(
         self,
         session_id: _Optional[str] = ...,
@@ -81,6 +94,7 @@ class OpenIpcSessionResponse(_message.Message):
         cuda_ipc_ready_event_handles: _Optional[_Iterable[bytes]] = ...,
         linux_boot_id: _Optional[str] = ...,
         cuda_runtime_version: _Optional[int] = ...,
+        fit_policy: _Optional[_Union[IpcFitPolicy, str]] = ...,
     ) -> None: ...
 
 class CloseIpcSessionRequest(_message.Message):

@@ -39,8 +39,6 @@ from nurec.libs.sensors.kernels.cameras import (
     ReferencePolynomial,
     ShutterType,
     camera_rays_to_image_points,
-    camera_rays_to_world_rays_batch,
-    generate_image_points,
     image_points_to_camera_rays,
     image_points_to_world_rays_shutter_pose,
     image_points_to_world_rays_static_pose,
@@ -795,28 +793,6 @@ def create_dynamic_pose(
 # ============================================================================
 # Test Classes
 # ============================================================================
-
-
-class TestGenerateImagePoints(unittest.TestCase):
-    """Test generate image points."""
-
-    def test_generate_image_points(self):
-        """Test generate image points."""
-        RESOLUTION = (533, 300)
-
-        # Reference implementation
-        def generate_image_points_reference(resolution: tuple[int, int], device: torch.device) -> torch.Tensor:
-            w, h = resolution
-            sensor_pixels_x, sensor_pixels_y = torch.meshgrid(
-                torch.arange(w, dtype=torch.int16, device=device),
-                torch.arange(h, dtype=torch.int16, device=device),
-                indexing="xy",
-            )
-            return torch.stack([sensor_pixels_x.flatten(), sensor_pixels_y.flatten()], dim=1).float() + 0.5
-
-        image_points_gt = generate_image_points_reference(RESOLUTION, device=device)
-        image_points_from_kernel = generate_image_points(RESOLUTION, device=device)
-        torch.testing.assert_close(image_points_from_kernel, image_points_gt)
 
 
 class TestCudaAvailable(unittest.TestCase):
@@ -2184,47 +2160,6 @@ class TestCameraProjection(unittest.TestCase):
         directions = world_rays[:, 3:6]
         norms = directions.norm(dim=-1)
         self.assertTrue(torch.allclose(norms, torch.ones_like(norms), atol=ATOL))
-
-    def test_camera_rays_to_world_rays_batch(self):
-        camera_rays = torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], device=device)
-        translations = torch.tensor([[1.0, 2.0, 3.0], [-1.0, 0.0, 2.0]], device=device)
-        root_half = math.sqrt(0.5)
-        rotations = torch.tensor(
-            [[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, root_half, root_half]],
-            device=device,
-        )
-
-        world_rays = camera_rays_to_world_rays_batch(camera_rays, translations, rotations)
-
-        expected = torch.tensor(
-            [
-                [[1.0, 2.0, 3.0, 1.0, 0.0, 0.0], [1.0, 2.0, 3.0, 0.0, 1.0, 0.0]],
-                [[-1.0, 0.0, 2.0, 0.0, 1.0, 0.0], [-1.0, 0.0, 2.0, -1.0, 0.0, 0.0]],
-            ],
-            device=device,
-        )
-        torch.testing.assert_close(world_rays, expected, atol=ATOL, rtol=0)
-
-    def test_camera_rays_to_world_rays_batch_random(self):
-        batch, ray_count = 8, 1009
-        generator = torch.Generator(device=device).manual_seed(0)
-        camera_rays = torch.randn((ray_count, 3), device=device, generator=generator)
-        translations = torch.randn((batch, 3), device=device, generator=generator)
-        rotations = torch.nn.functional.normalize(torch.randn((batch, 4), device=device, generator=generator), dim=-1)
-
-        world_rays = camera_rays_to_world_rays_batch(camera_rays, translations, rotations)
-
-        directions = camera_rays.unsqueeze(0).expand(batch, -1, -1)
-        quaternion_xyz = rotations[:, None, :3].expand(-1, ray_count, -1)
-        cross = 2 * torch.cross(quaternion_xyz, directions, dim=-1)
-        rotated = directions + rotations[:, None, 3:] * cross + torch.cross(quaternion_xyz, cross, dim=-1)
-        expected = torch.cat((translations[:, None].expand(-1, ray_count, -1), rotated), dim=-1)
-        torch.testing.assert_close(world_rays, expected, atol=1e-5, rtol=1e-5)
-
-        noncontiguous = torch.randn((ray_count, 6), device=device)[:, ::2]
-        self.assertFalse(noncontiguous.is_contiguous())
-        with self.assertRaisesRegex(ValueError, "contiguous"):
-            camera_rays_to_world_rays_batch(noncontiguous, translations, rotations)
 
     def test_image_points_to_world_rays_shutter_pose(self):
         """Test back-projection to world rays with rolling shutter."""

@@ -8,6 +8,13 @@
 
 name: 3dgut-gsplat
 
+# Along-ray distance, independently configurable for camera and LiDAR.
+# LiDAR auto preserves accumulated for structured and expected for unstructured.
+# expected: sum(w*t) / sum(w); accumulated: sum(w*t), without opacity normalization.
+# Changes distance outputs and their losses/metrics, not RGB or extra signals.
+distance_mode_camera: accumulated
+distance_mode_lidar: auto
+
 # Conservative camera sizing per device/mode:
 #   3*pinhole + 2*fisheye + FTheta + transformed-K variants.
 # Conservative LiDAR geometry sizing per device/mode: 3*distinct geometries.
@@ -48,6 +55,19 @@ prepare_before_render: false
 # - mixed_batch:    serial fwd, parallel bwd (default)
 # - parallel_batch: fully parallel fwd+bwd
 renderer_config: parallel_batch
+
+# Optional thin-volume approximation to 2D surface Gaussians. The local z
+# scale (rotated into the surface normal by the quaternion) is capped relative
+# to the smaller local x/y scale in the learned parameters. Keep a positive
+# floor because Eval3D rejects near-zero scales when forming its precision
+# matrix. Rendering consumes these scales directly without another clamp.
+thin_3dgut:
+  enabled: false
+  # Project learned log-scales (including frozen layers) at training
+  # boundaries and on serialization. Clear Adam moments for clipped z entries.
+  layer_names: null  # null: all Gaussian layers; []: none; otherwise exact layer names.
+  thickness_ratio: 0.01
+  min_thickness: 1.0e-6
 
 # 3DGUT projection parameters
 projection:

@@ -25,6 +25,7 @@ cleanly).
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import subprocess
@@ -44,6 +45,8 @@ from ncore.data.v4 import (
     SequenceComponentGroupsReader,
 )
 
+import ncore_example
+
 from ncore_example.converter import (
     ExampleConverter,
     ExampleConverterConfig,
@@ -59,7 +62,7 @@ NCORE_EXAMPLE_CONVERT_BIN_RLOCATION = os.environ.get("NCORE_EXAMPLE_CONVERT_BIN_
 NCORE_EXAMPLE_PROBE_BIN_RLOCATION = os.environ.get("NCORE_EXAMPLE_PROBE_BIN_RLOCATION")
 
 
-def _run_example_converter(base_dir: str | Path) -> tuple[Path, Path]:
+def _run_example_converter(base_dir: str | Path, *, zarr_format: int = 2) -> tuple[Path, Path]:
     """Run ExampleConverter into ``base_dir`` and return ``(sequence_dir, sequence_meta_path)``.
 
     Creates ``root/`` and ``out/`` subdirectories under ``base_dir``, writes a
@@ -68,6 +71,7 @@ def _run_example_converter(base_dir: str | Path) -> tuple[Path, Path]:
 
     Args:
         base_dir: Parent directory for the converter's ``root/`` and ``out/`` trees.
+        zarr_format: On-disk zarr format of the written component stores.
 
     Returns:
         Tuple of ``(sequence_dir, sequence_meta_path)`` where ``sequence_dir`` is
@@ -93,6 +97,7 @@ def _run_example_converter(base_dir: str | Path) -> tuple[Path, Path]:
         verbose=False,
         debug=False,
         debug_port=5678,
+        zarr_format=zarr_format,
     )
     ExampleConverter.from_config(config).convert(config)
     seq_dir = output_dir / SEQUENCE_ID
@@ -270,6 +275,51 @@ class NcoreExampleShardTest(unittest.TestCase):
         for cam_id, cam_reader in camera_readers.items():
             n_frames = cam_reader.frames_timestamps_us.shape[0]
             self.assertGreaterEqual(n_frames, 2, f"{cam_id}: expected >= 2 frames, got {n_frames}")
+
+    def test_default_stores_use_zarr_format_2(self) -> None:
+        """The default output keeps zarr format 2 so pre-NCore-20 readers can open it."""
+        seq_dir, _ = self._run_converter()
+        self.assertTrue(any(seq_dir.rglob(".zgroup")), f"no zarr format 2 group under {seq_dir}")
+        self.assertFalse(any(seq_dir.rglob("zarr.json")), f"unexpected zarr format 3 metadata under {seq_dir}")
+
+    def test_zarr_format_3_round_trips(self) -> None:
+        """``zarr_format=3`` writes format 3 stores that the NCore reader opens."""
+        seq_dir, sequence_meta_path = _run_example_converter(self._tmpdir.name, zarr_format=3)
+        self.assertTrue(any(seq_dir.rglob("zarr.json")), f"no zarr format 3 metadata under {seq_dir}")
+
+        reader = SequenceComponentGroupsReader([sequence_meta_path])
+        lidar_readers = reader.open_component_readers(LidarSensorComponent.Reader)
+        self.assertIn("lidar_top", lidar_readers)
+        lidar_reader = lidar_readers["lidar_top"]
+        frame_end_ts = int(lidar_reader.frames_timestamps_us[0, 1])
+        direction = lidar_reader.get_frame_ray_bundle_data(frame_end_ts, "direction")
+        np.testing.assert_allclose(np.linalg.norm(direction, axis=1), 1.0, atol=1e-3)
+
+        camera_readers = reader.open_component_readers(CameraSensorComponent.Reader)
+        self.assertIn("pinhole_camera", camera_readers)
+
+
+class NcoreExamplePublicApiTest(unittest.TestCase):
+    """Keep the skeleton on NCore's public API so converters built from it survive upgrades."""
+
+    def test_skeleton_does_not_import_ncore_impl(self) -> None:
+        """No module in ``ncore_example`` imports from the internal ``ncore.impl`` namespace."""
+        package_dir = Path(ncore_example.__file__).parent
+        offenders = []
+        for source in sorted(package_dir.glob("*.py")):
+            for node in ast.walk(ast.parse(source.read_text(), filename=str(source))):
+                if isinstance(node, ast.ImportFrom):
+                    modules = [node.module or ""]
+                elif isinstance(node, ast.Import):
+                    modules = [alias.name for alias in node.names]
+                else:
+                    continue
+                offenders += [
+                    f"{source.name}:{node.lineno} {module}"
+                    for module in modules
+                    if module == "ncore.impl" or module.startswith("ncore.impl.")
+                ]
+        self.assertEqual(offenders, [], "use ncore.data, ncore.data.v4, ncore.geometry, or ncore.sensors instead")
 
 
 @unittest.skipUnless(NCORE_VALIDATE_BIN, "NCORE_VALIDATE_BIN not set; skipping validator-binary tests")

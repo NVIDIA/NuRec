@@ -1,11 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import itertools
 import random
 import types
 import unittest
 
 from collections import defaultdict
+from fractions import Fraction
+from typing import Any, cast
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -26,9 +29,17 @@ from nurec.config import ValidPixelsFrameMaskConfig, ValidPixelsSceneFlowConfig,
 from nurec.config.dataset import CuboidTracksConfig
 from nurec.datasets.tracks import CuboidTracks, TrackFlags
 from nurec.datasets.utils import (
+    _INSIDE_TRACKS_CELL_M,
+    _INSIDE_TRACKS_MAX_PAIRS,
+    _INSIDE_TRACKS_MAX_ROWS,
     BBox3Provider,
     PackedMask,
+    _bbox_frames,
+    _fma_float32,
+    _points_inside_any_bbox,
+    _points_to_box_frame,
     _transform_cuboid_observations_native,
+    compute_camera_frustum_corners,
     compute_camera_visible_intervals_cuboid_tracks,
     compute_cameras_valid_pixels_frame_mask,
     compute_cuboid_tracks,
@@ -38,11 +49,14 @@ from nurec.datasets.utils import (
     compute_valid_pixels_ego,
     compute_valid_pixels_sceneflow,
     compute_valid_pixels_trafficlight,
+    compute_visible_time_range_us,
     consolidate_cuboid_tracks,
     get_sampled_pixels,
 )
 from nurec.utils.batch import RectSubsampled, generate_grid_2d_indices
-from nurec.utils.types import HalfClosedInterval, PointCloud
+from nurec.utils.geometry import quat_to_so3_matrix, se3_matrix_to_se3
+from nurec.utils.tests import float32_matmul_precision
+from nurec.utils.types import AABB3D, CameraFrustum, FrameConversion, HalfClosedInterval, PointCloud
 
 
 def _pixel_grid(width: int, height: int) -> np.ndarray:
@@ -480,34 +494,27 @@ class TestComputeFunctions(unittest.TestCase):
 
         all_camera_ids = [self.camera_name]
 
-        camera_sensor = Mock()
-        camera_sensor.get_frame_timestamp_us = lambda frame_idx: 33333 * frame_idx
-
         lidar_sensor = Mock()
-        lidar_sensor.get_frames_timestamps_us = lambda: np.array(
-            [frame_idx * 100000 for frame_idx in range(self.num_frames)]
-        )
-        lidar_sensor.get_frame_timestamp = lambda frame_idx: 100000 * frame_idx
-
-        time_range_us = HalfClosedInterval(0, 100000)
+        lidar_sensor.get_frame_timestamp_us.side_effect = lambda frame_idx: 100000 * frame_idx
+        out_of_range_sensor = Mock()
 
         masks: dict[str, dict[int, PackedMask]] = defaultdict(dict)
 
         masks = compute_valid_lidarpoints_trafficlight_cameravisible(
             aux_loader,
-            lidar_sensors={self.lidar_name: lidar_sensor},
+            lidar_sensors={self.lidar_name: lidar_sensor, "outside": out_of_range_sensor},
             all_camera_ids=all_camera_ids,
-            time_range_us=time_range_us,
+            lidar_frame_ranges={self.lidar_name: range(1, 2), "outside": range(0)},
             sensor_trafficlight_class_ids={self.lidar_name: trafficlight_class_id},
             lidars_frame_valid_points_masks=masks,
             tqdm_disabled=False,
         )
 
-        assert len(masks[self.lidar_name]) == self.num_frames
-
-        for i in range(self.num_frames):
-            expected_result = np.logical_and(semantic_segmentation != trafficlight_class_id, visibility_mask)
-            np.testing.assert_array_equal(expected_result, masks[self.lidar_name][i].unpacked())
+        assert set(masks[self.lidar_name]) == {1}
+        assert not masks["outside"]
+        out_of_range_sensor.get_frame_timestamp_us.assert_not_called()
+        expected_result = np.logical_and(semantic_segmentation != trafficlight_class_id, visibility_mask)
+        np.testing.assert_array_equal(expected_result, masks[self.lidar_name][1].unpacked())
 
     def test_compute_points_outside_tracks(self):
         points = np.array(
@@ -555,6 +562,13 @@ class TestComputeFunctions(unittest.TestCase):
             np.testing.assert_array_equal(outside_mask.cpu().numpy(), np.array([False, False, True, True]))
             assert cuboid_T.shape == (1, 4, 4) or cuboid_T.shape == (4, 4)
             np.testing.assert_allclose(track_dim.cpu().numpy(), np.array([[2.0, 2.0, 2.0]], dtype=np.float32))
+
+        # Float64 points get the float32 test too, the first two reach it inside the box
+        with self.subTest("float64_points"):
+            outside_mask = compute_points_outside_tracks(
+                points.astype(np.float64), tracks_some_outside, [0.0, 0.0, 0.0]
+            )[0]
+            np.testing.assert_array_equal(outside_mask.cpu().numpy(), np.array([False, False, True, True]))
 
         # Padding increases box; with extent 3 (half-extent 1.5), x=2 remains outside and x=3 remains outside
         with self.subTest("some_outside_with_padding"):
@@ -605,10 +619,13 @@ class TestComputeFunctions(unittest.TestCase):
         time_range_us = HalfClosedInterval(0, 200000)
 
         def make_cuboid_tracks(
-            center_xyz: tuple[float, float, float], dims_lwh: tuple[float, float, float]
+            center_xyz: tuple[float, float, float],
+            dims_lwh: tuple[float, float, float],
+            euler_xyz_deg: tuple[float, float, float] = (0.0, 0.0, 0.0),
         ) -> CuboidTracks:
             # Two identical poses to satisfy Tracks.Factory requirement (>=2 poses per track)
             T = np.eye(4, dtype=np.float32)
+            T[:3, :3] = Rotation.from_euler("xyz", euler_xyz_deg, degrees=True).as_matrix()
             T[:3, 3] = np.array(center_xyz, dtype=np.float32)
             poses = np.stack([T, T], axis=0).astype(np.float32)
             timestamps = np.array([0, 100000], dtype=np.int64)
@@ -621,6 +638,17 @@ class TestComputeFunctions(unittest.TestCase):
                 cuboids_dims=[np.array(dims_lwh, dtype=np.float32)],
             )
 
+        with self.subTest("no_dynamic_tracks"):
+            mask = compute_point_cloud_inside_tracks_mask(
+                pc,
+                time_range_us=time_range_us,
+                cuboidtracks_dynamic=CuboidTracks.Factory.empty(),
+                track_padding_m=[0.0, 0.0, 0.0],
+            )
+            torch.testing.assert_close(
+                mask, torch.tensor([False, False, False, False], dtype=torch.bool, device="cuda")
+            )
+
         # Case 1: all points outside tracks => all False
         with self.subTest("all_outside"):
             cuboidtracks_dynamic = make_cuboid_tracks(center_xyz=(10.0, 0.0, 0.0), dims_lwh=(1.0, 1.0, 1.0))
@@ -629,8 +657,6 @@ class TestComputeFunctions(unittest.TestCase):
                 time_range_us=time_range_us,
                 cuboidtracks_dynamic=cuboidtracks_dynamic,
                 track_padding_m=[0.0, 0.0, 0.0],
-                batch_size=1,
-                tqdm_disabled=True,
             )
             torch.testing.assert_close(
                 mask, torch.tensor([False, False, False, False], dtype=torch.bool, device="cuda")
@@ -644,8 +670,6 @@ class TestComputeFunctions(unittest.TestCase):
                 time_range_us=time_range_us,
                 cuboidtracks_dynamic=cuboidtracks_dynamic,
                 track_padding_m=[0.0, 0.0, 0.0],
-                batch_size=1,
-                tqdm_disabled=True,
             )
             torch.testing.assert_close(mask, torch.tensor([True, True, True, True], dtype=torch.bool, device="cuda"))
 
@@ -658,12 +682,99 @@ class TestComputeFunctions(unittest.TestCase):
                 time_range_us=time_range_us,
                 cuboidtracks_dynamic=cuboidtracks_dynamic,
                 track_padding_m=[0.0, 0.0, 0.0],
-                batch_size=1,
-                tqdm_disabled=True,
             )
             torch.testing.assert_close(mask, torch.tensor([True, True, False, False], dtype=torch.bool, device="cuda"))
 
-        # Case 4: semantic class restriction - only test specified classes
+        # Case 4: the cuboid follows the track heading
+        with self.subTest("rotated_track"):
+            heading_points = torch.tensor(
+                [
+                    [0.0, 2.0, 0.0],
+                    [0.0, -2.0, 0.0],
+                    [2.0, 0.0, 0.0],
+                    [0.0, 0.0, 2.0],
+                ],
+                dtype=torch.float32,
+                device="cuda",
+            )
+            pc_heading = PointCloud(xyz_start=heading_points.clone(), xyz_end=heading_points.clone())
+            # A long, thin box turned 90 degrees about z lies along the y axis
+            cuboidtracks_dynamic = make_cuboid_tracks(
+                center_xyz=(0.0, 0.0, 0.0), dims_lwh=(6.0, 1.0, 1.0), euler_xyz_deg=(0.0, 0.0, 90.0)
+            )
+            mask = compute_point_cloud_inside_tracks_mask(
+                pc_heading,
+                time_range_us=time_range_us,
+                cuboidtracks_dynamic=cuboidtracks_dynamic,
+                track_padding_m=[0.0, 0.0, 0.0],
+            )
+            torch.testing.assert_close(mask, torch.tensor([True, True, False, False], dtype=torch.bool, device="cuda"))
+
+        # Case 5: heading and tilt combine in ncore's "xyz" Euler order
+        with self.subTest("tilted_rotated_track"):
+            d = 2.0**0.5
+            center = (5.0, -3.0, 1.0)
+            tilted_points = torch.tensor(
+                [
+                    [0.0, d, -d],
+                    [0.0, -d, d],
+                    [0.0, d, d],
+                    [0.0, 2.0, 0.0],
+                    [2.0, 0.0, 0.0],
+                ],
+                dtype=torch.float32,
+                device="cuda",
+            ) + torch.tensor(center, device="cuda")
+            pc_tilted = PointCloud(xyz_start=tilted_points.clone(), xyz_end=tilted_points.clone())
+            # Turned 45 degrees about y, then 90 degrees about z, the long axis lies along (0, 1, -1)
+            cuboidtracks_dynamic = make_cuboid_tracks(
+                center_xyz=center, dims_lwh=(6.0, 1.0, 1.0), euler_xyz_deg=(0.0, 45.0, 90.0)
+            )
+            mask = compute_point_cloud_inside_tracks_mask(
+                pc_tilted,
+                time_range_us=time_range_us,
+                cuboidtracks_dynamic=cuboidtracks_dynamic,
+                track_padding_m=[0.0, 0.0, 0.0],
+            )
+            torch.testing.assert_close(
+                mask, torch.tensor([True, True, False, False, False], dtype=torch.bool, device="cuda")
+            )
+
+        # Case 6: boxes away from the origin with three non-zero angles, the points placed through the track pose itself
+        box_frame_points = np.array(
+            [
+                [2.5, 0.0, 0.0],
+                [-2.5, 0.0, 0.0],
+                [2.5, 0.4, -0.4],
+                [3.2, 0.0, 0.0],
+                [0.0, 2.0, 0.0],
+                [0.0, -2.0, 0.0],
+                [0.0, 0.0, 2.0],
+                [0.0, 0.0, -2.0],
+            ]
+        )
+        expected_inside = [True, True, True, False, False, False, False, False]
+        for center, euler_xyz_deg in [
+            ((5.0, -3.0, 1.0), (20.0, -35.0, 110.0)),
+            ((-40.0, 25.0, -2.0), (-160.0, 50.0, -75.0)),
+            ((12.0, 60.0, 3.0), (100.0, 15.0, 200.0)),
+        ]:
+            with self.subTest("general_pose", center=center, euler_xyz_deg=euler_xyz_deg):
+                box_to_world = Rotation.from_euler("xyz", euler_xyz_deg, degrees=True).as_matrix()
+                world_points = torch.tensor(
+                    box_frame_points @ box_to_world.T + np.array(center), dtype=torch.float32, device="cuda"
+                )
+                mask = compute_point_cloud_inside_tracks_mask(
+                    PointCloud(xyz_start=world_points.clone(), xyz_end=world_points.clone()),
+                    time_range_us=time_range_us,
+                    cuboidtracks_dynamic=make_cuboid_tracks(
+                        center_xyz=center, dims_lwh=(6.0, 1.0, 1.0), euler_xyz_deg=euler_xyz_deg
+                    ),
+                    track_padding_m=[0.0, 0.0, 0.0],
+                )
+                torch.testing.assert_close(mask, torch.tensor(expected_inside, dtype=torch.bool, device="cuda"))
+
+        # Case 7: semantic class restriction - only test specified classes
         with self.subTest("semantic_class_restriction"):
             # Create point cloud with semantic classes: [0=dynamic, 1=static, 0=dynamic, 1=static]
             semantic_class_id = torch.tensor([0, 1, 0, 1], dtype=torch.int64, device="cuda")
@@ -677,12 +788,379 @@ class TestComputeFunctions(unittest.TestCase):
                 time_range_us=time_range_us,
                 cuboidtracks_dynamic=cuboidtracks_dynamic,
                 track_padding_m=[0.0, 0.0, 0.0],
-                batch_size=1,
-                tqdm_disabled=True,
                 restrict_to_class_ids=[0],  # Only test class 0 (dynamic)
             )
             # Only points with class 0 are tested and marked as inside; class 1 always False
             torch.testing.assert_close(mask, torch.tensor([True, False, True, False], dtype=torch.bool, device="cuda"))
+
+
+def _cuboid_tracks(poses: list[np.ndarray], dims: list[np.ndarray], starts_us: list[int] | None = None) -> CuboidTracks:
+    """One track per pose array, its poses 100 ms apart from its start time (t = 0 by default)."""
+    starts_us = [0] * len(poses) if starts_us is None else starts_us
+    return CuboidTracks.Factory.from_numpy(
+        tracks_id=[f"track_{i}" for i in range(len(poses))],
+        tracks_poses=[track_poses.astype(np.float32) for track_poses in poses],
+        tracks_timestamps_us=[
+            start_us + np.arange(len(track_poses), dtype=np.int64) * 100_000
+            for start_us, track_poses in zip(starts_us, poses)
+        ],
+        tracks_label_class=["car"] * len(poses),
+        tracks_flags=[TrackFlags.DYNAMIC] * len(poses),
+        cuboids_dims=[np.asarray(track_dims, dtype=np.float32) for track_dims in dims],
+    )
+
+
+def _random_tracks(
+    rng: np.random.Generator, n_tracks: int, n_poses: int, center_m: float, starts_us: list[int] | None = None
+) -> CuboidTracks:
+    """Car-like tracks around (center_m, center_m, 0) that turn, drift and tilt a little from pose to pose."""
+    poses, dims = [], []
+    for _ in range(n_tracks):
+        track_poses = np.tile(np.eye(4), (n_poses, 1, 1))
+        heading = rng.uniform(-np.pi, np.pi) + np.cumsum(rng.normal(0, 0.1, n_poses))
+        tilt = rng.normal(0, 0.05, (n_poses, 2))
+        track_poses[:, :3, :3] = Rotation.from_euler("ZYX", np.column_stack([heading, tilt])).as_matrix()
+        start = np.array([center_m, center_m, 0.0]) + rng.uniform(-15, 15, 3) * [1, 1, 0.1]
+        track_poses[:, :3, 3] = start + np.cumsum(rng.normal(0, 0.7, (n_poses, 3)) * [1, 1, 0.05], axis=0)
+        poses.append(track_poses)
+        dims.append(rng.uniform([1.0, 0.8, 1.2], [6.0, 2.5, 2.5]))
+    return _cuboid_tracks(poses, dims, starts_us)
+
+
+def _per_pose_labels(tracks: CuboidTracks, time_range_us: HalfClosedInterval) -> list[BBox3]:
+    """One ncore BBox3 per track pose in the time range, its rotation the "xyz" Euler angles compute_point_cloud_inside_tracks_mask builds."""
+    poses = tracks.tracks_poses.vec()
+    centroids = poses[:, :3].cpu().numpy().astype(float)
+    rotations = Rotation.from_quat(poses[:, 3:].cpu().numpy()).as_euler("xyz")
+    dims = tracks.cuboids_dims.cpu().numpy().astype(float)
+    timestamps_us = tracks.tracks_timestamps_us.cpu().numpy()
+    labels = []
+    for track_idx, (start, n_poses) in enumerate(tracks.tracks_packinfo.cpu().numpy()):
+        for pose_idx in range(start, start + n_poses):
+            if time_range_us.start <= timestamps_us[pose_idx] < time_range_us.end:
+                labels.append(BBox3(tuple(centroids[pose_idx]), tuple(dims[track_idx]), tuple(rotations[pose_idx])))
+    return labels
+
+
+def _points_around_boxes(labels: list[BBox3], padding_m: list[float]) -> torch.Tensor:
+    """World points on and within a few float32 roundings of every face, edge and corner of the padded boxes."""
+    cuboid_to_world, _, track_dims = _bbox_frames(np.stack([label.to_array() for label in labels]), padding_m)
+    transforms, half_dims = cuboid_to_world.double().cpu(), track_dims.double().cpu() / 2
+    directions = torch.tensor(list(itertools.product([-1.0, 0.0, 1.0], repeat=3)), dtype=torch.float64)
+    scales = 1 + torch.tensor([-1e-5, -1e-6, -1e-7, 0.0, 1e-7, 1e-6, 1e-5], dtype=torch.float64)
+    local = directions[None, :, None, :] * scales[None, None, :, None] * half_dims[:, None, None, :]
+    world = torch.einsum("bij,bpsj->bpsi", transforms[:, :3, :3], local) + transforms[:, None, None, :3, 3]
+    return world.reshape(-1, 3).float()
+
+
+def _outside_by_sgemm(points: torch.Tensor, labels: list[BBox3], padding_m: list[float]) -> torch.Tensor:
+    """The per-label test as a matmul, ncore's transform_point_cloud as a plain float32 sgemm then the open-box test."""
+    _, world_to_cuboid, track_dims = _bbox_frames(np.stack([label.to_array() for label in labels]), padding_m)
+    with float32_matmul_precision("highest"):
+        local = ncore_transformations.transform_point_cloud(points.unsqueeze(0), world_to_cuboid)
+    boxes = AABB3D.from_center_extent(center=torch.zeros_like(track_dims), extent=track_dims)
+    return ~boxes.points_within_aabbs(local, in_all=False)
+
+
+# Compute capabilities where the float32 cuBLAS kernels of these tests were checked to accumulate as _points_to_box_frame does, Ada and H100.
+_SGEMM_CHECKED_CAPABILITIES = [(8, 9), (9, 0)]
+
+
+def _skip_unless_sgemm_checked() -> None:
+    capability = torch.cuda.get_device_capability()
+    if capability not in _SGEMM_CHECKED_CAPABILITIES:
+        pytest.skip(
+            f"The float32 sgemm was only checked against the FMA chain on compute capabilities {_SGEMM_CHECKED_CAPABILITIES}, this GPU is {capability}"
+        )
+
+
+def _skip_unless_medium_changes_the_sgemm(points: torch.Tensor, labels: list[BBox3], padding_m: list[float]) -> None:
+    """Skips a "medium" case when cuBLAS runs its shape in float32 anyway, since a revert to the matmul would pass it."""
+    _, world_to_cuboid, _ = _bbox_frames(np.stack([label.to_array() for label in labels]), padding_m)
+    local = []
+    for precision in ("highest", "medium"):
+        with float32_matmul_precision(precision):
+            local.append(ncore_transformations.transform_point_cloud(points.unsqueeze(0), world_to_cuboid))
+    if torch.equal(*local):
+        pytest.skip(
+            f'cuBLAS runs {len(labels)} boxes x {len(points)} points in float32 under "medium" on this GPU, so the case pins nothing'
+        )
+
+
+def _per_label_case(center_m: float) -> tuple[CuboidTracks, HalfClosedInterval, list[BBox3], torch.Tensor, list[float]]:
+    """Six random tracks, one ncore BBox3 per track pose in the time range, and points on CUDA around and between the boxes."""
+    rng = np.random.default_rng(int(center_m))
+    # Leaves out the poses before 200 ms and from 900 ms on.
+    time_range_us = HalfClosedInterval(200_000, 900_000)
+    # Every other track starts at 200 ms, so its first pose is in the range and needs its own track's dimensions.
+    tracks = _random_tracks(rng, n_tracks=6, n_poses=12, center_m=center_m, starts_us=[0, time_range_us.start] * 3)
+    padding_m = [0.5, 0.5, 0.25]
+    labels = _per_pose_labels(tracks, time_range_us)
+    random_points = torch.from_numpy(rng.uniform(-25, 25, (5000, 3)).astype(np.float32)) + torch.tensor(
+        [center_m, center_m, 0.0]
+    )
+    points = torch.cat([random_points, _points_around_boxes(labels, padding_m)]).cuda()
+    return tracks, time_range_us, labels, points, padding_m
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="The mask runs on CUDA")
+@pytest.mark.parametrize("precision", ["highest", "medium"])
+# Near the origin, and far enough that float32 rounding reaches about a millimeter.
+@pytest.mark.parametrize("center_m", [0.0, 5000.0])
+def test_inside_tracks_mask_matches_per_label_test(precision, center_m):
+    tracks, time_range_us, labels, points, padding_m = _per_label_case(center_m)
+    with float32_matmul_precision(precision):
+        mask = compute_point_cloud_inside_tracks_mask(
+            PointCloud(xyz_start=points, xyz_end=points), time_range_us, tracks, padding_m
+        )
+        outside = compute_points_outside_tracks(points, labels, padding_m)[0]
+    assert mask.any() and not mask.all()
+    assert torch.equal(mask, ~outside)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Compares against cuBLAS")
+@pytest.mark.parametrize("center_m", [0.0, 5000.0])
+def test_points_outside_tracks_match_sgemm(center_m):
+    _skip_unless_sgemm_checked()
+    _, _, labels, points, padding_m = _per_label_case(center_m)
+    expected = _outside_by_sgemm(points, labels, padding_m)
+    outside = compute_points_outside_tracks(points, labels, padding_m)[0]
+    assert torch.equal(outside, expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Compares against cuBLAS")
+@pytest.mark.parametrize("precision", ["highest", "medium"])
+def test_points_outside_one_box_matches_sgemm(precision):
+    _skip_unless_sgemm_checked()
+    # A lidar spin with one dynamic box.
+    # With one box, cuBLAS picks TF32 under "medium" from 8,320 to 232,992 points on Ada and from 2 points on H100.
+    rng = np.random.default_rng(5)
+    # 100 m out, TF32 rounding moves a point by centimeters.
+    tracks = _random_tracks(rng, n_tracks=1, n_poses=2, center_m=100.0)
+    # Tracks need two poses, the time range keeps the first.
+    labels = _per_pose_labels(tracks, HalfClosedInterval(0, 100_000))
+    assert len(labels) == 1
+    padding_m = [0.5, 0.5, 0.25]
+    # Inside that TF32 range on both GPUs, spread over a car length or so around the box.
+    n_random, spread_m = 20_000, torch.tensor([6.0, 6.0, 3.0])
+    centroid = torch.tensor(labels[0].centroid, dtype=torch.float32)
+    random_points = centroid + torch.from_numpy(rng.uniform(-1, 1, (n_random, 3)).astype(np.float32)) * spread_m
+    points = torch.cat([random_points, _points_around_boxes(labels, padding_m)]).cuda()
+    if precision == "medium":
+        _skip_unless_medium_changes_the_sgemm(points, labels, padding_m)
+    expected = _outside_by_sgemm(points, labels, padding_m)
+    assert expected.any() and not expected.all()
+
+    with float32_matmul_precision(precision):
+        outside = compute_points_outside_tracks(points, labels, padding_m)[0]
+    assert torch.equal(outside, expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="The mask runs on CUDA")
+def test_inside_tests_pass_the_grid_constants():
+    pose = np.eye(4)
+    tracks = _cuboid_tracks([np.stack([pose, pose])], [np.ones(3)])
+    all_poses = HalfClosedInterval(0, 200_000)
+    labels = _per_pose_labels(tracks, all_poses)
+    padding_m = [0.0, 0.0, 0.0]
+    _, world_to_cuboid, track_dims = _bbox_frames(np.stack([label.to_array() for label in labels]), padding_m)
+    points = torch.zeros(1, 3, device="cuda")
+    spy_kwargs = dict(autospec=True, side_effect=AABB3D.contained_point_pairs)
+    with patch.object(AABB3D, "contained_point_pairs", **spy_kwargs) as spy:
+        compute_point_cloud_inside_tracks_mask(
+            PointCloud(xyz_start=points, xyz_end=points), all_poses, tracks, padding_m
+        )
+        compute_points_outside_tracks(points, labels, padding_m)
+        # Other values go through as given.
+        _points_inside_any_bbox(points, world_to_cuboid, track_dims, cell_size_m=2.0, max_pairs=7, max_rows=5)
+    measured = (_INSIDE_TRACKS_CELL_M, _INSIDE_TRACKS_MAX_PAIRS, _INSIDE_TRACKS_MAX_ROWS)
+    passed = [
+        (call.kwargs["cell_size_m"], call.kwargs["max_pairs"], call.kwargs["max_rows"]) for call in spy.call_args_list
+    ]
+    assert passed == [measured, measured, (2.0, 7, 5)]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="The mask runs on CUDA")
+def test_inside_tracks_mask_faces_and_corners_are_outside():
+    # An unrotated box with exact float32 bounds: x in (0.5, 2.5), y in (-2.75, -1.75), z in (0.5, 1.0), open.
+    pose = np.eye(4)
+    pose[:3, 3] = [1.5, -2.25, 0.75]
+    tracks = _cuboid_tracks([np.stack([pose, pose])], [np.array([2.0, 1.0, 0.5])])
+    corner = torch.tensor([2.5, -1.75, 1.0])
+    inward = torch.nextafter(corner, torch.tensor([1.5, -2.25, 0.75]))
+    points = torch.stack(
+        [
+            torch.tensor([2.5, -2.25, 0.75]),  # on a face
+            torch.tensor([2.5, -1.75, 0.75]),  # on an edge
+            corner,
+            torch.tensor([inward[0], -2.25, 0.75]),  # just inside the face
+            inward,  # just inside the corner
+            torch.tensor([1.5, -2.25, 0.75]),  # center
+        ]
+    ).cuda()
+    mask = compute_point_cloud_inside_tracks_mask(
+        PointCloud(xyz_start=points, xyz_end=points), HalfClosedInterval(0, 200_000), tracks, [0.0, 0.0, 0.0]
+    )
+    assert mask.tolist() == [False, False, False, True, True, True]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="The mask runs on CUDA")
+def test_inside_tracks_mask_overlapping_far_and_empty():
+    def poses_at(*centers):
+        poses = np.tile(np.eye(4), (len(centers), 1, 1))
+        poses[:, :3, 3] = centers
+        return poses
+
+    # Two tracks whose boxes overlap, and one far from every point.
+    tracks = _cuboid_tracks(
+        [poses_at([0, 0, 0], [1, 0, 0]), poses_at([0, 1, 0], [0, 1, 0]), poses_at([500, 0, 0], [500, 0, 0])],
+        [np.full(3, 2.0)] * 3,
+    )
+    # The first point is inside both boxes of the first track and the box of the second.
+    points = torch.tensor([[0.5, 0.5, 0.0], [1.5, 0.0, 0.0], [0.0, 1.5, 0.0], [5.0, 5.0, 5.0]], device="cuda")
+    cloud = PointCloud(xyz_start=points, xyz_end=points)
+    padding_m = [0.0, 0.0, 0.0]
+    all_poses = HalfClosedInterval(0, 200_000)
+    assert compute_point_cloud_inside_tracks_mask(cloud, all_poses, tracks, padding_m).tolist() == [
+        True,
+        True,
+        True,
+        False,
+    ]
+    # No pose in the time range.
+    assert not compute_point_cloud_inside_tracks_mask(
+        cloud, HalfClosedInterval(200_000, 300_000), tracks, padding_m
+    ).any()
+    # No tracks at all.
+    assert not compute_point_cloud_inside_tracks_mask(cloud, all_poses, CuboidTracks.Factory.empty(), padding_m).any()
+    # No point of a checked class.
+    classes = PointCloud(
+        xyz_start=points, xyz_end=points, semantic_class_id=torch.ones(4, dtype=torch.int64, device="cuda")
+    )
+    assert not compute_point_cloud_inside_tracks_mask(
+        classes, all_poses, tracks, padding_m, restrict_to_class_ids=[0]
+    ).any()
+    # No points.
+    empty = torch.zeros(0, 3, device="cuda")
+    assert compute_point_cloud_inside_tracks_mask(
+        PointCloud(xyz_start=empty, xyz_end=empty), all_poses, tracks, padding_m
+    ).shape == (0,)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="The box frames are built on CUDA")
+def test_bbox_frames_match_ncore_per_box():
+    rng = np.random.default_rng(1)
+    n_boxes = 200
+    bboxes = np.concatenate(
+        [
+            rng.uniform(-300, 300, (n_boxes, 3)),
+            rng.uniform(0.5, 6, (n_boxes, 3)),
+            rng.uniform(-np.pi, np.pi, (n_boxes, 3)),
+        ],
+        axis=1,
+        dtype=np.float32,
+    )
+    padding_m = [0.5, 0.5, 0.25]
+    cuboid_to_world, world_to_cuboid, track_dims = _bbox_frames(bboxes, padding_m)
+    for i, bbox in enumerate(bboxes):
+        pose = torch.from_numpy(ncore_transformations.bbox_pose(bbox)).to(dtype=torch.float32, device="cuda")
+        assert torch.equal(cuboid_to_world[i], pose)
+        assert torch.equal(world_to_cuboid[i], se3_matrix_to_se3(pose[None], unbatch=False).inv().matrix()[0])
+    assert torch.equal(track_dims.cpu(), torch.from_numpy(bboxes[:, 3:6]) + torch.tensor(padding_m))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="The box frames are built on CUDA")
+def test_points_inside_any_bbox_keeps_points_at_float32_rounding():
+    """Points the exact test keeps a few float32 roundings past a box's exact world bounds are still found."""
+    rng = np.random.default_rng(4)
+    # Far from the origin, rounding moves points and box frames by up to a few millimeters.
+    n_boxes, jitter_per_corner, jitter_ulps, far_m = 200, 2000, 4, 5000.0
+    bboxes = np.concatenate(
+        [
+            rng.uniform(-far_m, far_m, (n_boxes, 3)),
+            rng.uniform(0.5, 6, (n_boxes, 3)),
+            rng.uniform(-np.pi, np.pi, (n_boxes, 3)),
+        ],
+        axis=1,
+        dtype=np.float32,
+    )
+    cuboid_to_world, world_to_cuboid, track_dims = _bbox_frames(bboxes, [0.0, 0.0, 0.0])
+    rotations, centers, half_dims = (
+        cuboid_to_world[:, :3, :3].double(),
+        cuboid_to_world[:, :3, 3].double(),
+        track_dims / 2,
+    )
+    # The corners where each box reaches its lowest and highest world coordinate on each axis, jittered by up to jitter_ulps float32 ulps.
+    signs = (
+        torch.sign(rotations).repeat_interleave(2, dim=1)
+        * torch.tensor([-1.0, 1.0], device="cuda").repeat(3)[None, :, None]
+    )
+    corners = centers[:, None] + torch.einsum("bij,bkj->bki", rotations, signs * half_dims.double()[:, None])
+    ulp = far_m * torch.finfo(torch.float32).eps
+    generator = torch.Generator(device="cuda").manual_seed(4)
+    jitter = torch.rand(n_boxes, 6, jitter_per_corner, 3, device="cuda", dtype=torch.float64, generator=generator)
+    points = (corners[:, :, None] + (jitter * 2 - 1) * jitter_ulps * ulp).float().reshape(-1, 3)
+    # No two boxes come within reach of each other, so a point can only be inside the box it was drawn around.
+    reach = half_dims.double().norm(dim=-1) + jitter_ulps * ulp * 3**0.5
+    off_diagonal = ~torch.eye(n_boxes, dtype=torch.bool, device="cuda")
+    assert (torch.cdist(centers, centers) > reach[:, None] + reach[None, :])[off_diagonal].all()
+    own_box = torch.arange(n_boxes, device="cuda").repeat_interleave(6 * jitter_per_corner)
+    expected = (_points_to_box_frame(world_to_cuboid[own_box], points).abs() < half_dims[own_box]).all(-1)
+    assert expected.any() and not expected.all()
+    assert torch.equal(_points_inside_any_bbox(points, world_to_cuboid, track_dims), expected)
+
+
+def _fma_reference(a: float, b: float, c: float) -> float:
+    """a * b + c in exact arithmetic, rounded once to the nearest float32, ties to even."""
+    exact = Fraction(a) * Fraction(b) + Fraction(c)
+    nearest = np.float32(float(exact))
+    candidates = [np.nextafter(nearest, np.float32(-np.inf)), nearest, np.nextafter(nearest, np.float32(np.inf))]
+    return float(
+        min(candidates, key=lambda f: (abs(Fraction(float(f)) - exact), int(np.float32(f).view(np.int32)) & 1))
+    )
+
+
+def test_fma_float32_rounds_once():
+    # Sums the float64 sum lands exactly on a float32 midpoint, rounding twice would give the other neighbor.
+    # a * b = 2^-24 - 2^-70, so 1 + 2^-23 plus it is just below the midpoint and rounds down.
+    a, b, c = 2.0**-24 + 2.0**-47, 1 - 2.0**-23, 1 + 2.0**-23
+    # 1 + 2^-22 minus it is just above a midpoint whose even neighbor is the upper one.
+    # 1 + 2^-23 minus it is just above a midpoint whose even neighbor is the lower one.
+    cases = [(a, b, c), (-a, b, -c), (-a, b, 1 + 2.0**-22), (a, b, -(1 + 2.0**-22)), (-a, b, c), (a, b, -c)]
+    rng = np.random.default_rng(2)
+    values = rng.standard_normal((3, 2000)) * np.exp2(rng.integers(-30, 30, (3, 2000)))
+    cases += list(zip(*values.astype(np.float32).astype(float)))
+    # Products that cancel c, and zeros.
+    cases += [(x, y, -float(np.float32(x * y))) for x, y, _ in cases[6:500]] + [(0.0, 3.0, -0.0), (2.0, 0.5, -1.0)]
+    for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+        a_t, b_t, c_t = torch.tensor(cases, dtype=torch.float32, device=device).T
+        expected = torch.tensor([_fma_reference(*row) for row in torch.stack([a_t, b_t, c_t], -1).tolist()])
+        assert torch.equal(_fma_float32(a_t, b_t, c_t).cpu(), expected.float())
+    assert _fma_float32(*torch.tensor([[a], [b], [c]], dtype=torch.float32)).item() == 1 + 2.0**-23
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Compares against cuBLAS")
+def test_points_to_box_frame_matches_sgemm():
+    _skip_unless_sgemm_checked()
+    rng = np.random.default_rng(3)
+    # Twenty boxes and enough points that cuBLAS runs a regular float32 sgemm, not a small-N kernel.
+    n_boxes, n_points = 20, 4096
+    bboxes = np.concatenate(
+        [
+            rng.uniform(-300, 300, (n_boxes, 3)),
+            rng.uniform(0.5, 6, (n_boxes, 3)),
+            rng.uniform(-np.pi, np.pi, (n_boxes, 3)),
+        ],
+        axis=1,
+        dtype=np.float32,
+    )
+    _, world_to_cuboid, _ = _bbox_frames(bboxes, [0.0, 0.0, 0.0])
+    points = torch.from_numpy(rng.uniform(-300, 300, (n_points, 3)).astype(np.float32)).cuda()
+    with float32_matmul_precision("highest"):
+        expected = ncore_transformations.transform_point_cloud(points.unsqueeze(0), world_to_cuboid)
+    box_idxs = torch.arange(n_boxes, device="cuda").repeat_interleave(n_points)
+    local = _points_to_box_frame(world_to_cuboid[box_idxs], points.repeat(n_boxes, 1))
+    assert torch.equal(local.reshape(n_boxes, n_points, 3), expected)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires the CUDA intersection binding")
@@ -701,7 +1179,7 @@ def test_batched_visible_intervals_match_per_frame_path(subsample, width, height
     )
     model = camera_model_from_parameters(params)
     pixels = generate_grid_2d_indices((width, height)).numpy()
-    rays = model.pixels_to_camera_rays(torch.from_numpy(pixels)).reshape(height, width, 3).cpu().numpy()
+    rays = model.pixels_to_camera_rays(torch.from_numpy(pixels)).camera_rays.reshape(height, width, 3).cpu().numpy()
 
     # More than 16 frames, so the batched path launches several chunks.
     n_frames = 20
@@ -756,3 +1234,147 @@ def test_batched_visible_intervals_match_per_frame_path(subsample, width, height
     assert all(len(intervals) for intervals in batched)
     for got, want in zip(batched, per_frame, strict=True):
         np.testing.assert_array_equal(got, want)
+
+
+# Corners in the order CameraFrustum expects, so every normal points into the frustum.
+_FRUSTUM_CORNERS = torch.tensor(
+    [
+        [-1.0, 1.0, 0.1],
+        [-1.0, -1.0, 0.1],
+        [1.0, -1.0, 0.1],
+        [1.0, 1.0, 0.1],
+        [-3.0, 3.0, 5.0],
+        [-3.0, -3.0, 5.0],
+        [3.0, -3.0, 5.0],
+        [3.0, 3.0, 5.0],
+    ]
+)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_compute_visible_time_range_us_needs_more_than_min_visible_fraction(device: str) -> None:
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    # Two small frusta side by side inside a large one.
+    corners = torch.stack(
+        [
+            _FRUSTUM_CORNERS + torch.tensor([-8.0, 0.0, 10.0]),
+            _FRUSTUM_CORNERS + torch.tensor([8.0, 0.0, 10.0]),
+            _FRUSTUM_CORNERS * 10,
+        ]
+    )
+    face_points, normals = CameraFrustum.batched_faces(corners, torch.device(device))
+    # 2 of the 10 points are in the first frustum, 3 in the second and all of them in the large one.
+    points = torch.tensor(
+        [
+            [-8.0, 0.0, 12.0],
+            [-8.0, 0.5, 12.0],
+            [8.0, 0.0, 12.0],
+            [8.0, 0.5, 12.0],
+            [8.0, -0.5, 12.0],
+            [0.0, 0.0, 12.0],
+            [0.0, 1.0, 20.0],
+            [0.0, -1.0, 20.0],
+            [2.0, 0.0, 30.0],
+            [-2.0, 0.0, 30.0],
+        ],
+        device=device,
+    )
+    assert CameraFrustum.count_points_inside(points, face_points, normals).tolist() == [2, 3, 10]
+    # Out of order, so a min/max swap or a misaligned timestamp changes the result.
+    timestamps_us = np.array([900, 100, 500], dtype=np.int64)
+
+    def visible(points: torch.Tensor, n_frusta: int, min_visible_fraction: float) -> tuple[int, int] | None:
+        return compute_visible_time_range_us(
+            points, face_points[:n_frusta], normals[:n_frusta], timestamps_us[:n_frusta], min_visible_fraction
+        )
+
+    # 2 of 10 is exactly 20%, which isn't more than 20%, so only the other two frusta see the points.
+    assert visible(points, 3, 0.2) == (100, 500)
+    assert visible(points, 3, 0.1) == (100, 900)
+    assert visible(points, 3, 0.5) == (500, 500)
+    assert visible(points + 1000, 3, 0.2) is None
+    assert visible(points, 0, 0.2) is None
+
+
+@pytest.mark.parametrize("precision", ["highest", "medium"])
+@pytest.mark.parametrize("pose_dtype", [np.float32, np.float64])
+def test_compute_camera_frustum_corners_match_ncore_mean_pose_rays(
+    pose_dtype: type[np.floating], precision: str
+) -> None:
+    width, height = 1920, 1080
+    params = OpenCVPinholeCameraModelParameters(
+        resolution=np.array([width, height], dtype=np.uint64),
+        shutter_type=ShutterType.ROLLING_TOP_TO_BOTTOM,
+        principal_point=np.array([960.0, 540.0], dtype=np.float32),
+        focal_length=np.array([1000.0, 1000.0], dtype=np.float32),
+        radial_coeffs=np.zeros(6, dtype=np.float32),
+        tangential_coeffs=np.zeros(2, dtype=np.float32),
+        thin_prism_coeffs=np.zeros(4, dtype=np.float32),
+    )
+    # Start and end poses are unrelated random rotations and translations, so the mean pose and the shortest-arc flip matter.
+    generator = torch.Generator().manual_seed(3)
+    n_frames = 260
+    transforms = np.repeat(np.eye(4)[None], 2 * n_frames, 0).astype(pose_dtype)
+    transforms[:, :3, :3] = quat_to_so3_matrix(torch.randn(2 * n_frames, 4, generator=generator), unbatch=False).numpy()
+    transforms[:, :3, 3] = (torch.rand(2 * n_frames, 3, generator=generator) * 400 - 200).numpy()
+    transforms = transforms.reshape(n_frames, 2, 4, 4)
+    # Every other frame ends 0.01 rad from its start rotation, as real frames do, so the slerp's near branch runs too.
+    near = transforms[::2, 0, :3, :3] @ quat_to_so3_matrix(torch.tensor([0.0, 0.0, 0.005, 1.0]).double()).numpy()
+    transforms[::2, 1, :3, :3] = near.astype(pose_dtype)
+    timestamps = (np.arange(n_frames) * 33_000 + 17).astype(np.uint64)
+
+    def poses(target_node: str, frame_indices: Any, frame_timepoint: Any) -> np.ndarray:
+        assert target_node == "world" and frame_timepoint is None
+        return transforms[frame_indices]
+
+    camera_sensor = cast(
+        Any, types.SimpleNamespace(get_frames_T_sensor_target=poses, get_frames_timestamps_us=lambda: timestamps)
+    )
+    camera_model = camera_model_from_parameters(params, device="cpu", dtype=torch.float32)
+    world_to_nurec = FrameConversion.from_origin_scale_axis(
+        target_origin=np.array([1.0, -2.0, 0.5]), target_scale=2.5, target_axis=[1, 2, 0], dtype=pose_dtype
+    )
+    # Every other frame from frame 4 on, so a frame index can't be confused with a position.
+    # Under "medium", oneDNN runs a float32 CPU matmul in bfloat16 once batch x m x k x n > 4096.
+    # Rotating 4 rays per frame in one batched matmul is 4 x 3 x 3 x 1 = 36 per frame, so these 128 frames cross it.
+    frame_indices = np.arange(4, n_frames, 2)
+
+    previous_precision = torch.get_float32_matmul_precision()
+    try:
+        torch.set_float32_matmul_precision(precision)
+        corners, timestamps_us = compute_camera_frustum_corners(
+            camera_sensor, camera_model, frame_indices, world_to_nurec, far_plane_depth=100.0
+        )
+        corners64, _ = compute_camera_frustum_corners(
+            camera_sensor, camera_model, frame_indices, world_to_nurec, far_plane_depth=100.0, dtype=torch.float64
+        )
+    finally:
+        torch.set_float32_matmul_precision(previous_precision)
+
+    # ncore's rays from each frame's mean pose, one frame at a time.
+    corner_pixels = torch.tensor([[0, height], [0, 0], [width, 0], [width, height]], dtype=torch.int32)
+    camera_rays = camera_model.pixels_to_camera_rays(corner_pixels)
+    plane_dists = [depth / camera_rays.camera_rays[:, 2:3] for depth in (0.1, 100.0)]
+    expected = []
+    for index in frame_indices:
+        T_sensor_nurec = world_to_nurec.transform_poses(transforms[index])
+        rays = camera_model.pixels_to_world_rays_mean_pose(
+            corner_pixels, T_sensor_nurec[0], T_sensor_nurec[1], camera_rays=camera_rays
+        ).world_rays
+        expected.append(
+            torch.cat([rays[:, :3] + rays[:, 3:6] * dists * world_to_nurec.target_scale for dists in plane_dists])
+        )
+
+    # Corners sit up to ~450 m from the origin here, where a float32 ulp is 3e-5 m, so 1e-3 allows ~30 ulps.
+    # ncore's per-frame CPU matmul rounds each multiply and add on x86 (MKL) but fuses them into FMAs on aarch64.
+    # So the corners are bit-equal on x86 and differ in the last bits on aarch64, up to ~4e-5 m here.
+    torch.testing.assert_close(corners, torch.stack(expected), rtol=0, atol=1e-3)
+    assert timestamps_us.dtype == np.int64 and timestamps_us.tolist() == timestamps[frame_indices].tolist()
+    # float64 runs the whole computation in float64, it doesn't just widen the float32 result.
+    assert corners64.dtype == torch.float64 and not torch.equal(corners64, corners.double())
+    torch.testing.assert_close(corners64.float(), corners, rtol=0, atol=1e-3)
+    empty, empty_timestamps_us = compute_camera_frustum_corners(
+        camera_sensor, camera_model, frame_indices[:0], world_to_nurec
+    )
+    assert empty.shape == (0, 8, 3) and empty_timestamps_us.shape == (0,)

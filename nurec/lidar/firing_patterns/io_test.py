@@ -25,7 +25,7 @@ from nurec.lidar.firing_patterns.schema import (
     TEMPLATE_PACKET_OFFSETS_ARRAY_NAME,
     LidarFiringPatternTemplatesData,
 )
-from nurec.lidar.firing_patterns.templates import LidarFiringPatternTemplate
+from nurec.lidar.firing_patterns.templates import LidarFiringPatternTemplate, LidarFiringPatternTemplateSet
 from nurec.ncore_backends.interface import UnsupportedBackendOperationError
 from nurec.utils.io.artifact_cache import ArtifactCache
 from nurec.utils.types import FrameConversion, RigTrajectories
@@ -48,8 +48,9 @@ class _FakeSensor:
         )
         self._directions = directions
         self._timestamp_offsets_us = np.arange(n_rays, dtype=np.int64) * 100
+        # A dense record keeps every other ray without a return.
         self._return_distances_m = (
-            np.zeros(n_rays, dtype=np.float32) if retains_non_returns else np.ones(n_rays, dtype=np.float32)
+            (np.arange(n_rays) % 2).astype(np.float32) if retains_non_returns else np.ones(n_rays, dtype=np.float32)
         )
         self.templates = (
             LidarFiringPatternTemplatesData(
@@ -97,11 +98,13 @@ class _FakeBackend:
         return None if sensor is None else sensor.templates
 
 
-def _export(rig, sensors, backend, *, include_modeled_lidars=False, backend_sensors=None):
+def _export(rig, sensors, backend, *, include_modeled_lidars=False, backend_sensors=None, recover=None):
     """Export with independently configurable datasource and backend sensors."""
     backend.sensors = sensors if backend_sensors is None else backend_sensors
     dataset = SimpleNamespace(backend=backend, request=backend.request)
-    return serialize_firing_patterns(rig, sensors, dataset, include_modeled_lidars=include_modeled_lidars)
+    return serialize_firing_patterns(
+        rig, sensors, dataset, include_modeled_lidars=include_modeled_lidars, recover=recover
+    )
 
 
 def _lidar_model_parameters() -> ncore.data.ConcreteLidarModelParametersUnion:
@@ -184,7 +187,7 @@ class TestSerializeFiringPatterns(unittest.TestCase):
         self.assertEqual(_export(rig, {"modeled": _FakeSensor()}, _FakeBackend()), [])
 
     def test_unsupported_backend_keeps_modeled_lidar_export_on_intrinsics(self):
-        with patch("nurec.lidar.firing_patterns.io._recover_firing_pattern_templates") as recover:
+        with patch("nurec.lidar.firing_patterns.io.recover_template_set") as recover:
             members = _export(
                 _rig_trajectories(("modeled", True)),
                 {"modeled": _FakeSensor()},
@@ -197,7 +200,7 @@ class TestSerializeFiringPatterns(unittest.TestCase):
 
     def test_unsupported_backend_rejects_model_free_export_without_recovery(self):
         with (
-            patch("nurec.lidar.firing_patterns.io._recover_firing_pattern_templates") as recover,
+            patch("nurec.lidar.firing_patterns.io.recover_template_set") as recover,
             self.assertRaisesRegex(ValueError, "unsupported for lidar 'model_free'.*require NCore V4"),
         ):
             _export(
@@ -286,22 +289,20 @@ class TestSerializeFiringPatterns(unittest.TestCase):
             [300, 0, 200, 100],
         )
 
-    def test_recovery_uses_densest_eligible_full_sweep(self):
+    def test_recovery_reads_a_full_sweep_that_keeps_non_returning_rays(self):
         sensor = _FakeSensor(n_rays=10, has_templates=False)
-        directions = {
-            0: np.tile(np.array([1.0, 0.0, 0.0], np.float32), (10, 1)),
-            1: np.tile(np.array([0.0, 1.0, 0.0], np.float32), (8, 1)),
-            2: np.tile(np.array([0.0, 0.0, 1.0], np.float32), (7, 1)),
-        }
-        offsets = {index: np.arange(len(value), dtype=np.int64) for index, value in directions.items()}
+        # Frame 0 fires all 10 rays but keeps only the returning ones; frames 1 and 2 keep their
+        # non-returning rays, and frame 1 fires the 8 rays frame 2's returns land on.
+        n_rays = {0: 10, 1: 8, 2: 7}
+        directions = {index: sensor._directions[:n] for index, n in n_rays.items()}
         sensor.get_frame_ray_bundle_direction = lambda frame_index: directions[frame_index]
         sensor.get_frame_ray_bundle_timestamp_us = lambda frame_index: (
-            sensor.frames_timestamps_us[frame_index, 0] + offsets[frame_index]
+            sensor.frames_timestamps_us[frame_index, 0] + np.arange(n_rays[frame_index], dtype=np.int64) * 10
         )
         sensor.get_frame_ray_bundle_return_distance_m = lambda *, frame_index, return_index: (
-            np.ones(len(directions[frame_index]), dtype=np.float32)
+            np.ones(n_rays[frame_index], dtype=np.float32)
             if frame_index == 0
-            else np.zeros(len(directions[frame_index]), dtype=np.float32)
+            else (np.arange(n_rays[frame_index]) % 2).astype(np.float32)
         )
 
         members = _export(
@@ -315,18 +316,37 @@ class TestSerializeFiringPatterns(unittest.TestCase):
         self.assertEqual(templates.templates[0].n_rays, 8)
         np.testing.assert_array_equal(templates.templates[0].directions_sensor, directions[1])
 
-    def test_refuses_recovery_when_dense_non_returning_slots_cannot_be_proven(self):
-        with self.assertRaisesRegex(ValueError, "observed-frame recovery failed.*dense rays"):
-            _export(
+    def test_merges_returns_across_frames_when_no_frame_is_dense(self):
+        members = _export(
+            _rig_trajectories(("lidar_fu", False)),
+            {"lidar_fu": _FakeSensor(has_templates=False, retains_non_returns=False)},
+            _FakeBackend(),
+        )
+        templates = load_firing_patterns(io.BytesIO(members[0].serialized))
+
+        self.assertEqual(len(templates.templates), 1)
+        self.assertEqual(templates.templates[0].n_rays, 8)
+        self.assertEqual(templates.frame_period_us, 1_000)
+
+    def test_recovery_reuses_the_template_set_the_caller_holds(self):
+        held = LidarFiringPatternTemplateSet.from_data(_FakeSensor().templates)
+        with patch("nurec.lidar.firing_patterns.io.recover_template_set") as recover_template_set:
+            members = _export(
                 _rig_trajectories(("lidar_fu", False)),
-                {
-                    "lidar_fu": _FakeSensor(
-                        has_templates=False,
-                        retains_non_returns=False,
-                    )
-                },
+                {"lidar_fu": _FakeSensor(has_templates=False)},
                 _FakeBackend(),
+                recover=lambda _: (held, "dense"),
             )
+        recover_template_set.assert_not_called()
+        templates = load_firing_patterns(io.BytesIO(members[0].serialized))
+        np.testing.assert_array_equal(templates.templates[0].directions_sensor, held.templates[0].directions_sensor)
+
+    def test_refuses_returns_only_recovery_that_cannot_merge(self):
+        sensor = _FakeSensor(has_templates=False, retains_non_returns=False)
+        sensor.frames_count = 1
+        sensor.frames_timestamps_us = sensor.frames_timestamps_us[:1]
+        with self.assertRaisesRegex(ValueError, "recovery from its frames failed.*frame period"):
+            _export(_rig_trajectories(("lidar_fu", False)), {"lidar_fu": sensor}, _FakeBackend())
 
     def test_does_not_hide_invalid_dataset_metadata_with_recovery(self):
         with self.assertRaisesRegex(ValueError, "invalid dataset firing-pattern templates.*broken"):

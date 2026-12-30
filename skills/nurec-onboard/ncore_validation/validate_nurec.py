@@ -27,11 +27,9 @@ def check_sequence_id_nurec_safe(ctx: NcoreV4Context) -> None:
     """Require a sequence ID that is safe as a store filename and discovery prefix.
 
     Converters pass ``store_base_name=sequence_id``, so this field names the
-    data shard, the sequence meta JSON, and the auxiliary stores.  NuRec finds
-    auxiliary data by truncating the *data shard* filename at its first ``"."``
-    and keeping neighboring files whose names begin with that prefix plus
-    ``".aux."``, so a dotted sequence ID truncates mid-name and matches
-    nothing.  A converter that names its shard independently of
+    data shard, the sequence meta JSON, and the auxiliary stores.  NuRec keeps
+    neighboring files whose names begin with the full sequence ID plus
+    ``".aux."``. A converter that names its shard independently of
     ``sequence_id`` is outside this check.
 
     Args:
@@ -39,7 +37,7 @@ def check_sequence_id_nurec_safe(ctx: NcoreV4Context) -> None:
     """
     _group("Sequence ID")
     sequence_id = ctx.reader.sequence_id or ""
-    invalid_characters = sorted({char for char in sequence_id if char in "./" or char.isspace()})
+    invalid_characters = sorted({char for char in sequence_id if char == "/" or char.isspace()})
     _check(
         "sequence_id safe as a store filename and aux-discovery prefix",
         not invalid_characters,
@@ -47,11 +45,8 @@ def check_sequence_id_nurec_safe(ctx: NcoreV4Context) -> None:
         (
             f"sequence_id {sequence_id!r} contains unsafe character(s): "
             f"{', '.join(repr(char) for char in invalid_characters)}. "
-            "A '.' truncates the prefix NuRec matches auxiliary stores against, so the "
-            "reconstruction silently runs without them; this bites when dataset.aux_data "
-            "is enabled, which is the default, and nurec-onboard always generates "
-            "auxiliary data. '/' and whitespace do not break the match -- they are "
-            "rejected because the id also names an output directory and a store filename."
+            "Path separators and whitespace are rejected because the sequence ID also names "
+            "an output directory and store files."
         ),
     )
 
@@ -138,11 +133,12 @@ def warn_masks_ego_key(ctx: NcoreV4Context) -> None:
     """Warn when cameras have masks but are missing the exact ``"ego"`` key.
 
     NuRec expects the ego-vehicle mask to be stored under the key ``"ego"``; any
-    other name is silently ignored.  Two tiers:
+    other name is silently ignored, and NuRec falls back to the auxiliary ego
+    mask from ``ncore-aux-data``.  Two tiers:
 
     - Ego-like key present (e.g. ``"ego_vehicle"``) — likely a naming mistake.
-    - No ego-related key at all — informational note that NuRec will skip
-      ego-vehicle masking for those cameras.
+    - No ego-related key at all — informational note that those cameras rely
+      on the auxiliary ego mask.
     """
     if not ctx.masks_readers:
         return
@@ -165,13 +161,13 @@ def warn_masks_ego_key(ctx: NcoreV4Context) -> None:
         details = ", ".join(f"{cam}: {keys}" for cam, keys in sorted(cameras_ego_misspelled.items()))
         _warn(
             'ego-like mask keys found but not the exact "ego" key — '
-            "NuRec will silently ignore them. "
+            "NuRec will silently ignore them and fall back to the auxiliary ego mask. "
             f'Rename to "ego" in store_camera_masks(): {details}'
         )
     if cameras_no_ego:
         _warn(
-            'cameras have masks but no "ego" key — NuRec will not apply '
-            "ego-vehicle masking for: "
+            'cameras have masks but no "ego" key — NuRec falls back to the '
+            "ncore-aux-data ego mask, when generated, for: "
             f"{', '.join(sorted(cameras_no_ego))}"
         )
 

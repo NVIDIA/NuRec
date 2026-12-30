@@ -473,14 +473,8 @@ class TestRenderBenchmarkCli(unittest.TestCase):
                 return CameraFrame(color_image=framebuffer[:1])
             return CameraFrame(color_image=framebuffer)
 
-        def prepare_static(calibrations):
-            """Record fixed-calibration preparation separately from measured render calls."""
-            self.assertFalse(timing.active, "Fixed calibration must be prepared outside the render timer")
-            return [transform_intrinsics_to_resolution(p, r) for p, r in calibrations]
-
         renderable = SimpleNamespace(
             device=torch.device("cpu"),
-            prepare_static_camera_inputs=prepare_static,
             render_camera_frame=native_render,
             model_class_name=lambda: "MockRenderable",
             _model=object(),
@@ -2904,3 +2898,27 @@ class ExportVideosLayoutTest(unittest.TestCase):
             # The index is relative to the output-type subdirectory, so a reader resolving it
             # against that directory lands on the same file export_video was handed.
             self.assertEqual(index[camera], f"{camera}/video.mp4")
+
+
+class TestCameraRaySourceOption(unittest.TestCase):
+    """Validate raster ray-source overrides before expensive artifact loading."""
+
+    def test_ray_source_rejects_non_gsplat_and_lidar(self):
+        """The camera-only option requires an explicitly selected GSplat backend."""
+        module = importlib.import_module("nurec.utils.io.export.render")
+        for extra in ([], ["--renderer", "gsplat", "--lidar"]):
+            with self.subTest(extra=extra):
+                result = CliRunner().invoke(
+                    module.render,
+                    [
+                        "--artifact-path",
+                        "unused.usdz",
+                        "--output-dir",
+                        "/tmp/unused-ray-source",
+                        "--ray-source",
+                        "gsplat",
+                        *extra,
+                    ],
+                )
+                self.assertNotEqual(result.exit_code, 0)
+                self.assertIn("--ray-source requires", result.output)

@@ -2674,7 +2674,7 @@ def test_ground_aggregator_preserves_abs_contract(rotation_lambda, grouped):
         }
     )
     modules = SimpleNamespace(available=ModuleLosses.available, losses=[])
-    road = object()
+    road = SimpleNamespace(name="road_gaussians_abs_mean", grows_with_camera_views=False)
     with (
         mock.patch.object(aggregation, "AccumulatorModuleLosses", return_value=modules),
         mock.patch.object(loss_producers, "make_loss", return_value=road),
@@ -2741,6 +2741,15 @@ def test_ground_production_accumulator_matches_abs_value_and_gradients(rotation_
         torch.testing.assert_close(actual, reference, atol=3e-5, rtol=2e-4)
 
 
+def _accumulator_with_producers(*producers) -> _ProductionLossAccumulator:
+    """An accumulator that runs only ``producers``, built without a loss config."""
+    accumulator = object.__new__(_ProductionLossAccumulator)
+    accumulator.in_accumulator = cast(Any, SimpleNamespace(losses=[]))
+    accumulator.accumulator_losses = list(producers)
+    accumulator.view_growing_names = frozenset()
+    return accumulator
+
+
 def test_ppisp_accumulator_entry_skips_the_legacy_return():
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA")
@@ -2761,9 +2770,7 @@ def test_ppisp_accumulator_entry_skips_the_legacy_return():
     torch.nn.Module.__init__(model)
     model.register_buffer("_device_indicator", raw.new_empty(0), persistent=False)
     model.post_processings = TypedModuleList([post_processing])
-    aggregator = object.__new__(_ProductionLossAccumulator)
-    aggregator.in_accumulator = SimpleNamespace(losses=[])
-    aggregator.accumulator_losses = [producer]
+    aggregator = _accumulator_with_producers(producer)
     with mock.patch.object(producer, "forward", side_effect=AssertionError("legacy forward must not run")):
         result = aggregator(step=0, model=model, results=SimpleNamespace(), target=SimpleNamespace())
     torch.testing.assert_close(result.compute_total(), raw.new_tensor(0.75))
@@ -2786,9 +2793,7 @@ def test_independent_legacy_compatibility_keeps_weighting_and_reduces_once():
     producer.should_run_fn.return_value = True
     producer.return_value = LossReturn(name=producer.name, lambda_=2.0, value=raw, reduce_fn=reducer)
     producer.accumulate.side_effect = lambda **kwargs: BaseRenderLoss.accumulate(producer, **kwargs)
-    aggregator = object.__new__(_ProductionLossAccumulator)
-    aggregator.in_accumulator = SimpleNamespace(losses=[])
-    aggregator.accumulator_losses = [producer]
+    aggregator = _accumulator_with_producers(producer)
     result = aggregator(
         step=0, model=SimpleNamespace(device=raw.device), results=SimpleNamespace(), target=SimpleNamespace()
     )
@@ -2821,9 +2826,7 @@ def test_generic_independent_accumulator_producer_needs_no_orchestrator_branch()
     producer = object.__new__(NewProducer)
     torch.nn.Module.__init__(producer)
     producer.name, producer.lambda_, producer.start_step = "new_loss", 2.0, 0
-    aggregator = object.__new__(_ProductionLossAccumulator)
-    aggregator.in_accumulator = SimpleNamespace(losses=[])
-    aggregator.accumulator_losses = [producer]
+    aggregator = _accumulator_with_producers(producer)
     result = aggregator(step=0, model=SimpleNamespace(device=raw.device), results=results, target=SimpleNamespace())
     torch.testing.assert_close(result.compute_total(), raw.new_tensor(8.0))
     result.compute_total().backward()
@@ -2847,9 +2850,7 @@ def test_generic_primitive_loss_accumulator_uses_shared_input_contract():
     producer = object.__new__(PrimitiveProducer)
     torch.nn.Module.__init__(producer)
     producer.name, producer.lambda_, producer.start_step = "primitive_loss", 3.0, 0
-    aggregator = object.__new__(_ProductionLossAccumulator)
-    aggregator.in_accumulator = SimpleNamespace(losses=[])
-    aggregator.accumulator_losses = [producer]
+    aggregator = _accumulator_with_producers(producer)
     result = aggregator(
         step=0,
         model=SimpleNamespace(device=raw.device),

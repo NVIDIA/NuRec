@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import queue
 
+from copy import copy
 from dataclasses import asdict, dataclass, fields, is_dataclass, replace
 from typing import Any, Callable, List, Literal, Optional, Self, Sequence, Tuple, TypeAlias, TypeVar, Union, cast
 
@@ -13,6 +15,8 @@ import numpy.typing as npt
 import torch
 import torch.nn.functional as F
 
+from gsplat.geometry.functional.pose import se3pose_from_matrix
+
 from ncore.data import (
     ConcreteCameraModelParametersUnion,
     ConcreteLidarModelParametersUnion,
@@ -20,6 +24,7 @@ from ncore.data import (
     OpenCVFisheyeCameraModelParameters,
     OpenCVPinholeCameraModelParameters,
 )
+from ncore.data import ShutterType as NCoreShutterType
 from ncore.impl.common.transformations import PoseInterpolator
 from ncore.sensors import (
     CameraModel,
@@ -31,15 +36,18 @@ from ncore.sensors import (
     camera_model_from_parameters,
     maybe_lidar_model_from_parameters,
 )
-from nurec.libs.geometry.kernels.pose import se3pose_from_matrix
 from nurec.libs.sensors.kernels.cameras import ShutterType, image_points_to_world_rays_shutter_pose
 from nurec.libs.sensors.kernels.lidars import generate_spinning_lidar_rays
+from nurec.libs.sensors.kernels.pose_calib import compute_poses_and_timestamps
+from nurec.utils.camera_batch_metadata import CameraBatchMetadata
 from nurec.utils.geometry import interpolate_se3_poses, se3_matrix_inverse, tquat_to_se3_matrix
 from nurec.utils.image_resolution import ImageResolutionTransform
 from nurec.utils.misc import assert_same_type, collate_fn, to_torch, unpack_optional
+from nurec.utils.pose_lm import PoseLMStash
 from nurec.utils.prober import get_global_prober
 from nurec.utils.profiling import ScopedTimer
 from nurec.utils.sensors import (
+    CameraModelComputations,
     RectSubsampledSensor,
     SensorModelComputations,
 )
@@ -54,6 +62,21 @@ from nurec.utils.types import (
     RayFlags,
     RigTrajectories,
 )
+
+
+@dataclass(kw_only=True, slots=True, frozen=True)
+class _CameraFramePoseTable:
+    """Uncalibrated start/end poses and timestamps of every frame of one camera at one subsample."""
+
+    subsample: Optional[RectSubsampled]
+    frame_range: range
+    T_sensor_world_startend: torch.Tensor  # (n_frames, 2, 4, 4)
+    translations: torch.Tensor  # (n_frames, 2, 3)
+    rotations: torch.Tensor  # (n_frames, 2, 4)
+    poses_tquat_startend: torch.Tensor  # (n_frames, 2, 7)
+    timestamps_startend_us: torch.Tensor  # (n_frames, 2)
+    timestamps_startend_us_cpu: torch.Tensor  # (n_frames, 2)
+    timestamps_startend_us_list: list[list[int]]
 
 
 _CAMERA_TIMESTAMP_LAYOUTS: dict[ShutterType, Literal["rows", "columns", "global"]] = {
@@ -405,14 +428,14 @@ class UnstructuredLidarTilingData:
 class RenderingData:
     """Data for rendering. Shared between camera and lidar.
 
-    Note: The `rays`, `poses_tquat_startend` and the underlying scene representation (e.g. 3D Gaussians)
-    should be in the same coordinate system. For example, the most common case is that it carries `rays`
-    in the NuRec space, the `poses_tquat_startend` is the transform from sensor to NuRec space, and the underlying
-    scene representation (e.g. 3D Gaussians) is also in the NuRec space.
+    Unless `rays_in_camera_space` is set, rays and scene geometry share a coordinate
+    system, and poses map sensor coordinates into that system.
 
     The fields are:
 
     - rays: Ray origins and directions for the camera or lidar. [Tensor[float32]]. (B, height, width, 6).
+        With rays_in_camera_space=True, rays are camera-local and poses map them to NuRec space.
+        This representation is only supported by global-shutter shared-scene camera inference.
     - sensor_model_parameters: List of model parameters for the camera or lidar if applicable. List of length B.
     - poses_tquat_startend: Start and end poses of the frame. [Tensor[float32]]. (B, 2, 7)
     - timestamps_startend_us: Start and end timestamps of the frame in microseconds. [Tensor[int64]]. (B, 2)
@@ -429,6 +452,7 @@ class RenderingData:
     """
 
     rays: torch.Tensor
+    rays_in_camera_space: bool = False
     sensor_model_parameters: list[ConcreteSensorModelParametersUnion | None]
     poses_tquat_startend: torch.Tensor  # (B, 2, 7)
     timestamps_startend_us: torch.Tensor  # (B, 2) - kept on GPU for GPU operations
@@ -447,9 +471,16 @@ class RenderingData:
     # Model-free unstructured LiDAR: prebuilt frame-context tiling tensors (built
     # in the dataloader worker; None for camera / structured lidar / no-model).
     unstructured_lidar_tiling: Optional[UnstructuredLidarTilingData] = None
+    # Only a complete ordered prepared group may consume this immutable payload.
+    # General slicing/collation/device conversion intentionally drops it.
+    camera_batch_metadata: CameraBatchMetadata | None = None
+    # Zero-based view position in that payload; None means this view has no prepared group identity.
+    camera_batch_index: int | None = None
 
     def __post_init__(self):
         B = self.rays.shape[0]
+        if self.rays_in_camera_space and self.rays_timestamp_layout != "global":
+            raise ValueError("Camera-local rays require global-shutter timestamps")
         assert self.rays.ndim == 4 and self.rays.shape[3] == 6, "Rays must be a 4D tensor (B, height, width, 6)"
         assert len(self.sensor_model_parameters) == B, "Model parameters must be a list of length B"
         assert self.poses_tquat_startend.shape == (B, 2, 7), "Poses must be a 3D tensor (B, 2, 7)"
@@ -489,10 +520,13 @@ class RenderingData:
             )
 
     def record_stream(self, stream: torch.cuda.Stream) -> None:
+        """Record CUDA consumers of rendering tensors and attached batch metadata for safe storage reuse."""
         self.rays.record_stream(stream)
         # skip self.sensor_model_parameters. Assumption: it doesn't contain any tensors.
         self.poses_tquat_startend.record_stream(stream)
         self.timestamps_startend_us.record_stream(stream)
+        if self.camera_batch_metadata is not None:
+            self.camera_batch_metadata.record_stream(stream)
         if self.rays_timestamps_us is not None:
             self.rays_timestamps_us.record_stream(stream)
         if self._rays_footprints is not None:
@@ -532,7 +566,7 @@ class RenderingData:
                 )
                 width, height = sensor_model.resolution.tolist()
                 elements = generate_grid_2d_indices((width, height), device=self.rays.device)
-                sensor_rays = sensor_model.pixels_to_camera_rays(elements).reshape(height, width, 3)
+                sensor_rays = sensor_model.pixels_to_camera_rays(elements).camera_rays.reshape(height, width, 3)
                 scales.append(sensor_rays[..., 2].reshape(height, width))
             self._distance_to_depth_scale = torch.stack(scales, dim=0).unsqueeze(-1)
         return self._distance_to_depth_scale
@@ -556,6 +590,14 @@ class RenderingData:
         seq: List[Self],
         device: torch.device = torch.device("cpu"),
     ) -> Self:
+        """Combine a nonempty ordered sequence on ``device``, retaining CPU timestamp copies.
+
+        Preserve the ray timestamp layout only when every input agrees. The
+        rebuilt result drops prepared camera-group metadata and its view index:
+        collation does not establish an identity for a complete prepared group.
+        """
+        if any(item.rays_in_camera_space != seq[0].rays_in_camera_space for item in seq):
+            raise ValueError("Cannot collate camera-space and world-space rays")
         if any(item.rays_timestamps_us is None for item in seq):
             rays_timestamps_us = None
         else:
@@ -591,6 +633,7 @@ class RenderingData:
             )
         return cls(
             rays=collate_fn([item.rays for item in seq], device),
+            rays_in_camera_space=seq[0].rays_in_camera_space,
             sensor_model_parameters=[p for item in seq for p in item.sensor_model_parameters],
             poses_tquat_startend=collate_fn([item.poses_tquat_startend for item in seq], device),
             timestamps_startend_us=timestamps_startend_us,
@@ -608,8 +651,16 @@ class RenderingData:
         )
 
     def to(self, *args, **kwargs) -> Self:
+        """Rebuild with tensor ``to`` options, retaining CPU timestamps and sensor parameters.
+
+        Ray timestamp layout is preserved. Invocation-specific prepared camera
+        metadata and its view index are omitted because device/dtype conversion
+        does not preserve the prepared group's storage and identity contract.
+        Tensor storage may still be shared when the requested conversion is a no-op.
+        """
         return self.__class__(
             rays=self.rays.to(*args, **kwargs),
+            rays_in_camera_space=self.rays_in_camera_space,
             sensor_model_parameters=self.sensor_model_parameters,
             rays_timestamp_layout=self.rays_timestamp_layout,
             poses_tquat_startend=self.poses_tquat_startend.to(*args, **kwargs),
@@ -638,6 +689,7 @@ class RenderingData:
 
         return self.__class__(
             rays=self.rays[item],
+            rays_in_camera_space=self.rays_in_camera_space,
             sensor_model_parameters=self.sensor_model_parameters[item],
             rays_timestamp_layout=self.rays_timestamp_layout,
             poses_tquat_startend=self.poses_tquat_startend[item],
@@ -655,6 +707,43 @@ class RenderingData:
             if self.unstructured_lidar_tiling is not None
             else None,
         )
+
+
+class FullImageCropCache:
+    """Read-only full-image rectangles shared by camera frames during training."""
+
+    def __init__(self) -> None:
+        self._rects: dict[tuple[ImageResolutionTransform, torch.device], RectSubsampled] = {}
+
+    def transfer(self, rect: RectSubsampled, *args, **kwargs) -> RectSubsampled:
+        """Move ``rect`` as ``rect.to(*args, **kwargs)`` would, uploading a full-image rectangle only once.
+
+        - Cached: a rectangle that covers the whole resized image, moved to a CUDA device given as one
+          positional ``torch.device``, with no keyword other than ``non_blocking``.
+        - Any other call is forwarded to ``rect.to``.
+        - A cached rectangle's tensors are shared by every frame with the same image transform on that
+          device: do not modify them in place.
+        """
+        geometry = rect.image_transform
+        if (
+            len(args) != 1
+            or not isinstance(device := args[0], torch.device)
+            or device.type != "cuda"
+            or kwargs.keys() - {"non_blocking"}
+            or geometry.output_resolution != geometry.resized_pre_crop_resolution
+        ):
+            return rect.to(*args, **kwargs)
+        if device.index is None:
+            device = torch.device("cuda", torch.cuda.current_device())
+        key = (geometry, device)
+        cached = self._rects.get(key)
+        if cached is None:
+            # Training may save these tensors for backward after an inference-only validation pass.
+            with torch.inference_mode(False):
+                # Finish the first upload before sharing it with other streams.
+                cached = rect.to(device)
+            cached = self._rects.setdefault(key, cached)
+        return copy(cached)
 
 
 @dataclass(kw_only=True, slots=True)
@@ -689,11 +778,6 @@ class FrameMeta:
     # Tensor version that will be used for cuda, populated automatically
     unique_frame_idx_tensor: torch.Tensor | None = None
 
-    # Pre-built 2-element tensor [unique_sensor_idx, unique_frame_idx] used by
-    # renderers to avoid a fresh `torch.tensor([...], device=cuda)` allocation
-    # on every render call (not permitted during `torch.cuda.graph` capture).
-    unique_sensor_frame_idx_tensor: torch.Tensor | None = None
-
     # Stringified version of the unique sensor index, used to index sensor_models as a nn.ModuleDict.
     unique_sensor_idx_str: str | None = None
 
@@ -701,18 +785,6 @@ class FrameMeta:
         if self.unique_frame_idx_tensor is None:
             self.unique_frame_idx_tensor = (
                 torch.tensor([self.unique_frame_idx], dtype=torch.int32) if self.unique_frame_idx != -1 else None
-            )
-        if self.unique_sensor_frame_idx_tensor is None:
-            # Always populated (no `unique_frame_idx == -1` sentinel gating):
-            # downstream consumers in `renderers.py` and `gsplat_renderer.py` read
-            # this field unconditionally and pass it to gsplat kernels
-            # that expect an int32 `[sensor_idx, frame_idx]` tensor — the same
-            # `[sensor_idx, -1]` shape the pre-MR call sites unconditionally
-            # constructed. Does NOT mirror the sibling `unique_frame_idx_tensor`
-            # gating: that field's consumers (e.g. `nurec/utils/sensors/sensors.py`)
-            # explicitly handle `None`; this field's consumers don't.
-            self.unique_sensor_frame_idx_tensor = torch.tensor(
-                [self.unique_sensor_idx, self.unique_frame_idx], dtype=torch.int32
             )
         if self.unique_sensor_idx_str is None:
             self.unique_sensor_idx_str = str(self.unique_sensor_idx)
@@ -746,21 +818,24 @@ class FrameMeta:
     ) -> List[Self]:
         return [s.to(device) for s in seq]
 
-    def to(self, *args, **kwargs) -> Self:
+    def to(self, *args, crop_cache: FullImageCropCache | None = None, **kwargs) -> Self:
+        subsample = self.subsample
+        if subsample is not None:
+            if crop_cache is None:
+                subsample = subsample.to(*args, **kwargs)
+            else:
+                subsample = crop_cache.transfer(subsample, *args, **kwargs)
         return self.__class__(
             unique_sensor_idx=self.unique_sensor_idx,
             unique_frame_idx=self.unique_frame_idx,
             training_frame_idx=self.training_frame_idx,
             logical_sensor_id=self.logical_sensor_id,
-            subsample=self.subsample.to(*args, **kwargs) if self.subsample is not None else None,
+            subsample=subsample,
             T_offset_nurec_startend=self.T_offset_nurec_startend.to(*args, **kwargs)
             if self.T_offset_nurec_startend is not None
             else None,
             unique_frame_idx_tensor=self.unique_frame_idx_tensor.to(*args, **kwargs)
             if self.unique_frame_idx_tensor is not None
-            else None,
-            unique_sensor_frame_idx_tensor=self.unique_sensor_frame_idx_tensor.to(*args, **kwargs)
-            if self.unique_sensor_frame_idx_tensor is not None
             else None,
             unique_sensor_idx_str=self.unique_sensor_idx_str,
         )
@@ -770,8 +845,6 @@ class FrameMeta:
             self.T_offset_nurec_startend.record_stream(stream)
         if self.unique_frame_idx_tensor is not None:
             self.unique_frame_idx_tensor.record_stream(stream)
-        if self.unique_sensor_frame_idx_tensor is not None:
-            self.unique_sensor_frame_idx_tensor.record_stream(stream)
 
 
 @dataclass(kw_only=True, slots=True, frozen=True)
@@ -1287,9 +1360,9 @@ class DataBatch:
                 labels=CameraFrameLabels.collate_fn([item.labels for item in seq], device),
             )
 
-        def to(self, *args, **kwargs) -> Self:
+        def to(self, *args, crop_cache: FullImageCropCache | None = None, **kwargs) -> Self:
             return self.__class__(
-                meta=[meta.to(*args, **kwargs) for meta in self.meta],
+                meta=[meta.to(*args, crop_cache=crop_cache, **kwargs) for meta in self.meta],
                 labels=self.labels.to(*args, **kwargs),
             )
 
@@ -1401,12 +1474,12 @@ class DataBatch:
             lidar=lidar,
         )
 
-    def to(self, *args, **kwargs) -> Self:
+    def to(self, *args, crop_cache: FullImageCropCache | None = None, **kwargs) -> Self:
         return self.__class__(
             idx=self.idx,
             worker_id=self.worker_id,
             sequence_id=self.sequence_id,
-            camera=self.camera.to(*args, **kwargs) if self.camera is not None else None,
+            camera=self.camera.to(*args, crop_cache=crop_cache, **kwargs) if self.camera is not None else None,
             lidar=self.lidar.to(*args, **kwargs) if self.lidar is not None else None,
         )
 
@@ -1490,9 +1563,9 @@ class DataAndRenderingBatch:
             rendering=rendering,
         )
 
-    def to(self, *args, **kwargs) -> Self:
+    def to(self, *args, crop_cache: FullImageCropCache | None = None, **kwargs) -> Self:
         return self.__class__(
-            data=self.data.to(*args, **kwargs),
+            data=self.data.to(*args, crop_cache=crop_cache, **kwargs),
             rendering=self.rendering.to(*args, **kwargs) if self.rendering is not None else None,
         )
 
@@ -1517,6 +1590,31 @@ class DataAndRenderingBatch:
                 elif is_dataclass(f):
                     q.put(f)
         return self
+
+
+def move_batch_to_device(batch, device: torch.device, crop_cache: FullImageCropCache):
+    if isinstance(batch, list):
+        return [move_batch_to_device(sample, device, crop_cache) for sample in batch]
+    if isinstance(batch, (DataBatch, DataAndRenderingBatch)):
+        return batch.to(device, non_blocking=True, crop_cache=crop_cache)
+    return batch.to(device, non_blocking=True)
+
+
+class _PoseLMRayGradientTap(torch.autograd.Function):
+    """The camera rays of a pose-LM frame, built without the pose chain (see PoseLM in nurec/utils/optim.py).
+
+    The input is the rays (built under no_grad) as a gradient leaf; the output is a fresh tensor sharing its memory, so
+    the consumers read the same values. The pose-LM stash's hook on the output receives the summed loss gradient of
+    the rays (the engine adds every consumer's gradient into the node's input before the hook runs, as it did on the ray
+    kernel's output), and the backward returns no gradient for the leaf: nothing accumulates into a ``.grad``."""
+
+    @staticmethod
+    def forward(ctx: Any, rays: torch.Tensor) -> torch.Tensor:  # type: ignore[override]
+        return rays.detach()  # an alias of the leaf's memory: no copy
+
+    @staticmethod
+    def backward(ctx: Any, grad: torch.Tensor) -> None:  # type: ignore[override]
+        return None
 
 
 # Note(ruilong): temporarily place this class here because NCORETrainDataset depends on it.
@@ -1571,6 +1669,24 @@ class CameraFreePoseViewGeometry(torch.nn.Module):
             torch.nn.init.zeros_(self.embeds.weight)
 
         self.cached_sensor_subsample: dict[tuple[Optional[RectSubsampled], int], ConcreteCameraModelsUnion] = {}
+
+        # Per-pixel ray-gradient stash for the Levenberg-Marquardt pose step (nurec/utils/pose_lm.py). Off by default;
+        # when on, every grad-recording ray construction of a calibrated frame keeps that frame's world rays, per-pixel
+        # rotations and (through a backward hook) the rays' loss gradients. One frame per step: a new stash replaces the
+        # previous one.
+        self.pose_lm_stash_enabled: bool = False
+        self.pose_lm_stash: Optional[PoseLMStash] = None
+        # Set by FreePoseCalib.configure_optimizers. before_read is called before a pose offset is read (PoseLM's
+        # side-stream wait, documented on PoseLM); the state-dict hook does the same for checkpoints.
+        self.pose_lm_before_read: Optional[Callable[[], None]] = None
+        self.pose_lm_state_dict_hook: Optional[torch.utils.hooks.RemovableHandle] = None
+
+        # Uncalibrated per-frame poses are a pure function of (frame, subsample), so they are computed for all
+        # frames of a sensor in one batched kernel call and looked up per step. One table is kept per sensor and
+        # inference mode (inference tensors cannot be saved for backward), and it is only built for a subsample
+        # repeated on consecutive lookups, so per-step random crops neither build nor accumulate tables.
+        self.cached_frame_pose_tables: dict[tuple[str, bool], _CameraFramePoseTable] = {}
+        self.frame_pose_table_last_subsample: dict[tuple[str, bool], Optional[RectSubsampled]] = {}
 
     @staticmethod
     def from_rig_trajectories(
@@ -1627,25 +1743,26 @@ class CameraFreePoseViewGeometry(torch.nn.Module):
             timestamps_startend_us_allviews.append(timestamps_us)
 
             T_sensor_rig_np = camera_calibration.T_sensor_rig.cpu().numpy()
-            for frame_idx, timestamp_us in enumerate(timestamps_us):
+            num_frames = timestamps_us.shape[0]
+            if num_frames:
                 if interp_with_rig:
-                    T_rig_world_startend = pose_interpolator.interpolate_to_timestamps(timestamp_us.cpu())
+                    T_rig_world_startend = pose_interpolator.interpolate_to_timestamps(timestamps_us.cpu().reshape(-1))
                 else:
-                    # directly fetch the per-frame pose
-                    T_rig_world_startend = poses[frame_idx].numpy()
+                    T_rig_world_startend = poses[:num_frames].numpy().reshape(-1, 4, 4)
                 T_sensor_world_startend = world_to_nurec.transform_poses(T_rig_world_startend @ T_sensor_rig_np)
-                T_sensor_world_startend_allviews.append(torch.from_numpy(T_sensor_world_startend).to(torch.float32))
+                T_sensor_world_startend_allviews.append(
+                    torch.from_numpy(T_sensor_world_startend).to(torch.float32).reshape(num_frames, 2, 4, 4)
+                )
 
             # Build map from sensor id to a range of unique frame indices that can be used to recover the slices of
             # T_sensor_world_startend_allviews and timestamps_startend_us_allviews belonging to a specific sensor.
-            num_frames = timestamps_us.shape[0]
             sensor_ids_to_frame_range[sensor_id] = range(
                 unique_frame_start_index, unique_frame_start_index + num_frames
             )
             unique_frame_start_index += num_frames
 
         return CameraFreePoseViewGeometry(
-            T_sensor_world_startend_allviews=torch.stack(T_sensor_world_startend_allviews, dim=0),
+            T_sensor_world_startend_allviews=torch.cat(T_sensor_world_startend_allviews, dim=0),
             timestamps_startend_us_allviews=torch.cat(timestamps_startend_us_allviews, dim=0),
             sensor_models=sensor_models,
             sensor_ids_to_frame_range=sensor_ids_to_frame_range,
@@ -1697,7 +1814,7 @@ class CameraFreePoseViewGeometry(torch.nn.Module):
         """
         width, height = sensor_model.resolution.tolist()
         elements = generate_grid_2d_indices((width, height), device=device)
-        sensor_rays = sensor_model.pixels_to_camera_rays(elements)
+        sensor_rays = sensor_model.pixels_to_camera_rays(elements).camera_rays
         elements = elements.reshape(height, width, 2)
         sensor_rays = sensor_rays.reshape(height, width, 3)
         return elements, sensor_rays
@@ -1706,6 +1823,8 @@ class CameraFreePoseViewGeometry(torch.nn.Module):
         """
         Get the calibrated poses for a given frame.
         """
+        if self.pose_lm_before_read is not None:
+            self.pose_lm_before_read()  # the side-stream pose step's last write first
         return SensorModelComputations.get_poses_calib(
             embeds=self.embeds,
             T_sensor_world_startend_allviews=self.T_sensor_world_startend_allviews,
@@ -1725,6 +1844,8 @@ class CameraFreePoseViewGeometry(torch.nn.Module):
         """
         Get the poses and timestamps for a given frame.
         """
+        if self.pose_lm_before_read is not None:
+            self.pose_lm_before_read()  # the side-stream pose step's last write first
         return SensorModelComputations.get_poses_and_timestamps_startend(
             subsample=meta.subsample,
             embeds=self.embeds,
@@ -1740,6 +1861,99 @@ class CameraFreePoseViewGeometry(torch.nn.Module):
             is_lidar=False,
             enable_torch_compile=enable_torch_compile,
         )
+
+    def _get_frame_pose_table(self, meta: FrameMeta) -> Optional[_CameraFramePoseTable]:
+        """Get (building on first use) the uncalibrated pose table of the sensor and subsample of `meta`."""
+        device = self.T_sensor_world_startend_allviews.device
+        if not self.T_sensor_world_startend_allviews.is_cuda or meta.unique_frame_idx < 0:
+            return None
+        unique_sensor_idx_str = unpack_optional(meta.unique_sensor_idx_str)
+        key = (unique_sensor_idx_str, torch.is_inference_mode_enabled())
+        subsample = meta.subsample
+        repeated_subsample = (
+            key in self.frame_pose_table_last_subsample and self.frame_pose_table_last_subsample[key] == subsample
+        )
+        self.frame_pose_table_last_subsample[key] = subsample
+        table = self.cached_frame_pose_tables.get(key)
+        if (
+            table is not None
+            and (table.subsample is subsample or table.subsample == subsample)
+            and meta.unique_frame_idx in table.frame_range
+            and table.T_sensor_world_startend.device == device
+        ):
+            return table
+        if not repeated_subsample:
+            return None
+
+        frame_range = next(
+            (r for r in self.sensor_ids_to_frame_range.values() if meta.unique_frame_idx in r),
+            None,
+        )
+        if frame_range is None:
+            return None
+
+        shutter_type = cast(NCoreShutterType, self.sensor_models[unique_sensor_idx_str].shutter_type)
+        n_frames = len(frame_range)
+        with torch.no_grad():
+            frame_idx = torch.arange(frame_range.start, frame_range.stop, dtype=torch.int32, device=device)
+            T_sensor_world_startend, timestamps_startend_us = compute_poses_and_timestamps(
+                self.T_sensor_world_startend_allviews,
+                None,
+                frame_idx,
+                subsample.rect_points_lb.to(device).unsqueeze(0).expand(n_frames, 2, 2).contiguous()
+                if subsample is not None
+                else None,
+                subsample.resolution.to(device).unsqueeze(0).expand(n_frames, 2).contiguous()
+                if subsample is not None
+                else None,
+                self.timestamps_startend_us_allviews,
+                shutter_type.value,
+                False,
+            )
+            translations, rotations = se3pose_from_matrix(T_sensor_world_startend.reshape(-1, 4, 4))
+            translations = translations.reshape(n_frames, 2, 3)
+            rotations = rotations.reshape(n_frames, 2, 4)
+
+        covers_full_shutter_range = (
+            subsample.covers_full_shutter_range(shutter_type) if subsample is not None else False
+        )
+        frame_timestamps = self.timestamps_startend_us_allviews_cpu[
+            frame_range.start : frame_range.stop : frame_range.step
+        ]
+        if subsample is None:
+            timestamps_startend_us_cpu = frame_timestamps.clone()
+        elif shutter_type == NCoreShutterType.GLOBAL:
+            timestamps_startend_us_cpu = frame_timestamps[:, :1].expand(-1, 2).clone()
+        else:
+            frame_start = frame_timestamps[:, 0]
+            frame_duration = frame_timestamps[:, 1] - frame_start
+            if covers_full_shutter_range:
+                rounded_duration = frame_duration.to(torch.float32).to(torch.int64)
+                timestamps_startend_us_cpu = torch.stack((frame_start, frame_start + rounded_duration), dim=1)
+            else:
+                relative_times = (
+                    CameraModelComputations.image_points_relative_frame_times_kernel(
+                        subsample.rect_points_lb_cpu, subsample.resolution_cpu, shutter_type
+                    )
+                    .sort(dim=0)
+                    .values
+                )
+                timestamps_startend_us_cpu = (
+                    frame_start[:, None] + (relative_times[None, :] * frame_duration[:, None]).long()
+                )
+        table = _CameraFramePoseTable(
+            subsample=subsample,
+            frame_range=frame_range,
+            T_sensor_world_startend=T_sensor_world_startend,
+            translations=translations,
+            rotations=rotations,
+            poses_tquat_startend=torch.cat([translations, rotations], dim=2),
+            timestamps_startend_us=timestamps_startend_us,
+            timestamps_startend_us_cpu=timestamps_startend_us_cpu,
+            timestamps_startend_us_list=timestamps_startend_us_cpu.tolist(),
+        )
+        self.cached_frame_pose_tables[key] = table
+        return table
 
     @ScopedTimer("CameraFreePoseViewGeometry/to_rendering_data")
     def to_rendering_data(
@@ -1759,6 +1973,13 @@ class CameraFreePoseViewGeometry(torch.nn.Module):
         * startend poses and timestamps for the given frame in the subsampled domain.
         * sensor model in the subsampled domain.
         """
+        # Several frames are refused only when they would be recorded: the stash holds one frame. A render that records
+        # nothing (no grad mode, calibration skipped or off, frozen pose offsets) may carry several.
+        if data_batch.b != 1 and self._records_pose_lm(skip_calib):
+            raise RuntimeError(
+                f"CameraFreePoseViewGeometry: the pose-LM ray stash holds one frame per step, the batch has {data_batch.b} "
+                "camera frames (set the training batch to one camera frame or turn the pose-LM optimizer off)"
+            )
         if data_batch.b == 1:
             return self._to_rendering_data_single_batch(
                 data_batch,
@@ -1797,22 +2018,52 @@ class CameraFreePoseViewGeometry(torch.nn.Module):
         """
         assert data_batch.b == 1, "Only one frame is supported"
         meta = data_batch.meta[0]
+        enable_calib = self.enable_calib and not skip_calib
 
-        with ScopedTimer("CameraFreePoseViewGeometry/to_rendering_data/get_poses_and_timestamps_startend"):
-            enable_calib = self.enable_calib and not skip_calib
+        # Record this frame for the pose-LM step when the stash is on and the pose offset is being trained.
+        record_pose_lm = self._records_pose_lm(skip_calib)
+        # A recorded frame's poses and rays are built without autograd (the pose step reads the rays' gradient only;
+        # the pose offsets' own gradient would be computed for nothing) and the rays become a gradient leaf below.
+        # Everything downstream (the renderer's view matrix, the ground loss) then sees detached poses, whose gradient
+        # PoseLM does not read.
+        pose_chain_grad: contextlib.AbstractContextManager[Any] = (
+            torch.no_grad() if record_pose_lm else contextlib.nullcontext()
+        )
 
-            # Mimic querying data stored in the rig module.
-            pose_and_timestamps_startend_return = self.get_poses_and_timestamps_startend(
-                meta, enable_calib, enable_torch_compile=enable_torch_compile
+        with (
+            ScopedTimer("CameraFreePoseViewGeometry/to_rendering_data/get_poses_and_timestamps_startend"),
+            pose_chain_grad,
+        ):
+            # Only calibration-free modules use the table: with `embeds`, the per-frame path keeps them in the
+            # autograd graph even when calibration is skipped, so all DDP ranks reduce the same parameters.
+            pose_table = (
+                self._get_frame_pose_table(meta)
+                if self.embeds is None and pose_correction is None and meta.T_offset_nurec_startend is None
+                else None
             )
+            if pose_table is not None:
+                table_idx = meta.unique_frame_idx - pose_table.frame_range.start
+                T_sensor_world_startend = pose_table.T_sensor_world_startend[table_idx]
+                timestamps_startend_us = pose_table.timestamps_startend_us[table_idx]
+                # Fresh tensors for the returned `RenderingData` so consumers cannot mutate the table.
+                timestamps_startend_us_gpu = pose_table.timestamps_startend_us[table_idx : table_idx + 1].clone()
+                timestamps_startend_us_cpu = pose_table.timestamps_startend_us_cpu[table_idx : table_idx + 1].clone()
+                start_timestamp_us, end_timestamp_us = pose_table.timestamps_startend_us_list[table_idx]
+            else:
+                # Mimic querying data stored in the rig module.
+                pose_and_timestamps_startend_return = self.get_poses_and_timestamps_startend(
+                    meta, enable_calib, enable_torch_compile=enable_torch_compile
+                )
 
-            T_sensor_world_startend = pose_and_timestamps_startend_return.T_sensor_world_startend
-            timestamps_startend_us = pose_and_timestamps_startend_return.timestamps_startend_us
-            timestamps_startend_us_gpu = pose_and_timestamps_startend_return.timestamps_startend_us_gpu
-            timestamps_startend_us_cpu = pose_and_timestamps_startend_return.timestamps_startend_us_cpu
-            if pose_correction is not None:
-                # Calibration must see timestamps after rolling-shutter crop adjustment.
-                T_sensor_world_startend = pose_correction(T_sensor_world_startend, timestamps_startend_us, meta)
+                T_sensor_world_startend = pose_and_timestamps_startend_return.T_sensor_world_startend
+                timestamps_startend_us = pose_and_timestamps_startend_return.timestamps_startend_us
+                timestamps_startend_us_gpu = pose_and_timestamps_startend_return.timestamps_startend_us_gpu
+                timestamps_startend_us_cpu = pose_and_timestamps_startend_return.timestamps_startend_us_cpu
+                if pose_correction is not None:
+                    # Calibration must see timestamps after rolling-shutter crop adjustment.
+                    T_sensor_world_startend = pose_correction(T_sensor_world_startend, timestamps_startend_us, meta)
+                timestamps_cpu = timestamps_startend_us_cpu.flatten()
+                start_timestamp_us, end_timestamp_us = int(timestamps_cpu[0].item()), int(timestamps_cpu[1].item())
 
         with ScopedTimer("CameraFreePoseViewGeometry/to_rendering_data/cache_sensor_params"):
             subsample_unique_sensor_idx = (meta.subsample, meta.unique_sensor_idx)
@@ -1860,15 +2111,27 @@ class CameraFreePoseViewGeometry(torch.nn.Module):
                         "sensorlib_parameters": sensorlib_parameters,
                     }
 
-        with ScopedTimer("CameraFreePoseViewGeometry/to_rendering_data/se3pose_from_matrix"):
-            translations, rotations = se3pose_from_matrix(T_sensor_world_startend)
-            poses_tquat_startend = torch.cat([translations, rotations], dim=1)
-            poses_tquat_startend = poses_tquat_startend.unsqueeze(0)
+        with ScopedTimer("CameraFreePoseViewGeometry/to_rendering_data/se3pose_from_matrix"), pose_chain_grad:
+            if pose_table is not None:
+                translations = pose_table.translations[table_idx]
+                rotations = pose_table.rotations[table_idx]
+                poses_tquat_startend = pose_table.poses_tquat_startend[table_idx : table_idx + 1].clone()
+            else:
+                translations, rotations = se3pose_from_matrix(T_sensor_world_startend)
+                poses_tquat_startend = torch.cat([translations, rotations], dim=1)
+                poses_tquat_startend = poses_tquat_startend.unsqueeze(0)
 
-        with ScopedTimer("CameraFreePoseViewGeometry/to_rendering_data/pixels_to_world_rays_shutter_pose"):
-            timestamps_cpu = timestamps_startend_us_cpu.flatten()
+        if record_pose_lm and pose_correction is not None:
+            raise RuntimeError(
+                "CameraFreePoseViewGeometry: the pose-LM ray stash assumes the calibration delta is the last factor of "
+                "the camera pose (T_recorded @ delta); a pose_correction applied after it is not supported"
+            )
 
-            (world_rays, timestamps_us, _, _) = image_points_to_world_rays_shutter_pose(
+        with (
+            ScopedTimer("CameraFreePoseViewGeometry/to_rendering_data/pixels_to_world_rays_shutter_pose"),
+            pose_chain_grad,
+        ):
+            (world_rays, timestamps_us, _, poses_rotation) = image_points_to_world_rays_shutter_pose(
                 image_points=None,
                 projection=sensorlib_parameters.projection,
                 external_distortion=sensorlib_parameters.external_distortion,
@@ -1878,9 +2141,12 @@ class CameraFreePoseViewGeometry(torch.nn.Module):
                     start_pose=Pose(translation=translations[0], rotation=rotations[0]),
                     end_pose=Pose(translation=translations[1], rotation=rotations[1]),
                 ),
-                start_timestamp_us=int(timestamps_cpu[0].item()),
-                end_timestamp_us=int(timestamps_cpu[1].item()),
+                start_timestamp_us=start_timestamp_us,
+                end_timestamp_us=end_timestamp_us,
                 return_timestamps=True,
+                # Per-pixel interpolated poses: the kernel computes them in any case, they are returned only for the
+                # pose-LM stash (the call is otherwise unchanged).
+                return_poses=record_pose_lm,
             )
 
         if global_step_for_prober is not None:
@@ -1893,8 +2159,27 @@ class CameraFreePoseViewGeometry(torch.nn.Module):
                     world_rays_grad=world_rays,
                 )
             ) is not None:
+                if record_pose_lm:
+                    raise RuntimeError(
+                        "CameraFreePoseViewGeometry: gradient probing of the camera rays follows the pose chain, which "
+                        "the pose-LM step builds without autograd; probe with an Adam calibration (model/calib="
+                        "free_pose)"
+                    )
                 # Connect the gradient probing to the rest of the computation graph
                 (world_rays,) = prober_result
+
+        if record_pose_lm:
+            # the rays as a gradient leaf; the stash's hook below sits on the tap's output, so it receives the summed
+            # gradient of every consumer once, as it does on the ray kernel's output
+            world_rays = _PoseLMRayGradientTap.apply(unpack_optional(world_rays).detach().requires_grad_(True))
+        if record_pose_lm:
+            self._record_pose_lm_stash(
+                unpack_optional(world_rays),
+                unpack_optional(poses_rotation),
+                unique_frame_idx=int(meta.unique_frame_idx),
+                width=int(sensorlib_parameters.resolution[0]),
+                height=int(sensorlib_parameters.resolution[1]),
+            )
 
         rays = unpack_optional(world_rays)  # camera rays are in nurec space
         rays = rays.reshape(sensorlib_parameters.resolution[1], sensorlib_parameters.resolution[0], 6)
@@ -1914,6 +2199,69 @@ class CameraFreePoseViewGeometry(torch.nn.Module):
             _rays_footprints=footprints.unsqueeze(0),
             timestamps_startend_us_cpu=timestamps_startend_us_cpu,
         )
+
+    def _records_pose_lm(self, skip_calib: bool) -> bool:
+        """Whether a render through this geometry records its frame for the pose-LM step: the stash is on, the
+        calibration applies to this render (on, not skipped), grad mode is on and the pose offsets are trained."""
+        return (
+            self.pose_lm_stash_enabled
+            and self.enable_calib
+            and not skip_calib
+            and torch.is_grad_enabled()
+            and self.embeds is not None
+            and self.embeds.weight.requires_grad
+        )
+
+    def _record_pose_lm_stash(
+        self,
+        world_rays: torch.Tensor,
+        poses_rotation: torch.Tensor,
+        *,
+        unique_frame_idx: int,
+        width: int,
+        height: int,
+    ) -> None:
+        """Stash this frame's world rays and per-pixel rotations, and hook the rays' gradient.
+
+        The hook sits on the full (N, 6) world-ray tensor every consumer reads (the renderer, the sky environment map and
+        the post-processing all take views of it), so it receives the summed loss gradient of each pixel's ray."""
+        if not world_rays.requires_grad:
+            raise RuntimeError(
+                f"CameraFreePoseViewGeometry: frame {unique_frame_idx}'s world rays carry no gradient although the pose "
+                "row is trained; the pose-LM step needs the ray gradients"
+            )
+        stash = PoseLMStash(
+            unique_frame_idx=unique_frame_idx,
+            width=width,
+            height=height,
+            rays=world_rays.detach(),
+            rotations_xyzw=poses_rotation.detach(),
+        )
+        world_rays.register_hook(stash.receive_gradient)
+        self.pose_lm_stash = stash
+
+    def peek_pose_lm_stash(self) -> Optional[PoseLMStash]:
+        """The current stash without taking it (PoseLM.steps_without_gradient)."""
+        return self.pose_lm_stash
+
+    def take_pose_lm_stash(self) -> Optional[PoseLMStash]:
+        """Hand the current stash to the pose step and clear it (None when no frame was recorded)."""
+        stash, self.pose_lm_stash = self.pose_lm_stash, None
+        return stash
+
+    def attach_pose_lm_render(self, unique_frame_idx: int, distance: torch.Tensor, opacity: torch.Tensor) -> None:
+        """The rendered hit distance and opacity of the frame whose rays were stashed in this forward.
+
+        A no-op when the stash is off or this forward recorded no frame (e.g. the first frame under
+        skip_first_pose_delta, or a frozen calibration). A stash of another frame is a stale stash: refused."""
+        if not self.pose_lm_stash_enabled or self.pose_lm_stash is None:
+            return
+        if self.pose_lm_stash.unique_frame_idx != unique_frame_idx:
+            raise RuntimeError(
+                f"CameraFreePoseViewGeometry: the pose-LM stash holds frame {self.pose_lm_stash.unique_frame_idx} but "
+                f"the render is of frame {unique_frame_idx}; a stash was not consumed by the pose step"
+            )
+        self.pose_lm_stash.attach_render(distance, opacity)
 
 
 # Note(ruilong): temporarily place this class here because NCORETrainDataset depends on it.
@@ -2019,13 +2367,16 @@ class LidarFreePoseViewGeometry(torch.nn.Module):
             timestamps_startend_us_allviews.append(timestamps_us)
 
             T_sensor_rig_np = lidar_calibration.T_sensor_rig.cpu().numpy()
-            for timestamp_us in timestamps_us:
-                T_rig_world_startend = pose_interpolator.interpolate_to_timestamps(timestamp_us.cpu())
+            num_frames = timestamps_us.shape[0]
+            if num_frames:
+                T_rig_world_startend = pose_interpolator.interpolate_to_timestamps(timestamps_us.cpu().reshape(-1))
                 T_sensor_world_startend = world_to_nurec.transform_poses(T_rig_world_startend @ T_sensor_rig_np)
-                T_sensor_world_startend_allviews.append(torch.from_numpy(T_sensor_world_startend).to(torch.float32))
+                T_sensor_world_startend_allviews.append(
+                    torch.from_numpy(T_sensor_world_startend).to(torch.float32).reshape(num_frames, 2, 4, 4)
+                )
 
         return LidarFreePoseViewGeometry(
-            T_sensor_world_startend_allviews=torch.stack(T_sensor_world_startend_allviews, dim=0),
+            T_sensor_world_startend_allviews=torch.cat(T_sensor_world_startend_allviews, dim=0),
             timestamps_startend_us_allviews=torch.cat(timestamps_startend_us_allviews, dim=0),
             sensor_models=sensor_models,
             enable_calib=enable_calib,
@@ -2094,7 +2445,7 @@ class LidarFreePoseViewGeometry(torch.nn.Module):
         # Note(ruilong): be careful that elements in NCore are expected to be (row, col) indices
         # which is effectively y-x order.
         elements = generate_grid_2d_indices((width, height), order="yx", device=device)
-        sensor_rays = sensor_model.elements_to_sensor_rays(elements)
+        sensor_rays = sensor_model.elements_to_sensor_rays(elements).sensor_rays
         elements = elements.reshape(height, width, 2)
         sensor_rays = sensor_rays.reshape(height, width, 3)
         return elements, sensor_rays

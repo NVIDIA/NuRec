@@ -286,13 +286,6 @@ py_library(
     name = "sensor_models",
     srcs = [
         "models/__init__.py",
-        # cameras subpackage
-        "models/cameras/__init__.py",
-        "models/cameras/camera_model.py",
-        "models/cameras/fisheye.py",
-        "models/cameras/ftheta.py",
-        "models/cameras/image_frame.py",
-        "models/cameras/pinhole.py",
         # lidars subpackage
         "models/lidars/__init__.py",
         "models/lidars/lidar_frame.py",
@@ -306,10 +299,10 @@ py_library(
     ],
     visibility = ["//:core_package_group"],
     deps = [
-        ":camera_kernels",
         ":kernels_common",
         ":lidar_kernels",
         "//nurec/libs/geometry/kernels:pylib",
+        "@gsplat//:pylib",
         pip_requirement("numpy"),
         pip_requirement("torch"),
     ],
@@ -375,16 +368,6 @@ pytest_test(
 )
 
 pytest_test(
-    name = "camera_batch_device_test",
-    srcs = ["kernels/cameras/camera_batch_device_test.py"],
-    tags = ["multi-gpu"],
-    deps = [
-        ":camera_kernels",
-        pip_requirement("torch"),
-    ],
-)
-
-pytest_test(
     name = "lidar_parameters_test",
     srcs = ["kernels/lidars/parameters_test.py"],
     deps = [
@@ -437,59 +420,6 @@ pytest_test(
 # ============================================================================
 # Layer 2 Model Tests
 # ============================================================================
-
-# Camera model tests
-pytest_test(
-    name = "camera_model_test",
-    srcs = ["models/cameras/camera_model_test.py"],
-    deps = [
-        ":kernels_common",
-        ":pylib_slang",
-        ":sensor_models",
-        "//nurec/libs/geometry/kernels:pylib",
-        pip_requirement("numpy"),
-        pip_requirement("torch"),
-    ],
-)
-
-pytest_test(
-    name = "pinhole_camera_test",
-    srcs = ["models/cameras/pinhole_test.py"],
-    deps = [
-        ":kernels_common",
-        ":pylib_slang",
-        ":sensor_models",
-        "//nurec/libs/geometry/kernels:pylib",
-        pip_requirement("numpy"),
-        pip_requirement("torch"),
-    ],
-)
-
-pytest_test(
-    name = "fisheye_camera_test",
-    srcs = ["models/cameras/fisheye_test.py"],
-    deps = [
-        ":kernels_common",
-        ":pylib_slang",
-        ":sensor_models",
-        "//nurec/libs/geometry/kernels:pylib",
-        pip_requirement("numpy"),
-        pip_requirement("torch"),
-    ],
-)
-
-pytest_test(
-    name = "ftheta_camera_test",
-    srcs = ["models/cameras/ftheta_test.py"],
-    deps = [
-        ":kernels_common",
-        ":pylib_slang",
-        ":sensor_models",
-        "//nurec/libs/geometry/kernels:pylib",
-        pip_requirement("numpy"),
-        pip_requirement("torch"),
-    ],
-)
 
 # LiDAR model tests
 pytest_test(

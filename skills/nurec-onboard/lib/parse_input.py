@@ -22,12 +22,11 @@ Validated on every load:
 - ``ncore.camera_ids`` and ``ncore.lidar_ids``: when present, must be lists of
   non-empty sensor ID strings matching the same charset constraint.
 - ``nurec.camera_ids``: when present, must be a list of sensor ID strings.
-- ``nurec.lidar_ids``: when present, must be a one-element list of sensor ID
-  strings and each concrete ID must appear in ``ncore.lidar_ids`` when both
-  fields are concrete.
-- ``ncore.converter_dir``, ``ncore.output_dir``, ``nurec.output_dir``,
-  ``nurec.dev_deps_image``, and ``nurec.source_dir``: when present, must be non-blank
-  strings.
+- ``nurec.lidar_ids``: when present, must be a non-empty list of distinct
+  sensor ID strings and each concrete ID must appear in ``ncore.lidar_ids``
+  when both fields are concrete.
+- ``ncore.converter_dir``, ``ncore.output_dir``, ``nurec.output_dir``, and
+  ``nurec.dev_deps_image``: when present, must be non-blank strings.
 - ``execution`` iteration limits: when present, must be positive integers.
 - ``audit``: when present, must contain only the documented keys with the
   expected scalar types.
@@ -68,8 +67,8 @@ _FIELD_VALIDATORS: dict[str, tuple[re.Pattern[str], str]] = {
     ),
 }
 _AUDIT_BLOCK_FIELDS: frozenset[str] = frozenset({"enabled", "output_dir", "fail_on_unresolved"})
-# Keep in sync with nurec-onboard/steps/audit-dataset/input-skeleton.yaml and
-# nurec-onboard/steps/audit-dataset/SKILL.md. Imported by
+# Keep in sync with skills/audit-dataset/assets/input-skeleton.yaml and
+# skills/audit-dataset/SKILL.md. Imported by
 # `audit_dataset_validator`, which checks the fields within each section.
 REQUIRED_PROFILE_SECTIONS: tuple[str, ...] = (
     "file_layout",
@@ -108,15 +107,6 @@ def parse_input(path: str | Path) -> dict[str, Any]:
         return {}
     if not isinstance(data, dict):
         raise TypeError(f"Expected the top-level YAML document in {path} to be a mapping, got {type(data).__name__}")
-    runtime = data.get("nurec")
-    if isinstance(runtime, dict):
-        images = [runtime[key] for key in ("image", "tools_image", "dev_deps_image") if runtime.get(key) is not None]
-        if images and any(image != images[0] for image in images):
-            raise ValueError("NuRec uses one dev_deps_image; image overrides must agree")
-        if images:
-            runtime["dev_deps_image"] = images[0]
-        runtime.pop("image", None)
-        runtime.pop("tools_image", None)
     data = _merge_defaults(data)
     for block in ("data", "ncore", "nurec", "execution", "audit"):
         _validate_optional_mapping(block, data.get(block))
@@ -287,7 +277,7 @@ def _validate_profile_scope(data: dict[str, Any]) -> None:
         get_nested(data, "nurec.camera_ids"),
     )
     nurec_lidar_ids = get_nested(data, "nurec.lidar_ids")
-    _validate_ids_field("nurec.lidar_ids", nurec_lidar_ids, exact_length=1)
+    _validate_ids_field("nurec.lidar_ids", nurec_lidar_ids, min_length=1, unique=True)
     if isinstance(nurec_lidar_ids, list) and isinstance(ncore_lidar_ids, list):
         concrete_ncore_lidar_ids = {
             item for item in ncore_lidar_ids if isinstance(item, str) and not is_unresolved(item)
@@ -352,7 +342,6 @@ def _validate_runtime_settings(data: dict[str, Any]) -> None:
         "ncore.output_dir",
         "nurec.output_dir",
         "nurec.dev_deps_image",
-        "nurec.source_dir",
     ):
         _validate_optional_string(field, get_nested(data, field))
 
@@ -378,14 +367,22 @@ def _validate_execution_block(value: Any) -> None:
             _validate_positive_int(f"execution.{field}", value[field])
 
 
-def _validate_ids_field(field: str, value: Any, *, exact_length: int | None = None) -> None:
+def _validate_ids_field(field: str, value: Any, *, min_length: int = 0, unique: bool = False) -> None:
     """Validate an optional list-of-sensor-ID field.
 
-    Raises ``ValueError`` when *value* is present but:
-    - is not a list,
-    - contains a non-string or charset-violating element.
-
     ``None`` (absent field) passes through silently.
+
+    Args:
+        field: Diagnostic field path.
+        value: Field value.
+        min_length: Minimum number of IDs a present list must contain.
+        unique: When True, a present list must not repeat an ID.
+            ``UNRESOLVED:`` placeholders are exempt.
+
+    Raises:
+        ValueError: If ``value`` is present but is not a list, contains a
+            non-string or charset-violating element, has fewer than
+            ``min_length`` IDs, or repeats an ID when ``unique`` is set.
     """
     if value is None:
         return
@@ -397,10 +394,18 @@ def _validate_ids_field(field: str, value: Any, *, exact_length: int | None = No
                 f"Invalid {field}[{i}]=null: sensor IDs must be non-empty strings or UNRESOLVED: placeholders"
             )
         _validate_sensor_id_field(f"{field}[{i}]", item)
-    if exact_length is not None and len(value) != exact_length:
-        noun = "element" if exact_length == 1 else "elements"
-        reason = "; NuRec trains on a single LiDAR per run" if field == "nurec.lidar_ids" else ""
-        raise ValueError(f"Invalid {field}: must contain exactly {exact_length} {noun} (got {len(value)}){reason}")
+    if len(value) < min_length:
+        noun = "sensor ID" if min_length == 1 else "sensor IDs"
+        raise ValueError(f"Invalid {field}: must contain at least {min_length} {noun}")
+    if not unique:
+        return
+    seen: set[str] = set()
+    for i, item in enumerate(value):
+        if is_unresolved(item):
+            continue
+        if item in seen:
+            raise ValueError(f"Invalid {field}[{i}]={item!r}: duplicate sensor ID")
+        seen.add(item)
 
 
 def _validate_sensor_id_field(field: str, value: Any) -> None:

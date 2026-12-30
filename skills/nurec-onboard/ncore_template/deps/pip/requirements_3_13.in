@@ -10,15 +10,12 @@
 --extra-index-url https://download.pytorch.org/whl/cpu
 
 click
-nvidia-ncore==19.8.5
+nvidia-ncore==20.1.0
 numpy
 pyyaml
 scipy
 torch==2.11.0+cpu
 universal-pathlib
 
-# Match the root workspace: zarr 2.18.2 is patched in MODULE.bazel for
-# numcodecs>=0.16, which renamed two functions zarr imports. nvidia-ncore
-# needs zarr 2.x.
-numcodecs>=0.16
-zarr==2.18.2
+# --zarr-format 3 needs zarr-python 3; nvidia-ncore also accepts zarr-python 2.
+zarr>=3.1.4

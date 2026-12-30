@@ -16,7 +16,7 @@ import traceback
 
 from collections import deque
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from types import TracebackType
 from typing import (
@@ -48,7 +48,12 @@ import ncore.impl.data.stores as ncore_stores
 import nurec.utils.cli as nurec_utils_cli
 
 from apps.av.aux_gen.depth_estimator import DepthEstimator
-from apps.av.aux_gen.device_frame import DeviceFrameContext
+from apps.av.aux_gen.device_frame import (
+    AuxiliaryProcessorFactory,
+    CameraImageConditionRequests,
+    DeviceFrameContext,
+    SharedImageConditions,
+)
 from apps.av.aux_gen.device_frame_service import (
     DeviceFrameServiceReady,
     DeviceFrameSharedArray,
@@ -58,12 +63,12 @@ from apps.av.aux_gen.device_frame_service import (
     SharedDeviceFrameClient,
     run_device_frame_service_process,
 )
+from apps.av.aux_gen.profiling import configure_profiling, profile_scope, scope
 from apps.av.aux_gen.segmentation_device_pipeline import (
     CAMERA_MASK_INPUT,
     MASK2FORMER_PROCESSOR,
     SAM2_MASK_OUTPUT,
     SAM2_PROCESSOR,
-    AuxiliaryProcessorFactory,
     SegmentationDeviceFramePipelineFactory,
 )
 from apps.av.aux_gen.segmentation_presentation import is_dark_image
@@ -78,6 +83,7 @@ from apps.av.aux_gen.shared_segmentation import (
 )
 from ncore.data import ConcreteCameraModelParametersUnion
 from ncore.impl.common.transformations import time_bounds
+from ncore.impl.data.itar import IndexedTarArchive
 from nurec.ncore_backends import (
     DatasetBackend,
     DatasetRequest,
@@ -268,6 +274,8 @@ class CLIBaseParams:
     segmentation_backend: str
     seg_logits: bool
     enable_trt: bool
+    trt_pack_manifests: tuple[str, ...] = ()
+    trt_attention_backend: str = "auto"
     dinov2_backend: str
     dinov2_pca_dim: int
     dinov2_width: int
@@ -303,6 +311,28 @@ class CLIState:
     depth_generation: DepthGenerationRequest | None
     auxiliary_segmentation: AuxiliarySegmentationRequest | None
     extension_cli_params: dict[str, Any]
+    body_generation: BodyGenerationRequest | None = None
+
+
+class PreparedBodyGeneration(Protocol):
+    """Body inference bound to one validated input and its selected frames."""
+
+    def run(self, writer: AuxDataWriter) -> None: ...
+
+    def shared_image_conditions(self) -> SharedImageConditions | None: ...
+
+
+class BodyGenerationRequest(Protocol):
+    """Optional track inference scoped to one opened input and its selected frames."""
+
+    def preflight(self) -> None: ...
+
+    def prepare_input(
+        self, loader: ncore.data.SequenceLoaderProtocol, ranges: SensorRanges, *, shared_device_frames: bool = True
+    ) -> PreparedBodyGeneration: ...
+
+
+BodyGenerationConfigurator = Callable[[dict[str, Any]], BodyGenerationRequest | None]
 
 
 @dataclass(kw_only=True, slots=True, frozen=True)
@@ -322,10 +352,11 @@ class AuxiliarySegmentationRequest(Protocol):
 
     Shared segmentation runs one extension-owned device processor beside
     Mask2Former on a sampled subset of camera frames, stores its mask output as
-    a PNG per sampled frame, and hands the extension its own per-camera
-    counters when the run completes. This module stays independent of which
-    model does that work: an extending entrypoint owns option parsing, frame
-    selection, processor construction, and result finalization.
+    one PNG or RLE file per sampled frame (following ``mask_format``), and
+    hands the extension its own per-camera counters when the run completes.
+    This module stays independent of which model does that work: an extending
+    entrypoint owns option parsing, frame selection, processor construction,
+    and result finalization.
 
     ``select_camera_frames`` returns explicit selection data. The
     runner calls ``prepare_output`` with the output identity and selection.
@@ -430,6 +461,7 @@ def _open_worker_sequence(
     )
 
 
+@profile_scope("aux_gen/ncore_aux_data:_run_ego_mask_for_camera")
 def _run_ego_mask_for_camera(
     ego_mask: bool,
     ego_mask_camera_ids: Optional[Sequence[str]],
@@ -513,6 +545,7 @@ def _select_ego_mask_sample_indices(
     return tuple((sample_index + 1) * chunk_size - 1 for sample_index in range(num_samples))
 
 
+@profile_scope("aux_gen/ncore_aux_data:merge_zarr_itar")
 def merge_zarr_itar(
     root_dir: Path,
     pattern: str,
@@ -544,21 +577,23 @@ def _merge_zarr_itar_files(itar_files: Sequence[Path], output_fp: Path) -> Path:
     if missing_files:
         raise ValueError(f"Missing indexed-tar archives: {missing_files}")
 
-    zarr_store_list = []
+    archive_list = []
     for path in itar_files:
-        zarr_store = ncore_stores.IndexedTarStore(path, mode="r")
-        zarr_store_list.append(zarr_store)
+        archive = IndexedTarArchive(path, mode="r")
+        archive_list.append(archive)
 
-    with ncore_stores.IndexedTarStore(output_fp, mode="w") as s_itar_out:
-        for store in zarr_store_list:
-            for k in store.keys():
-                if k.startswith(".zmetadata"):
+    with ncore_stores.IndexedTarZarrStore(output_fp, mode="w") as s_itar_out:
+        archive_out = s_itar_out.archive
+        for archive in archive_list:
+            # raw record copy (consolidated metadata is regenerated for the merged hierarchy)
+            for k in archive.keys():
+                if ncore_stores.Store.is_consolidated_metadata_key(k):
                     continue
 
-                if k not in s_itar_out:
-                    s_itar_out[k] = store[k]
+                if k not in archive_out:
+                    archive_out[k] = archive[k]
 
-        ncore_stores.consolidate_compressed_metadata(s_itar_out)
+        s_itar_out.consolidate()
 
     return output_fp
 
@@ -627,6 +662,7 @@ def sequence_loader_shard_info(
     return part_info.base_name, part_info.part_index, part_info.part_count
 
 
+@profile_scope("aux_gen/ncore_aux_data:_run_segmentation_camera_frames")
 def _run_segmentation_camera_frames(
     *,
     writer: AuxDataWriter,
@@ -695,6 +731,7 @@ def _run_segmentation_camera_frames(
     ):
         pending_frames: deque[tuple[int, Any]] = deque()
 
+        @profile_scope("aux_gen/ncore_aux_data:_run_segmentation_camera_frames.store_frame")
         def store_frame(frame_timestamp_us: int, token: Any) -> None:
             """Resolve, own, and enqueue one frame's output buffers.
 
@@ -711,12 +748,14 @@ def _run_segmentation_camera_frames(
                     output.
                 RuntimeError: If asynchronous storage previously failed.
             """
-            output = resolve_frame(token) if resolve_frame is not None else token
+            with scope("aux_gen/frame/resolve"):
+                output = resolve_frame(token) if resolve_frame is not None else token
             if not isinstance(output, SegmentationFrameOutput):
                 raise TypeError(f"Unexpected segmentation frame output type: {type(output)}")
 
             if output.semantic_seg is not None:
-                owned_seg = output.semantic_seg.copy()
+                with scope("aux_gen/frame/own_semantic_mask"):
+                    owned_seg = output.semantic_seg.copy()
                 logger.debug(f"Storing semantic {(camera_id, frame_timestamp_us, owned_seg, 'png')}")
                 shard_writer.submit(
                     writer.store_semantic_segmentation,
@@ -758,14 +797,16 @@ def _run_segmentation_camera_frames(
         for frame_index, (frame_timestamp_us, frame_image_handle) in enumerate(timestamped_image_frame_handles):
             if selected_frame_indices is not None and frame_index not in selected_frame_indices:
                 continue
-            image = frame_image_handle.get_data().get_decoded_image()
+            with scope("aux_gen/frame/decode"):
+                image = frame_image_handle.get_data().get_decoded_image()
             vis_path = (
                 writer.output_dir_path / "seg_logits" / camera_id / writer.store_base_name / str(frame_timestamp_us)
                 if visualize
                 else None
             )
             while True:
-                token = process_frame(frame_index, frame_timestamp_us, image, vis_path)
+                with scope("aux_gen/frame/submit"):
+                    token = process_frame(frame_index, frame_timestamp_us, image, vis_path)
                 if token is not None:
                     pending_frames.append((frame_timestamp_us, token))
                     break
@@ -878,6 +919,7 @@ def _run_egomask_samples(
     return aggregate
 
 
+@profile_scope("aux_gen/ncore_aux_data:_run_shared_sam2_prepass")
 def _run_shared_sam2_prepass(
     *,
     writer: AuxDataWriter,
@@ -994,6 +1036,7 @@ class _SegmentationHostWorkerConfig:
     stop_event: Any
     auxiliary_sample_indices: tuple[int, ...] = ()
     auxiliary_outputs: AuxiliarySegmentationOutputs | None = None
+    image_conditions: CameraImageConditionRequests | None = None
     progress_counts: Any | None = None
 
 
@@ -1009,6 +1052,7 @@ class _SegmentationHostWorkerReady:
     semantic_metadata: dict[str, Any] | None
     sam2_metadata: dict[str, Any] | None
     auxiliary_camera_stats: Any | None
+    image_condition_results: Any | None = None
 
 
 def _wait_for_worker_ready(ready_receiver: Any, stop_event: Any) -> _SegmentationHostWorkerReady | None:
@@ -1174,6 +1218,7 @@ def _segmentation_host_worker(config: _SegmentationHostWorkerConfig, ready: _Seg
             auxiliary_sample_indices=frozenset(auxiliary_sample_indices),
             camera_id=camera_id,
             camera_frame_range_start=camera_frame_range.start,
+            image_conditions=config.image_conditions,
         )
 
         instance_classes = () if auxiliary_outputs is None else auxiliary_outputs.instance_classes.get(camera_id, ())
@@ -1210,6 +1255,12 @@ def _segmentation_host_worker(config: _SegmentationHostWorkerConfig, ready: _Seg
             nonlocal instance_resolution
             # Consume the host-owned arrays before the transport slot is reused.
             resolved = client.resolve(pending.device_frame, include_input=pending.vis_path is not None)
+            source_index = camera_frame_range.start + pending.device_frame.request.request_id
+            if config.image_conditions is not None and source_index in config.image_conditions.inputs:
+                if ready.image_condition_results is None:
+                    raise RuntimeError("Image conditions require a parent result collector")
+                conditions = {name: resolved.outputs[name] for name in config.image_conditions.output_names}
+                ready.image_condition_results.append((camera_id, source_index, conditions))
             if "instance_masks_packed" in resolved.outputs:
                 assert instance_writer is not None
                 masks = resolved.outputs["instance_masks_packed"]
@@ -1227,6 +1278,13 @@ def _segmentation_host_worker(config: _SegmentationHostWorkerConfig, ready: _Seg
                 instance_resolution = list(pending.device_frame.request.slot.resolution)
             return frame_processor.resolve(pending, resolved=resolved)
 
+        selected_frame_indices = None
+        if metadata is None:
+            selected = set(auxiliary_sample_indices)
+            if config.image_conditions is not None:
+                selected.update(index - camera_frame_range.start for index in config.image_conditions.inputs)
+            selected_frame_indices = frozenset(selected)
+
         _run_segmentation_camera_frames(
             writer=writer,
             camera_id=camera_id,
@@ -1237,7 +1295,7 @@ def _segmentation_host_worker(config: _SegmentationHostWorkerConfig, ready: _Seg
             resolve_frame=resolve_frame,
             wait_for_capacity=client.wait_for_capacity,
             max_in_flight=None,
-            selected_frame_indices=frozenset(auxiliary_sample_indices) if metadata is None else None,
+            selected_frame_indices=selected_frame_indices,
             on_frame_stored=on_frame_stored,
         )
         if auxiliary_camera_stats is not None:
@@ -1294,6 +1352,7 @@ def _wait_for_segmentation_services(
     auxiliary_processor_name: str | None = None,
     mask2former_enabled: bool = True,
     timeout_s: float = 600.0,
+    pinned_processor_names: frozenset[str] = frozenset(),
 ) -> DeviceFrameServiceReady:
     """Wait for a consistent readiness report from every segmentation service.
 
@@ -1305,6 +1364,8 @@ def _wait_for_segmentation_services(
             report, or ``None`` when no extension processor is configured.
         mask2former_enabled: Whether every service must report Mask2Former.
         timeout_s: Maximum total time to wait for all readiness reports.
+        pinned_processor_names: Processors required only on service zero; all
+            remaining processor metadata must agree across services.
 
     Returns:
         The service-zero readiness payload used as common model metadata.
@@ -1358,9 +1419,13 @@ def _wait_for_segmentation_services(
 
     reference_ready = ready_by_service[0]
     assert reference_ready.processor_metadata is not None
+    if not pinned_processor_names.issubset(reference_ready.processor_metadata):
+        raise RuntimeError("Pinned service omitted image-condition processor metadata")
+    common_metadata = {k: v for k, v in reference_ready.processor_metadata.items() if k not in pinned_processor_names}
     for service_id, ready in sorted(ready_by_service.items()):
-        if ready.processor_metadata != reference_ready.processor_metadata:
-            assert ready.processor_metadata is not None
+        assert ready.processor_metadata is not None
+        expected_metadata = reference_ready.processor_metadata if service_id == 0 else common_metadata
+        if ready.processor_metadata != expected_metadata:
             reference_mask2former = reference_ready.processor_metadata.get(MASK2FORMER_PROCESSOR)
             service_mask2former = ready.processor_metadata.get(MASK2FORMER_PROCESSOR)
             if (
@@ -1426,12 +1491,14 @@ def _close_queues_without_joining(queues: Iterable[Any]) -> None:
         owned_queue.close()
 
 
+@profile_scope("aux_gen/ncore_aux_data:_run_shared_segmentation")
 def _run_shared_segmentation(
     sensor_ranges: SensorRanges,
     opened_sequence: OpenedSequence,
     params: CLIBaseParams,
     output_path: Path,
     auxiliary_segmentation: AuxiliarySegmentationRequest | None = None,
+    image_conditions: SharedImageConditions | None = None,
 ) -> Path | None:
     """Run camera workers against a shared pool of device-frame services.
 
@@ -1442,6 +1509,10 @@ def _run_shared_segmentation(
         output_path: Root output directory.
         auxiliary_segmentation: Optional extension-owned processor running
             beside Mask2Former on a sampled subset of frames.
+        image_conditions: Optional per-frame prompt plan; compact owned outputs
+            are collected into its results for subsequent temporal inference.
+            Condition cameras stay on one GPU service; other cameras use the
+            remaining GPUs. An unspecified device selects the first visible GPU.
 
     Returns:
         Path to the merged semantic-label archive.
@@ -1456,26 +1527,35 @@ def _run_shared_segmentation(
     cuda_device_count = torch.cuda.device_count()
     if cuda_device_count == 0:
         raise RuntimeError("No CUDA device available")
+    if image_conditions is not None and image_conditions.results:
+        raise ValueError("Image-condition work must be fresh for each input")
+    device_ids = tuple(range(cuda_device_count))
+    if image_conditions is not None:
+        if params.workers_per_gpu != 1:
+            raise ValueError("Shared image conditions require one GPU service per device (--workers-per-gpu=1)")
+        # Pending consecutive-frame batches belong to this service. Splitting
+        # their exposures across service processes would strand partial batches.
+        device_id = 0 if image_conditions.device_id is None else image_conditions.device_id
+        if device_id not in device_ids:
+            raise ValueError("Body device is outside the visible CUDA device range")
+        device_ids = (device_id,) + tuple(index for index in device_ids if index != device_id)
 
     camera_items = list(sensor_ranges.camera_frame_ranges.items())
     if not camera_items:
         raise ValueError("Shared segmentation requires at least one camera")
+    if image_conditions is not None:
+        camera_ranges = dict(camera_items)
+        for camera_id, condition_requests in image_conditions.cameras.items():
+            if camera_id not in camera_ranges or any(
+                index not in camera_ranges[camera_id] for index in condition_requests.inputs
+            ):
+                raise ValueError(f"Image-condition requests lie outside selected frames for {camera_id}")
     total_frame_count = sum(len(camera_frame_range) for _, camera_frame_range in camera_items)
     if total_frame_count == 0:
         raise ValueError("Shared segmentation requires at least one frame")
     service_count = min(
-        cuda_device_count * params.workers_per_gpu,
+        len(device_ids) * params.workers_per_gpu,
         total_frame_count,
-    )
-    transport_slot_count = max(service_count, len(camera_items))
-    logging.info(
-        "Starting %d shared segmentation service(s) across %d visible CUDA device(s) "
-        "(up to %d per device), "
-        "with %d dynamically shared frame transport slot(s)",
-        service_count,
-        cuda_device_count,
-        params.workers_per_gpu,
-        transport_slot_count,
     )
     sam2_sample_indices_by_worker: dict[int, tuple[int, ...]] = {}
     for worker_id, (camera_id, camera_frame_range) in enumerate(camera_items):
@@ -1501,6 +1581,28 @@ def _run_shared_segmentation(
         if sample_indices
     )
 
+    if image_conditions is not None:
+        other_frame_count = sum(
+            (
+                len(frames)
+                if mask2former_enabled or auxiliary_segmentation is not None
+                else len(sam2_sample_indices_by_worker[worker_id])
+            )
+            for worker_id, (camera, frames) in enumerate(camera_items)
+            if camera not in image_conditions.cameras
+        )
+        service_count = 1 + min(len(device_ids) - 1, other_frame_count)
+    transport_slot_count = max(service_count, len(camera_items))
+    logging.info(
+        "Starting %d shared segmentation service(s) across %d visible CUDA device(s) "
+        "(up to %d per device), "
+        "with %d dynamically shared frame transport slot(s)",
+        service_count,
+        cuda_device_count,
+        params.workers_per_gpu,
+        transport_slot_count,
+    )
+
     ctx = multiprocessing.get_context("spawn")
     auxiliary_started = time.perf_counter()
     auxiliary_outputs: AuxiliarySegmentationOutputs | None = None
@@ -1511,6 +1613,8 @@ def _run_shared_segmentation(
     auxiliary_camera_stats_snapshot: tuple[Mapping[str, Any], ...] = ()
     auxiliary_sample_indices_by_worker: Mapping[int, tuple[int, ...]] = {}
     auxiliary_selection: AuxiliaryFrameSelection | None = None
+    condition_results_proxy: Any | None = None
+    condition_results_snapshot: tuple[Any, ...] = ()
     if auxiliary_segmentation is not None:
         auxiliary_selection = auxiliary_segmentation.select_camera_frames(sequence_loader, camera_items)
         store_base_name, shard_id, shard_count = sequence_loader_shard_info(backend, sequence_loader)
@@ -1523,14 +1627,26 @@ def _run_shared_segmentation(
         auxiliary_sample_indices_by_worker = auxiliary_selection.sample_indices
         auxiliary_outputs = auxiliary_output_handler.frame_outputs
         auxiliary_processor = auxiliary_segmentation.processor_factory()
+    processed_frame_count = total_frame_count
+    if not mask2former_enabled:
+        processed_frame_count = 0
+        for worker_id, (camera_id, frame_range) in enumerate(camera_items):
+            selected = set(auxiliary_sample_indices_by_worker.get(worker_id, ()))
+            if image_conditions is not None and camera_id in image_conditions.cameras:
+                selected.update(index - frame_range.start for index in image_conditions.cameras[camera_id].inputs)
+            processed_frame_count += len(selected)
     progress = _FrameProgress(
         ctx,
         len(camera_items),
-        sum(len(indices) for indices in sam2_sample_indices_by_worker.values())
-        + (total_frame_count if mask2former_enabled else sum(map(len, auxiliary_sample_indices_by_worker.values()))),
+        sum(map(len, sam2_sample_indices_by_worker.values())) + processed_frame_count,
         "Camera frames (SAM2 + segmentation)",
     )
     request_queue = ctx.Queue(maxsize=transport_slot_count)
+    # Separate queues preserve complete condition batches on service zero.
+    condition_queue = (
+        ctx.Queue(maxsize=transport_slot_count) if image_conditions is not None and service_count > 1 else request_queue
+    )
+    service_request_queues = [condition_queue] + [request_queue] * (service_count - 1)
     result_queues = [ctx.Queue(maxsize=transport_slot_count) for _ in camera_items]
     ready_queue = ctx.Queue(maxsize=service_count)
     error_queue = ctx.Queue()
@@ -1538,10 +1654,13 @@ def _run_shared_segmentation(
     pipeline_factory = SegmentationDeviceFramePipelineFactory(
         estimate_logits=params.seg_logits,
         enable_trt=params.enable_trt,
+        trt_pack_manifests=params.trt_pack_manifests,
+        trt_attention_backend=params.trt_attention_backend,
         include_sam2=sam2_enabled,
         include_mask2former=mask2former_enabled,
         output_uncertainty_mask=params.visualize,
         auxiliary_processor=auxiliary_processor,
+        condition_processors=() if image_conditions is None else (image_conditions.factory,),
     )
 
     resolutions_by_worker = {
@@ -1554,17 +1673,21 @@ def _run_shared_segmentation(
     initial_resolution = resolutions_by_worker[0]
     service_processes = {
         service_id: ctx.Process(
-            name=f"segmentation-service-{service_id}-device-{service_id % cuda_device_count}",
+            name=f"segmentation-service-{service_id}-device-{device_ids[service_id % len(device_ids)]}",
             target=run_device_frame_service_process,
             kwargs={
                 "service_id": service_id,
-                "device_id": service_id % cuda_device_count,
+                "device_id": device_ids[service_id % len(device_ids)],
                 "initial_resolution": initial_resolution,
-                "request_queue": request_queue,
+                "request_queue": service_request_queues[service_id],
                 "result_queues": result_queues,
                 "ready_queue": ready_queue,
                 "stop_event": stop_event,
-                "pipeline_factory": pipeline_factory,
+                "pipeline_factory": (
+                    replace(pipeline_factory, condition_processors=())
+                    if image_conditions is not None and service_id != 0
+                    else pipeline_factory
+                ),
                 "max_staging_slots": min(3, transport_slot_count),
                 "allowed_resolutions": frozenset(resolutions_by_worker.values()),
             },
@@ -1622,8 +1745,15 @@ def _run_shared_segmentation(
                             sam2_sample_indices=sam2_sample_indices,
                             auxiliary_sample_indices=auxiliary_sample_indices,
                             auxiliary_outputs=auxiliary_outputs,
+                            image_conditions=(
+                                None if image_conditions is None else image_conditions.cameras.get(camera_id)
+                            ),
                             ego_mask_aggregation_method=params.ego_mask_aggregation_method,
-                            request_queue=request_queue,
+                            request_queue=(
+                                condition_queue
+                                if image_conditions is not None and camera_id in image_conditions.cameras
+                                else request_queue
+                            ),
                             result_queue=result_queues[worker_id],
                             error_queue=error_queue,
                             stop_event=stop_event,
@@ -1638,9 +1768,12 @@ def _run_shared_segmentation(
             worker_processes[worker_id] = worker_process
 
         # Manager startup imports the entrypoint too; overlap it with model initialization.
-        if auxiliary_outputs is not None:
+        if auxiliary_outputs is not None or image_conditions is not None:
             auxiliary_manager = ctx.Manager()
-            auxiliary_camera_stats = auxiliary_manager.list()
+            if auxiliary_outputs is not None:
+                auxiliary_camera_stats = auxiliary_manager.list()
+            if image_conditions is not None:
+                condition_results_proxy = auxiliary_manager.list()
 
         reference_ready = _wait_for_segmentation_services(
             service_processes,
@@ -1648,9 +1781,18 @@ def _run_shared_segmentation(
             sam2_enabled=sam2_enabled,
             mask2former_enabled=mask2former_enabled,
             auxiliary_processor_name=None if auxiliary_outputs is None else auxiliary_outputs.processor_name,
+            pinned_processor_names=(
+                frozenset(requests.processor_name for requests in image_conditions.cameras.values())
+                if image_conditions is not None
+                else frozenset()
+            ),
         )
 
         assert reference_ready.processor_metadata is not None
+        if image_conditions is not None:
+            required_conditions = {requests.processor_name for requests in image_conditions.cameras.values()}
+            if not required_conditions.issubset(reference_ready.processor_metadata):
+                raise RuntimeError("Shared service omitted image-condition processor metadata")
         logging.info("Shared segmentation processors: %s", sorted(reference_ready.processor_metadata))
         semantic_metadata = (
             reference_ready.processor_metadata[MASK2FORMER_PROCESSOR].storage if mask2former_enabled else None
@@ -1675,6 +1817,7 @@ def _run_shared_segmentation(
             semantic_metadata=semantic_metadata,
             sam2_metadata=sam2_metadata,
             auxiliary_camera_stats=auxiliary_camera_stats,
+            image_condition_results=condition_results_proxy,
         )
         # A failed send may already have delivered metadata to a worker.
         workers_may_have_ready_payload = True
@@ -1700,9 +1843,9 @@ def _run_shared_segmentation(
                 worker_error_failures.append(f"{camera_id} worker failed:\n{error}")
 
         if not stop_event.is_set():
-            for _ in service_processes:
+            for service_queue in service_request_queues:
                 try:
-                    request_queue.put(None, timeout=0.2)
+                    service_queue.put(None, timeout=0.2)
                 except queue.Full:
                     stop_event.set()
                     break
@@ -1736,11 +1879,13 @@ def _run_shared_segmentation(
             raise RuntimeError("\n".join(failures))
         if auxiliary_camera_stats is not None:
             auxiliary_camera_stats_snapshot = tuple(auxiliary_camera_stats)
+        if condition_results_proxy is not None:
+            condition_results_snapshot = tuple(condition_results_proxy)
     finally:
         stop_event.set()
-        for _ in service_processes:
+        for service_queue in service_request_queues:
             try:
-                request_queue.put_nowait(None)
+                service_queue.put_nowait(None)
             except queue.Full:
                 break
         _stop_processes_if_alive(
@@ -1754,6 +1899,7 @@ def _run_shared_segmentation(
         for ready_sender in worker_ready_senders.values():
             ready_sender.close()
         _stop_processes_if_alive(service_processes.values())
+        _close_queues_without_joining({request_queue, condition_queue})
         _close_queues_without_joining(slot_queues_by_resolution.values())
         for owned_slot in owned_slots:
             owned_slot.close()
@@ -1762,6 +1908,11 @@ def _run_shared_segmentation(
         progress.close()
         stop_event.close()
 
+    if image_conditions is not None:
+        image_conditions.collect(condition_results_snapshot)
+        image_conditions.storage_metadata.update(
+            {name: reference_ready.processor_metadata[name].storage for name in required_conditions}
+        )
     if auxiliary_segmentation is not None:
         assert auxiliary_processor_metadata is not None and auxiliary_output_handler is not None
         auxiliary_output_handler.finalize(
@@ -1870,6 +2021,7 @@ def lidar_segmentation_worker(
         writer.finalize()
 
 
+@profile_scope("aux_gen/ncore_aux_data:run_lidar_segmentation_parallel")
 def run_lidar_segmentation_parallel(
     opened_sequence: OpenedSequence,
     params: CLIBaseParams,
@@ -1995,7 +2147,8 @@ class AsyncShardWriter:
                 # After a failure, keep draining without writing so the producer
                 # never blocks waiting for budget that is never released.
                 if self._first_error() is None:
-                    func(*args)
+                    with scope("aux_gen/writer/write"):
+                        func(*args)
             except BaseException as exc:  # surfaced on the producer thread
                 with self._space:
                     if self._error is None:
@@ -2007,6 +2160,7 @@ class AsyncShardWriter:
                     self._pending_bytes -= nbytes
                     self._space.notify_all()
 
+    @profile_scope("aux_gen/ncore_aux_data:AsyncShardWriter.submit")
     def submit(self, func: Callable[..., None], *args: object, nbytes: int) -> None:
         """Queue ``func(*args)``, blocking while ``nbytes`` would exceed the budget."""
         if self._closed:
@@ -2147,6 +2301,7 @@ def _run_serial_mask2former_segmentation(
     )
 
 
+@profile_scope("aux_gen/ncore_aux_data:run_dinov2_feature_precomputation")
 def run_dinov2_feature_precomputation(
     dinov2_backend: str,
     dinov2_width: int,
@@ -2226,6 +2381,7 @@ def run_dinov2_feature_precomputation(
     return dinov2_pca, dinov2_color_transform
 
 
+@profile_scope("aux_gen/ncore_aux_data:run_dinov2_feature_extraction")
 def run_dinov2_feature_extraction(
     dinov2_estimator: DINOv2Estimator,
     writer: AuxDataWriter,
@@ -2275,6 +2431,7 @@ def run_dinov2_feature_extraction(
             plt.imsave(str(vis_path / f"{frame_timestamp_us}.jpg"), dinov2_feats_rgb)
 
 
+@profile_scope("aux_gen/ncore_aux_data:run_depth_estimation")
 def run_depth_estimation(
     depth_estimator: DepthEstimator,
     writer: AuxDataWriter,
@@ -2327,6 +2484,7 @@ def run_depth_estimation(
         writer.store_depth(camera_id, frame_timestamp_us, depth)
 
 
+@profile_scope("aux_gen/ncore_aux_data:run_lidar_segmentation")
 def run_lidar_segmentation(
     estimator: LidarSegmentationByProjectEstimator,
     loader: ncore.data.SequenceLoaderProtocol,
@@ -2406,6 +2564,7 @@ def visualize_egomask_overlay(
     PILImage.fromarray(out_frame).save(vis_folder / f"{frame_timestamp_us}_{vis_name}.png", optimize=True)
 
 
+@profile_scope("aux_gen/ncore_aux_data:run_egomask_estimation")
 def run_egomask_estimation(
     estimator: PromptlessSAM2EgoMaskEstimator,
     writer: AuxDataWriter,
@@ -2481,6 +2640,13 @@ def _with_cli_options(command: Callable[..., Any]) -> Callable[..., Any]:
         ),
         click.option(
             "--enable-trt/--disable-trt", is_flag=True, default=True, help="Enable running TRT optimized models"
+        ),
+        click.option(
+            "--trt-attention-backend",
+            type=click.Choice(["auto", "native", "fa3"]),
+            default="auto",
+            show_default=True,
+            help="Mask2Former TensorRT attention: prefer available FA3, force native TRT, or require FA3",
         ),
         click.option(
             "--dinov2-backend",
@@ -2590,6 +2756,7 @@ def _run_cli(
     ctx: click.Context,
     configure_depth_generation: DepthGenerationConfigurator | None,
     configure_auxiliary_segmentation: AuxiliarySegmentationConfigurator | None,
+    configure_body_generation: BodyGenerationConfigurator | None = None,
     **kwargs: Any,
 ) -> None:
     """Process inferred auxiliary-data signals for NCore shards.
@@ -2599,6 +2766,7 @@ def _run_cli(
         configure_depth_generation: Optional internal depth-option consumer.
         configure_auxiliary_segmentation: Optional internal consumer of
             auxiliary segmentation options.
+        configure_body_generation: Optional internal consumer of body options.
         **kwargs: Parsed top-level command options.
 
     Returns:
@@ -2610,6 +2778,8 @@ def _run_cli(
         ValueError: If validated options or selected data are inconsistent.
         RuntimeError: If model inference or output generation fails.
     """
+
+    configure_profiling(ScopedTimer().profiler_backend)
 
     selected_execution_modes = [
         mode
@@ -2636,12 +2806,18 @@ def _run_cli(
     auxiliary_segmentation = (
         None if configure_auxiliary_segmentation is None else configure_auxiliary_segmentation(kwargs)
     )
+    body_generation = None if configure_body_generation is None else configure_body_generation(kwargs)
     if (
         kwargs["execution_mode"] == "parallel"
         and kwargs["segmentation_backend"] != "mask2former"
         and auxiliary_segmentation is None
+        and body_generation is None
     ):
-        raise click.UsageError("--parallel-mode requires --segmentation-backend=mask2former or auxiliary segmentation")
+        raise click.UsageError(
+            "--parallel-mode requires --segmentation-backend=mask2former or auxiliary/body generation"
+        )
+    if body_generation is not None:
+        body_generation.preflight()
     extension_cli_params = {name: value for name, value in unconfigured_kwargs.items() if name not in kwargs}
     params = CLIBaseParams(**kwargs)
 
@@ -2655,6 +2831,7 @@ def _run_cli(
         depth_generation=depth_generation,
         auxiliary_segmentation=auxiliary_segmentation,
         extension_cli_params=extension_cli_params,
+        body_generation=body_generation,
     )
     ctx.obj = state
 
@@ -2682,6 +2859,7 @@ def _run_cli(
                 state.depth_generation,
                 state.extension_cli_params,
                 state.auxiliary_segmentation,
+                **({"body_generation": state.body_generation} if state.body_generation is not None else {}),
             )
         finally:
             ScopedTimer.print_summary()
@@ -2731,6 +2909,7 @@ def _run_offset(
         state.depth_generation,
         state.extension_cli_params,
         state.auxiliary_segmentation,
+        **({"body_generation": state.body_generation} if state.body_generation is not None else {}),
     )
     ScopedTimer.print_summary()
 
@@ -2802,6 +2981,7 @@ def _run_sensor_frames(
         state.depth_generation,
         state.extension_cli_params,
         state.auxiliary_segmentation,
+        **({"body_generation": state.body_generation} if state.body_generation is not None else {}),
     )
     ScopedTimer.print_summary()
 
@@ -2809,10 +2989,14 @@ def _run_sensor_frames(
 def build_ncore_aux_data_cli(
     configure_depth_generation: DepthGenerationConfigurator | None = None,
     configure_auxiliary_segmentation: AuxiliarySegmentationConfigurator | None = None,
+    trt_pack_manifests: tuple[str, ...] = (),
+    configure_body_generation: BodyGenerationConfigurator | None = None,
 ) -> click.Group:
     """Build an independent aux-data CLI with optional extension configuration.
 
     Args:
+        trt_pack_manifests: Supplemental TensorRT inventories supplied by an
+            extending entrypoint and carried explicitly into spawned GPU workers.
         configure_depth_generation: Optional callback consuming depth options
             from the mutable parsed-options dictionary. Called first; returns
             a depth request, or ``None`` when depth generation is disabled.
@@ -2823,6 +3007,8 @@ def build_ncore_aux_data_cli(
             remove its extension-owned keys, including disabled options, before
             the remaining values are passed to ``CLIBaseParams``. Consumed
             values are retained separately as invocation metadata.
+        configure_body_generation: Optional callback consuming body model options;
+            body generation runs once per opened input before finalization.
 
     Returns:
         An independent Click group with the public options and range
@@ -2836,7 +3022,14 @@ def build_ncore_aux_data_cli(
     @click.pass_context
     def command(ctx: click.Context, **kwargs: Any) -> None:
         """Process inferred auxiliary-data signals for NCore shards."""
-        _run_cli(ctx, configure_depth_generation, configure_auxiliary_segmentation, **kwargs)
+        _run_cli(
+            ctx,
+            configure_depth_generation,
+            configure_auxiliary_segmentation,
+            configure_body_generation,
+            trt_pack_manifests=trt_pack_manifests,
+            **kwargs,
+        )
 
     @command.command(name="offset")
     @click.option(
@@ -2903,6 +3096,7 @@ def ncore_aux_data(
     depth_generation: DepthGenerationRequest | None,
     extension_cli_params: dict[str, Any],
     auxiliary_segmentation: AuxiliarySegmentationRequest | None = None,
+    body_generation: BodyGenerationRequest | None = None,
 ) -> None:
     """Generate requested auxiliary data for every selected sequence.
 
@@ -2916,6 +3110,7 @@ def ncore_aux_data(
             entrypoint and retained for invocation metadata.
         auxiliary_segmentation: Optional model-agnostic auxiliary segmentation
             request run beside shared Mask2Former segmentation.
+        body_generation: Optional track inference per input: a manifest sequence or an individual explicit shard.
 
     Returns:
         None.
@@ -2989,7 +3184,12 @@ def ncore_aux_data(
     # Check estimation dependencies
     if params.segmentation_backend != "mask2former" and params.seg_logits:
         raise ValueError("segmentation logits requires 'mask2former' segmentation backend")
-    if params.parallel_mode and params.segmentation_backend != "mask2former" and auxiliary_segmentation is None:
+    if (
+        params.parallel_mode
+        and params.segmentation_backend != "mask2former"
+        and auxiliary_segmentation is None
+        and body_generation is None
+    ):
         raise ValueError("Parallel mode requires 'mask2former' segmentation backend or auxiliary segmentation")
     if not params.parallel_mode and params.workers_per_gpu != 1:
         raise ValueError("Workers per GPU requires parallel mode")
@@ -3003,7 +3203,14 @@ def ncore_aux_data(
         sensor_ranges = range_callback(sequence_loader).restrict_to_timestamps(
             sequence_loader, params.timestamp_range_us
         )
-
+        prepared_body = (
+            None
+            if body_generation is None
+            else body_generation.prepare_input(
+                sequence_loader, sensor_ranges, shared_device_frames=params.zarr_store_type == "itar"
+            )
+        )
+        image_conditions = None if prepared_body is None else prepared_body.shared_image_conditions()
         base_name, shard_id, shard_count = sequence_loader_shard_info(backend, sequence_loader)
 
         # Initialize the output writer for current annotation container
@@ -3034,8 +3241,10 @@ def ncore_aux_data(
 
         cam_seg_aux_loader = None
         cam_seg_output_fp = None
-        shared_segmentation = params.parallel_mode and (
-            params.segmentation_backend == "mask2former" or auxiliary_segmentation is not None
+        shared_segmentation = (
+            image_conditions is not None
+            or params.parallel_mode
+            and (params.segmentation_backend == "mask2former" or auxiliary_segmentation is not None)
         )
         if shared_segmentation:
             logging.info(
@@ -3049,6 +3258,7 @@ def ncore_aux_data(
                     params=params,
                     output_path=output_path,
                     auxiliary_segmentation=auxiliary_segmentation,
+                    image_conditions=image_conditions,
                 )
             if cam_seg_output_fp is not None:
                 cam_seg_aux_loader = CamAuxDataLoader(cam_seg_output_fp)
@@ -3102,7 +3312,7 @@ def ncore_aux_data(
 
             match params.segmentation_backend:
                 case "mask2former":
-                    if not params.parallel_mode:
+                    if not shared_segmentation:
                         from apps.av.aux_gen.estimators import Mask2FormerSegmentationEstimator
 
                         logging.info(
@@ -3112,6 +3322,8 @@ def ncore_aux_data(
                             camera_model_parameters.resolution.tolist(),
                             estimate_logits=params.seg_logits,
                             enable_trt=params.enable_trt,
+                            trt_pack_manifests=params.trt_pack_manifests,
+                            trt_attention_backend=params.trt_attention_backend,
                             output_uncertainty_mask=params.visualize,
                         )
                         with ScopedTimer(
@@ -3208,7 +3420,7 @@ def ncore_aux_data(
                 aux_loader: AuxDataCameraSemSegProvider
                 if params.segmentation_backend != "none":
                     aux_loader = writer
-                    if params.parallel_mode:
+                    if shared_segmentation:
                         if cam_seg_aux_loader is None:
                             raise RuntimeError("cam_seg_aux_loader not initialized for parallel mode")
                         aux_loader = cam_seg_aux_loader
@@ -3267,6 +3479,10 @@ def ncore_aux_data(
                         )
                     del lidar_seg_estimator
                     torch.cuda.empty_cache()
+
+        if prepared_body is not None:
+            with ScopedTimer("aux_gen/body", tag=TimingTag.DEFAULT):
+                prepared_body.run(writer)
 
         # properly close permanent annotation shard
         writer.finalize()

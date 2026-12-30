@@ -93,7 +93,7 @@ class CodexLauncherIntegrationTest(LauncherTestBase):
         self.assertIn(f'"{self.fake_bin}"="read"', rendered)
         self.assertIn(f'"{self.codex_home / "tmp"}"="read"', rendered)
         self.assertIn(f'"{self.home / ".cache" / "bazelisk"}"="read"', rendered)
-        self.assertIn(f'"{self.nre_root}"="read"', rendered)
+        self.assertIn(f'"{self.nurec_root}"="read"', rendered)
         self.assertIn('"docs.example.com"="allow"', rendered)
         self.assertNotIn("--model", args)
         self.assertIn("docker.sock", rendered)
@@ -365,8 +365,6 @@ class CodexLauncherIntegrationTest(LauncherTestBase):
 
     def test_audit_preflight_checks_image_without_creating_build_cache(self) -> None:
         """Audit validation needs the release image but not GPU or cache preparation."""
-        for guide in (self.nre_root / "docs").rglob("software.*"):
-            guide.unlink()
         self.input_path.write_text(
             self.input_path.read_text() + "nurec:\n  dev_deps_image: ghcr.io/nvidia/nurec/nurec_dev_deps:test-release\n"
         )
@@ -376,7 +374,37 @@ class CodexLauncherIntegrationTest(LauncherTestBase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("pull ghcr.io/nvidia/nurec/nurec_dev_deps:test-release", docker_log.read_text())
         self.assertNotIn("nvidia-smi", docker_log.read_text())
+        self.assertNotIn("download.pytorch.org", docker_log.read_text())
         self.assertFalse((self.workdir / "nurec-bazel").exists())
+
+    def test_preflight_probes_container_egress_in_the_dev_image(self) -> None:
+        """NuRec workflows check bridge-networked container egress using the weight CDN."""
+        docker_log = self.root / "docker.invocations"
+        self._write_executable("docker", f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{docker_log}"\n')
+        result = self._run("--agent", "codex", "--preflight-only", step="run-nurec")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        probe = [line for line in docker_log.read_text().splitlines() if "download.pytorch.org" in line]
+        self.assertEqual(len(probe), 1, docker_log.read_text())
+        self.assertIn("run --rm --entrypoint curl nurec_dev:onboard-", probe[0])
+        self.assertIn("https://download.pytorch.org/", probe[0])
+        self.assertNotIn("--network", probe[0])
+        self.assertIn("reach download.pytorch.org:443", result.stdout)
+
+    def test_preflight_fails_when_container_egress_is_blocked(self) -> None:
+        """A blocked bridge network fails pre-flight instead of surfacing mid-workflow."""
+        self._write_executable(
+            "docker",
+            '#!/bin/sh\ncase "$*" in *download.pytorch.org*) '
+            'echo "curl: (28) Connection timed out after 10001 milliseconds" >&2; exit 28 ;; esac\nexit 0\n',
+        )
+        result = self._run("--agent", "codex", "--preflight-only", step="run-nurec")
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(
+            "Container network egress probe attempt 2 failed: curl: (28) Connection timed out after 10001 milliseconds",
+            result.stdout,
+        )
+        self.assertIn("cannot reach download.pytorch.org:443", result.stdout)
+        self.assertIn("Pre-flight failed", result.stdout)
 
     def test_dev_image_is_built_on_the_pinned_dependency_image(self) -> None:
         """The checkout runs in the development image built on the pinned dev dependencies image."""
@@ -384,10 +412,10 @@ class CodexLauncherIntegrationTest(LauncherTestBase):
         self._write_executable("docker", f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{docker_log}"\n')
         result = self._run("--agent", "codex", "--preflight-only")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        base = "ghcr.io/nvidia/nurec/nurec_dev_deps:test-release"
+        base = self.release_image
         self.assertIn(f"pull {base}", docker_log.read_text())
         self.assertIn(f"--build-arg NUREC_DEV_DEPS_IMAGE={base} -t nurec_dev:onboard-", docker_log.read_text())
-        self.assertIn(f"NuRec source/image pair: {self.nre_root} / {base}", result.stdout)
+        self.assertIn(f"NuRec source/image pair: {self.nurec_root} / {base}", result.stdout)
         self.assertIn("NuRec development image is built: nurec_dev:onboard-", result.stdout)
 
     def test_preflight_rejects_legacy_sandbox_settings(self) -> None:

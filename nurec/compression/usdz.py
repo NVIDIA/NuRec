@@ -26,6 +26,7 @@ import nurec.compression.gaussian_codec as gaussian_codec
 import nurec.datasets.summary
 import nurec.utils.upgrade
 
+from nurec.utils.checkpoint_transfer import checkpoint_tensor_transfer
 from nurec.utils.io.artifact_cache import ArtifactCache
 from nurec.utils.types import ArtifactContents, NamedSerialized
 
@@ -674,7 +675,8 @@ def _read_compact_tensors(
     tensors = _load_safetensors_payload(payload)
     target = torch.device(device)
     if target.type != "cpu":
-        tensors = {key: tensor.to(target) for key, tensor in tensors.items()}
+        move = checkpoint_tensor_transfer(target)
+        tensors = {key: move(tensor) for key, tensor in tensors.items()}
     return tensors, metadata
 
 

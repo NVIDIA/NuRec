@@ -38,6 +38,13 @@ class CameraRenderProduct(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     CAMERA_RENDER_PRODUCT_DISTANCE_COLORIZED: _ClassVar[CameraRenderProduct]
     CAMERA_RENDER_PRODUCT_SEMANTICS_COLORIZED: _ClassVar[CameraRenderProduct]
 
+class ResolutionFit(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    RESOLUTION_FIT_KEEP_ASPECT_RATIO: _ClassVar[ResolutionFit]
+    RESOLUTION_FIT_CROP_CENTER: _ClassVar[ResolutionFit]
+    RESOLUTION_FIT_CROP_START: _ClassVar[ResolutionFit]
+    RESOLUTION_FIT_CROP_END: _ClassVar[ResolutionFit]
+
 class OverlayBoundingBoxSource(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
     OVERLAY_BOUNDING_BOX_SOURCE_UNSPECIFIED: _ClassVar[OverlayBoundingBoxSource]
@@ -81,6 +88,10 @@ AV1: ImageFormat
 CAMERA_RENDER_PRODUCT_COLOR: CameraRenderProduct
 CAMERA_RENDER_PRODUCT_DISTANCE_COLORIZED: CameraRenderProduct
 CAMERA_RENDER_PRODUCT_SEMANTICS_COLORIZED: CameraRenderProduct
+RESOLUTION_FIT_KEEP_ASPECT_RATIO: ResolutionFit
+RESOLUTION_FIT_CROP_CENTER: ResolutionFit
+RESOLUTION_FIT_CROP_START: ResolutionFit
+RESOLUTION_FIT_CROP_END: ResolutionFit
 OVERLAY_BOUNDING_BOX_SOURCE_UNSPECIFIED: OverlayBoundingBoxSource
 OVERLAY_BOUNDING_BOX_SOURCE_MODEL: OverlayBoundingBoxSource
 OVERLAY_BOUNDING_BOX_SOURCE_ARTIFACT: OverlayBoundingBoxSource
@@ -416,6 +427,16 @@ class BboxColor(_message.Message):
     b: int
     def __init__(self, r: _Optional[int] = ..., g: _Optional[int] = ..., b: _Optional[int] = ...) -> None: ...
 
+class ActorSnapshotScope(_message.Message):
+    __slots__ = ("track_ids", "required_track_ids")
+    TRACK_IDS_FIELD_NUMBER: _ClassVar[int]
+    REQUIRED_TRACK_IDS_FIELD_NUMBER: _ClassVar[int]
+    track_ids: _containers.RepeatedScalarFieldContainer[str]
+    required_track_ids: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(
+        self, track_ids: _Optional[_Iterable[str]] = ..., required_track_ids: _Optional[_Iterable[str]] = ...
+    ) -> None: ...
+
 class RGBRenderRequest(_message.Message):
     __slots__ = (
         "scene_id",
@@ -438,6 +459,9 @@ class RGBRenderRequest(_message.Message):
         "use_rdma",
         "rdma_session_id",
         "rdma_buffer_id",
+        "resolution_fit",
+        "actor_snapshot_present",
+        "actor_snapshot_scope",
     )
     SCENE_ID_FIELD_NUMBER: _ClassVar[int]
     RESOLUTION_H_FIELD_NUMBER: _ClassVar[int]
@@ -459,6 +483,9 @@ class RGBRenderRequest(_message.Message):
     USE_RDMA_FIELD_NUMBER: _ClassVar[int]
     RDMA_SESSION_ID_FIELD_NUMBER: _ClassVar[int]
     RDMA_BUFFER_ID_FIELD_NUMBER: _ClassVar[int]
+    RESOLUTION_FIT_FIELD_NUMBER: _ClassVar[int]
+    ACTOR_SNAPSHOT_PRESENT_FIELD_NUMBER: _ClassVar[int]
+    ACTOR_SNAPSHOT_SCOPE_FIELD_NUMBER: _ClassVar[int]
     scene_id: str
     resolution_h: int
     resolution_w: int
@@ -479,6 +506,9 @@ class RGBRenderRequest(_message.Message):
     use_rdma: bool
     rdma_session_id: str
     rdma_buffer_id: int
+    resolution_fit: ResolutionFit
+    actor_snapshot_present: bool
+    actor_snapshot_scope: ActorSnapshotScope
     def __init__(
         self,
         scene_id: _Optional[str] = ...,
@@ -501,6 +531,9 @@ class RGBRenderRequest(_message.Message):
         use_rdma: bool = ...,
         rdma_session_id: _Optional[str] = ...,
         rdma_buffer_id: _Optional[int] = ...,
+        resolution_fit: _Optional[_Union[ResolutionFit, str]] = ...,
+        actor_snapshot_present: bool = ...,
+        actor_snapshot_scope: _Optional[_Union[ActorSnapshotScope, _Mapping]] = ...,
     ) -> None: ...
 
 class CameraRenderRequest(_message.Message):
@@ -529,6 +562,9 @@ class CameraRenderRequest(_message.Message):
         "use_rdma",
         "rdma_session_id",
         "rdma_buffer_id",
+        "resolution_fit",
+        "actor_snapshot_present",
+        "actor_snapshot_scope",
     )
     SCENE_ID_FIELD_NUMBER: _ClassVar[int]
     RESOLUTION_H_FIELD_NUMBER: _ClassVar[int]
@@ -554,6 +590,9 @@ class CameraRenderRequest(_message.Message):
     USE_RDMA_FIELD_NUMBER: _ClassVar[int]
     RDMA_SESSION_ID_FIELD_NUMBER: _ClassVar[int]
     RDMA_BUFFER_ID_FIELD_NUMBER: _ClassVar[int]
+    RESOLUTION_FIT_FIELD_NUMBER: _ClassVar[int]
+    ACTOR_SNAPSHOT_PRESENT_FIELD_NUMBER: _ClassVar[int]
+    ACTOR_SNAPSHOT_SCOPE_FIELD_NUMBER: _ClassVar[int]
     scene_id: str
     resolution_h: int
     resolution_w: int
@@ -578,6 +617,9 @@ class CameraRenderRequest(_message.Message):
     use_rdma: bool
     rdma_session_id: str
     rdma_buffer_id: int
+    resolution_fit: ResolutionFit
+    actor_snapshot_present: bool
+    actor_snapshot_scope: ActorSnapshotScope
     def __init__(
         self,
         scene_id: _Optional[str] = ...,
@@ -604,6 +646,9 @@ class CameraRenderRequest(_message.Message):
         use_rdma: bool = ...,
         rdma_session_id: _Optional[str] = ...,
         rdma_buffer_id: _Optional[int] = ...,
+        resolution_fit: _Optional[_Union[ResolutionFit, str]] = ...,
+        actor_snapshot_present: bool = ...,
+        actor_snapshot_scope: _Optional[_Union[ActorSnapshotScope, _Mapping]] = ...,
     ) -> None: ...
 
 class AvailableCamerasRequest(_message.Message):
@@ -744,29 +789,36 @@ class CameraRenderOutput(_message.Message):
     ) -> None: ...
 
 class CameraRenderReturn(_message.Message):
-    __slots__ = ("camera_render_outputs",)
+    __slots__ = ("camera_render_outputs", "actor_snapshot_applied")
     CAMERA_RENDER_OUTPUTS_FIELD_NUMBER: _ClassVar[int]
+    ACTOR_SNAPSHOT_APPLIED_FIELD_NUMBER: _ClassVar[int]
     camera_render_outputs: _containers.RepeatedCompositeFieldContainer[CameraRenderOutput]
+    actor_snapshot_applied: str
     def __init__(
-        self, camera_render_outputs: _Optional[_Iterable[_Union[CameraRenderOutput, _Mapping]]] = ...
+        self,
+        camera_render_outputs: _Optional[_Iterable[_Union[CameraRenderOutput, _Mapping]]] = ...,
+        actor_snapshot_applied: _Optional[str] = ...,
     ) -> None: ...
 
 class RGBRenderReturn(_message.Message):
-    __slots__ = ("image_bytes", "format", "buffer_id", "bytes_written")
+    __slots__ = ("image_bytes", "format", "buffer_id", "bytes_written", "actor_snapshot_applied")
     IMAGE_BYTES_FIELD_NUMBER: _ClassVar[int]
     FORMAT_FIELD_NUMBER: _ClassVar[int]
     BUFFER_ID_FIELD_NUMBER: _ClassVar[int]
     BYTES_WRITTEN_FIELD_NUMBER: _ClassVar[int]
+    ACTOR_SNAPSHOT_APPLIED_FIELD_NUMBER: _ClassVar[int]
     image_bytes: bytes
     format: str
     buffer_id: int
     bytes_written: int
+    actor_snapshot_applied: str
     def __init__(
         self,
         image_bytes: _Optional[bytes] = ...,
         format: _Optional[str] = ...,
         buffer_id: _Optional[int] = ...,
         bytes_written: _Optional[int] = ...,
+        actor_snapshot_applied: _Optional[str] = ...,
     ) -> None: ...
 
 class BatchCameraRenderRequest(_message.Message):
@@ -990,6 +1042,7 @@ class LidarRenderReturn(_message.Message):
         "ray_distances_m_buffer",
         "ray_intensities_buffer",
         "ray_valid_masks_packed",
+        "actor_snapshot_applied",
     )
     POINT_XYZS_FIELD_NUMBER: _ClassVar[int]
     POINT_INTENSITIES_FIELD_NUMBER: _ClassVar[int]
@@ -1004,6 +1057,7 @@ class LidarRenderReturn(_message.Message):
     RAY_DISTANCES_M_BUFFER_FIELD_NUMBER: _ClassVar[int]
     RAY_INTENSITIES_BUFFER_FIELD_NUMBER: _ClassVar[int]
     RAY_VALID_MASKS_PACKED_FIELD_NUMBER: _ClassVar[int]
+    ACTOR_SNAPSHOT_APPLIED_FIELD_NUMBER: _ClassVar[int]
     point_xyzs: _containers.RepeatedScalarFieldContainer[float]
     point_intensities: _containers.RepeatedScalarFieldContainer[float]
     num_points: int
@@ -1017,6 +1071,7 @@ class LidarRenderReturn(_message.Message):
     ray_distances_m_buffer: bytes
     ray_intensities_buffer: bytes
     ray_valid_masks_packed: bytes
+    actor_snapshot_applied: str
     def __init__(
         self,
         point_xyzs: _Optional[_Iterable[float]] = ...,
@@ -1032,6 +1087,7 @@ class LidarRenderReturn(_message.Message):
         ray_distances_m_buffer: _Optional[bytes] = ...,
         ray_intensities_buffer: _Optional[bytes] = ...,
         ray_valid_masks_packed: _Optional[bytes] = ...,
+        actor_snapshot_applied: _Optional[str] = ...,
     ) -> None: ...
 
 class LidarRenderRequest(_message.Message):
@@ -1048,6 +1104,8 @@ class LidarRenderRequest(_message.Message):
         "include_firing_pattern",
         "firing_pattern_id",
         "return_types",
+        "actor_snapshot_present",
+        "actor_snapshot_scope",
     )
     SCENE_ID_FIELD_NUMBER: _ClassVar[int]
     LIDAR_CONFIG_FIELD_NUMBER: _ClassVar[int]
@@ -1061,6 +1119,8 @@ class LidarRenderRequest(_message.Message):
     INCLUDE_FIRING_PATTERN_FIELD_NUMBER: _ClassVar[int]
     FIRING_PATTERN_ID_FIELD_NUMBER: _ClassVar[int]
     RETURN_TYPES_FIELD_NUMBER: _ClassVar[int]
+    ACTOR_SNAPSHOT_PRESENT_FIELD_NUMBER: _ClassVar[int]
+    ACTOR_SNAPSHOT_SCOPE_FIELD_NUMBER: _ClassVar[int]
     scene_id: str
     lidar_config: LidarSpec
     frame_start_us: int
@@ -1073,6 +1133,8 @@ class LidarRenderRequest(_message.Message):
     include_firing_pattern: bool
     firing_pattern_id: str
     return_types: _containers.RepeatedScalarFieldContainer[LidarReturnType]
+    actor_snapshot_present: bool
+    actor_snapshot_scope: ActorSnapshotScope
     def __init__(
         self,
         scene_id: _Optional[str] = ...,
@@ -1087,6 +1149,8 @@ class LidarRenderRequest(_message.Message):
         include_firing_pattern: bool = ...,
         firing_pattern_id: _Optional[str] = ...,
         return_types: _Optional[_Iterable[_Union[LidarReturnType, str]]] = ...,
+        actor_snapshot_present: bool = ...,
+        actor_snapshot_scope: _Optional[_Union[ActorSnapshotScope, _Mapping]] = ...,
     ) -> None: ...
 
 class DynamicObjectTrack(_message.Message):

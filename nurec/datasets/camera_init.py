@@ -24,6 +24,21 @@ if TYPE_CHECKING:
 PreparedFrame = tuple[torch.Tensor | None, torch.Tensor | None, torch.cuda.Event | None]
 
 
+def decode_frame_rgb(
+    datasource: NCOREDataSource, sensor: ncore.data.CameraSensorProtocol, frame_index: int
+) -> np.ndarray:
+    """Decode one camera frame as uint8 [H, W, 3] for point colors with the datasource's CPU JPEG backend.
+
+    NCOREDataSource.get_camera_point_clouds (camera-rgb) and build_lidar_cone_init_points still decode with ncore's PIL.
+    Both decoders give the same pixels today, so move those two here as well if either decoder changes.
+    """
+
+    if datasource.simplejpeg_fastdct or datasource.simplejpeg_fastupsample:
+        # decode_image_cpu would apply these fast-JPEG flags; decode exactly so point colors ignore them.
+        return sensor.get_frame_image_array(frame_index)
+    return datasource.decode_image_cpu(sensor.get_frame_handle(frame_index))
+
+
 class CameraInitFrames:
     """Decode selected camera frames, at most eight ahead, and yield them in dataset order.
 
@@ -80,11 +95,7 @@ class CameraInitFrames:
         )[0, 0].numpy()
         rgb = None
         if self.color:
-            if self.datasource.simplejpeg_fastdct or self.datasource.simplejpeg_fastupsample:
-                # decode_image_cpu would apply these fast-JPEG flags; decode exactly so point colors ignore them.
-                rgb = self.sensor.get_frame_image_array(index)
-            else:
-                rgb = self.datasource.decode_image_cpu(self.sensor.get_frame_handle(index))
+            rgb = decode_frame_rgb(self.datasource, self.sensor, index)
         if self.datasource.world_to_nurec.target_scale != 1:
             depth_array = depth_array * self.datasource.world_to_nurec.target_scale
         depth = torch.from_numpy(depth_array)

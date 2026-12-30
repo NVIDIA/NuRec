@@ -183,6 +183,39 @@ def test_unstructured_aggregate_lattice_requires_measured_rays():
         )
 
 
+def test_unstructured_allows_raydrop_loss_with_firing_pattern():
+    _run_guard(
+        ray_mode="unstructured",
+        renderer=_gsplat_renderer(lidar_unstructured=True),
+        raydrop_lambda=0.1,
+        virtual_rays="firing_pattern",
+        use_real_lidar_rays=True,
+    )
+
+
+def test_unstructured_firing_pattern_requires_measured_rays():
+    with pytest.raises(ValueError, match=r"firing_pattern.*requires dataset.use_real_lidar_rays=True"):
+        _run_guard(
+            ray_mode="unstructured",
+            renderer=_gsplat_renderer(lidar_unstructured=True),
+            raydrop_lambda=0.1,
+            virtual_rays="firing_pattern",
+            use_real_lidar_rays=False,
+        )
+
+
+def test_unstructured_firing_pattern_forbids_stored_no_returns():
+    with pytest.raises(ValueError, match=r"firing_pattern.*use_stored_no_returns"):
+        _run_guard(
+            ray_mode="unstructured",
+            renderer=_gsplat_renderer(lidar_unstructured=True),
+            raydrop_lambda=0.1,
+            virtual_rays="firing_pattern",
+            use_real_lidar_rays=True,
+            use_stored_no_returns=True,
+        )
+
+
 def test_unstructured_model_elements_forbids_measured_rays():
     with pytest.raises(ValueError, match=r"model_elements.*requires dataset.use_real_lidar_rays=False"):
         _run_guard(

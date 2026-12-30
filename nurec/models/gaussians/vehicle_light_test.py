@@ -567,7 +567,7 @@ def test_vehicle_light_optimizer_applies_lr_x5_with_distributed_scaling() -> Non
         model.config = cast(Any, SimpleNamespace(features_albedo_lr=0.0125))
         model.trainer_config = cast(
             Any,
-            SimpleNamespace(world_size=world_size, batch_size_scaling_factor=1.0, relative_lr=True),
+            SimpleNamespace(world_size=world_size, views_per_step=1.0, batch_size_scaling_factor=1.0, relative_lr=True),
         )
         albedo = torch.nn.Parameter(torch.ones(1))
         optimizer = torch.optim.Adam(

@@ -76,6 +76,8 @@ camera_mask_border: null # If specified, exclude pixels within the specified bor
 frame_generic_data_pose_overwrite: false # If enabled, will overwrite per-frame sensor-world poses from generic data fields (used in some, e.g., separately optimized datasets) - it's an error if these are not provided
 
 open_consolidated: true
+motion_compensation_method: interpolated # How lidar / radar point clouds are motion-compensated [interpolated (within 1e-5 m of exact, ~5x faster), exact]
+motion_compensation_interpolation_tolerance_m: null # Maximum deviation of 'interpolated' from exact motion compensation in meters (null: NCore's default, 1e-5 m)
 jpeg_backend_cpu: simplejpeg # Backend to use for CPU-based JPEG decoding [PIL, simplejpeg]
 simplejpeg_fastdct: false # If enabled, use fastest DCT method for JPEG decoding (via simplejpeg) - speeds up decoding by 4-5% for a minor loss in quality
 simplejpeg_fastupsample: false # If enabled, use fastest color upsampling method for JPEG decoding (via simplejpeg) - speeds up decoding by 4-5% for a minor loss in quality
@@ -115,7 +117,7 @@ cuboid_tracks_params:
   track_min_displacement_m: 1.0 # Displacement (difference between start and end positions) threshold to classify objects to be dynamic [m]
   track_speed_reduction_op: median # Reduction operation on all pose-inferred speeds to classify for dynamic/static objects [median, max]
   track_min_speed_ms: 0.1 # Speed threshold to classify objects to be dynamic [m/s]
-  track_min_centroid_rig_dist_m: 3.0 # Distance threshold for cubic tracks to be considered self-classifications to skip [m]
+  track_min_centroid_rig_dist_m: 1.0 # Skip observations whose cuboid center is within this 3D distance of the rig origin [m]
   track_extrapolate: true # Extrapolate label pose of dynamic tracks once at the start / end (to improve interpolation coverage)
   track_label_sources: null # If non-null, a list of allowed label sources from [AUTOLABEL, EXTERNAL, GT_SYNTHETIC, GT_ANNOTATION] with optional '@<source-version>' suffixes -
                             # required if dataset contains labels from more than a single source
@@ -207,6 +209,12 @@ lidar_unstructured_raydrop_use_stored_no_returns: false
 #   "aggregate_lattice": MODEL-FREE. A per-sensor firing lattice ((az, el) -> relative
 #     frame time, reconstructed once over all frames) supplies directions sampled in
 #     unoccupied FOV tiles + their timestamps (requires use_real_lidar_rays=true).
+#   "firing_pattern": MODEL-FREE. The sensor's firing-pattern templates, the same ones
+#     artifact export writes for serving: native when the dataset has them, else recovered
+#     once from its frames. Each frame's negatives are the rays of its template none of its
+#     returns matched, at their own directions + firing times (requires
+#     use_real_lidar_rays=true). On a record that keeps its no-returns these are exactly
+#     the stored no-returns, so the two must not both be enabled.
 lidar_unstructured_raydrop_virtual_rays: "off"
 # Number of virtual rays sampled per in-FOV unoccupied tile (only used by
 # "aggregate_lattice"; ignored otherwise).

@@ -95,3 +95,11 @@ def test_ipc_completion_mode_is_additive_and_defaults_to_blocking():
     assert _tag(ipc_pb2.OpenIpcSessionResponse, "cuda_ipc_ready_event_handles") == 8
     assert _tag(ipc_pb2.OpenIpcSessionResponse, "linux_boot_id") == 9
     assert _tag(ipc_pb2.OpenIpcSessionResponse, "cuda_runtime_version") == 10
+
+
+def test_ipc_fit_policy_is_additive_and_defaults_to_exact():
+    assert ipc_pb2.OpenIpcSessionRequest().fit_policy == ipc_pb2.FIT_EXACT
+    assert ipc_pb2.OpenIpcSessionResponse().fit_policy == ipc_pb2.FIT_EXACT
+    assert (ipc_pb2.FIT_EXACT, ipc_pb2.FIT_WITHIN) == (0, 1)
+    assert _tag(ipc_pb2.OpenIpcSessionRequest, "fit_policy") == 5
+    assert _tag(ipc_pb2.OpenIpcSessionResponse, "fit_policy") == 11

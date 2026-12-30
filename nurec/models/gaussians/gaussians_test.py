@@ -25,6 +25,7 @@ from nurec.models.composite import LayerTrackIds
 from nurec.models.gaussians.collect import (
     DirectTracksCalibData,
     LayerDataRigid,
+    LayerDataSH,
     TracksTimestampsEstimationData,
     TracksTimestampsGlobalData,
 )
@@ -33,6 +34,7 @@ from nurec.models.gaussians.gaussians_model import (
     RigidGaussianModel,
     compute_stable_merging_indices,
 )
+from nurec.models.gaussians.motion_basis_gaussians import MotionBasisDeformableGaussianModel
 from nurec.models.gaussians.utils import RGB2SH, SH2RGB, make_ppisp_crf_inverse_rgb_post_processing, ppisp_crf_inverse
 from nurec.models.tracks_calib import BaseTracksCalib, DirectTracksCalib, SkipTracksCalib, StaticTracksCalib
 from nurec.utils.batch import RenderingData
@@ -69,6 +71,9 @@ class _InsertionAsset:
 
 
 class _InsertionModel:
+    # No anchor or unique ids here, so the real row edit is a no-op.
+    _edit_anchor_id_rows = gaussians_model.BaseGaussianModel._edit_anchor_id_rows
+
     def __init__(self, cuboid_tracks: CuboidTracks):
         self.device = torch.device("cpu")
         self.cuboid_tracks = cuboid_tracks
@@ -135,6 +140,39 @@ class TestGaussiansModel(unittest.TestCase):
             self.assertRaisesRegex(RuntimeError, "requires the dedicated process group"),
         ):
             gaussians_model.distributed_all_gather_gaussian_parameters(local)
+
+    def test_distributed_parameter_gather_keeps_integer_ids_exact(self) -> None:
+        # A checkpoint gathers a node's float parameters together with its int64 ids. Fresh ids sit near 2**62,
+        # where a float32 round trip keeps only the top 24 bits, so ids that differ in step, rank or counter
+        # would collapse. Only the transport is emulated (two ranks holding the same rows); the concatenation
+        # that promotes dtypes is the real one.
+        fresh = [(1 << 62) | 1 << 54 | (600 + c % 2) << 34 | (c % 2) << 24 | c for c in range(4)]
+        local = {
+            "positions": torch.arange(12, dtype=torch.float32).reshape(4, 3),
+            "gaussian_unique_ids": torch.tensor(fresh),
+            "gaussian_anchor_ids": torch.tensor([[fresh[3 - c], -1] for c in range(4)]),
+            "gaussian_cuboid_ids": torch.tensor([0, 1, 1, 0], dtype=torch.int32),
+        }
+        expected = {name: torch.cat([tensor, tensor]) for name, tensor in local.items()}
+        transported_dtypes: list[set[torch.dtype]] = []
+
+        def two_identical_ranks(world_size: int, data: torch.Tensor, group: object = None) -> torch.Tensor:
+            del world_size, group
+            transported_dtypes.append({data.dtype})
+            return torch.cat([data, data])
+
+        with (
+            patch.object(torch.distributed, "is_initialized", return_value=True),
+            patch.object(torch.distributed, "get_world_size", return_value=2),
+            patch("nurec.utils.misc.evenly_divisible_all_gather", side_effect=two_identical_ranks),
+        ):
+            full = gaussians_model.distributed_all_gather_gaussian_parameters(dict(local), group=cast(Any, object()))
+
+        for name, tensor in expected.items():
+            self.assertEqual(full[name].dtype, tensor.dtype, name)
+            self.assertTrue(torch.equal(full[name], tensor), name)
+        # One transfer per dtype class: the floats together as before, each integer dtype on its own.
+        self.assertEqual(transported_dtypes, [{torch.float32}, {torch.int64}, {torch.int32}])
 
     def test_distributed_parameter_gather_uses_gaussian_group(self) -> None:
         group = cast(Any, object())
@@ -691,6 +729,37 @@ class TestGaussiansModel(unittest.TestCase):
             gathered_parameters["positions"], torch.tensor([[1, 2, 3], [7, 8, 9]], dtype=torch.float32)
         )
 
+    def test_empty_edited_motion_keeps_zero_length_se3(self) -> None:
+        owner = cast(RigidGaussianModel, SimpleNamespace(cuboid_tracks=_make_single_insert_track()))
+        cast(Any, owner).get_motion_source = lambda: owner
+        empty = CuboidTracks.Factory.empty(device=torch.device("cpu"))
+        edit = LayerTrackIds.Edit(cuboid_tracks=empty, mapping=torch.empty(0, dtype=torch.long))
+
+        poses, timestamps, packinfo, dims, gaps = RigidGaussianModel._get_edited_motion_data(owner, edit)
+
+        self.assertEqual(tuple(poses.shape), (0, 7))
+        self.assertEqual(timestamps.numel(), 0)
+        torch.testing.assert_close(packinfo, torch.zeros_like(owner.cuboid_tracks.tracks_packinfo))
+        torch.testing.assert_close(dims, torch.zeros_like(owner.cuboid_tracks.cuboids_dims))
+        torch.testing.assert_close(gaps, torch.zeros_like(owner.cuboid_tracks.max_positive_timestamp_gap_us))
+
+    def test_empty_owner_prepares_motion_without_calibration_or_interpolation(self) -> None:
+        owner = RigidGaussianModel.__new__(RigidGaussianModel)
+        nn.Module.__init__(owner)
+        owner.config = cast(Any, SimpleNamespace(motion_source_layer=None))
+        owner._motion_source_ref = None
+        owner.is_static = False
+        owner.cuboid_tracks = CuboidTracks.Factory.empty(device=torch.device("cpu"))
+        cast(Any, owner).get_motion_tracks_calib = Mock(return_value=object())
+        cast(Any, owner)._get_calibrated_motion_data = Mock(side_effect=AssertionError("empty calibration"))
+        cast(Any, owner)._get_interpolated_poses = Mock(side_effect=AssertionError("empty interpolation"))
+
+        motion = owner.prepare_motion(cast(RenderingData, object()), None, False)
+
+        self.assertEqual(tuple(motion.poses.shape), (0, 7))
+        self.assertEqual(motion.keep_mask.numel(), 0)
+        self.assertEqual(motion.timestamps_us.numel(), 0)
+
     def test_complete_tracks_edit_preserves_gaussian_tensors(self) -> None:
         source = SimpleNamespace(cuboid_tracks=SimpleNamespace(n_tracks=3))
         model = cast(RigidGaussianModel, SimpleNamespace(get_motion_source=lambda: source))
@@ -749,6 +818,7 @@ class TestGaussiansModel(unittest.TestCase):
                 model = cast(RigidGaussianModel, SimpleNamespace(cuboid_tracks=make_tracks(owner_ids)))
                 cast(Any, model).get_motion_source = lambda: model
                 tracks_edit = RigidGaussianModel.create_tracks_edit_from_cuboid_tracks(model, requested)
+                assert tracks_edit is not None
                 self.assertEqual(tracks_edit.cuboid_tracks.tracks_id, selected_ids)
                 torch.testing.assert_close(tracks_edit.mapping, torch.tensor(mapping, dtype=torch.long, device=device))
 
@@ -807,7 +877,7 @@ class TestGaussiansModel(unittest.TestCase):
                 owner.collector = cast(Any, SimpleNamespace(calibrate_tracks_poses=calibrate))
                 resolved_timestamps = torch.tensor([123], dtype=torch.int64)
                 interpolate = Mock(
-                    side_effect=lambda *args: (args[2], torch.ones(1, dtype=torch.bool), resolved_timestamps)
+                    side_effect=lambda *args, **_kwargs: (args[2], torch.ones(1, dtype=torch.bool), resolved_timestamps)
                 )
                 cast(Any, owner)._get_interpolated_poses = interpolate
 
@@ -863,6 +933,7 @@ class TestGaussiansModel(unittest.TestCase):
         base_poses = torch.zeros((2, 7), dtype=torch.float32)
         calibrated_poses = torch.ones_like(base_poses)
         cuboid_tracks = SimpleNamespace(
+            n_tracks=1,
             tracks_poses=SimpleNamespace(vec=Mock(return_value=base_poses)),
             tracks_timestamps_us=torch.tensor([0, 1], dtype=torch.int64),
             tracks_packinfo=torch.tensor([[0, 2]], dtype=torch.int32),
@@ -887,7 +958,7 @@ class TestGaussiansModel(unittest.TestCase):
         )
         resolved_timestamps = torch.tensor([123], dtype=torch.int64)
         cast(Any, source)._get_interpolated_poses = Mock(
-            side_effect=lambda *args: (args[2], torch.ones(1, dtype=torch.bool), resolved_timestamps)
+            side_effect=lambda *args, **_kwargs: (args[2], torch.ones(1, dtype=torch.bool), resolved_timestamps)
         )
         model = cast(
             RigidGaussianModel,
@@ -932,7 +1003,9 @@ class TestGaussiansModel(unittest.TestCase):
                     nn.Module.__init__(owner)
                     owner.config = cast(Any, SimpleNamespace(motion_source_layer=None))
                     owner._motion_source_ref = None
+                    owner.cuboid_tracks = tracks
                     owner.is_static = False
+                    owner.cuboid_tracks = tracks
                     owner.tracks_calib = calib
                     cast(Any, owner)._get_calibrated_motion_data = Mock(return_value=motion_data)
                     cast(Any, owner)._get_edited_motion_data = Mock(return_value=motion_data)
@@ -949,6 +1022,15 @@ class TestGaussiansModel(unittest.TestCase):
 
                     result = owner.prepare_motion(cast(RenderingData, object()), None, False, tracks_edit=edit)
 
+                    if mapping:
+                        cast(Any, owner)._get_edited_motion_data.assert_called_once_with(edit)
+                        cast(Any, owner)._get_calibrated_motion_data.assert_not_called()
+                    else:
+                        # No edit and an empty per-owner match both retain the
+                        # legacy calibrated motion, including its segment times.
+                        cast(Any, owner)._get_calibrated_motion_data.assert_called_once_with()
+                        cast(Any, owner)._get_edited_motion_data.assert_not_called()
+                    cast(Any, owner)._get_interpolated_poses.assert_called_once()
                     self.assertIs(result.poses, motion_data[0])
                     self.assertIs(result.keep_mask, keep_mask)
                     self.assertIs(result.timestamps_us, timestamps_us)
@@ -975,7 +1057,9 @@ class TestGaussiansModel(unittest.TestCase):
             side_effect=AssertionError("Supplied edited poses must not receive learned calibration again")
         )
         resolved_timestamps = torch.tensor([123], dtype=torch.int64)
-        interpolate = Mock(side_effect=lambda *args: (args[2], torch.ones(1, dtype=torch.bool), resolved_timestamps))
+        interpolate = Mock(
+            side_effect=lambda *args, **_kwargs: (args[2], torch.ones(1, dtype=torch.bool), resolved_timestamps)
+        )
         cast(Any, owner)._get_interpolated_poses = interpolate
 
         result = owner.prepare_motion(cast(RenderingData, object()), None, True, tracks_edit=tracks_edit)
@@ -987,6 +1071,112 @@ class TestGaussiansModel(unittest.TestCase):
         poses_grad = edited.tracks_poses.data.grad
         assert poses_grad is not None
         self.assertTrue(torch.isfinite(poses_grad).all())
+
+    def test_empty_layer_selection_preserves_body_and_dependent_lights(self) -> None:
+        owner, lights = (RigidGaussianModel.__new__(RigidGaussianModel) for _ in range(2))
+        for node, source_layer in ((owner, None), (lights, "body")):
+            nn.Module.__init__(node)
+            node.config = cast(Any, SimpleNamespace(motion_source_layer=source_layer))
+            node._motion_source_ref = None
+            node.is_static = False
+            node.nearest_neighbor_track_for_lidar = False
+            node.cuboid_tracks = _make_single_insert_track()
+            node.track_scales = None
+            node.tracks_calib = cast(Any, lambda value: value)
+        lights.bind_motion_source(owner)
+        tracks_edit = LayerTrackIds.Edit(
+            cuboid_tracks=CuboidTracks.Factory.empty(device=torch.device("cpu")),
+            mapping=torch.empty(0, dtype=torch.long),
+        )
+        tracks = owner.cuboid_tracks
+        calibrated_motion_poses = tracks.tracks_poses.vec().clone()
+        calibrated_motion_poses[:, :3].add_(torch.tensor([3.0, 4.0, 5.0]))
+        motion_data = (
+            calibrated_motion_poses,
+            tracks.tracks_timestamps_us,
+            tracks.tracks_packinfo,
+            tracks.cuboids_dims,
+            tracks.max_positive_timestamp_gap_us,
+        )
+        calibrated_poses = calibrated_motion_poses[:1].clone()
+        keep_mask = torch.tensor([True])
+        resolved_timestamps = torch.tensor([123], dtype=torch.int64)
+        calibrate = Mock(return_value=motion_data)
+        interpolate = Mock(return_value=(calibrated_poses, keep_mask, resolved_timestamps))
+        cast(Any, owner)._get_calibrated_motion_data = calibrate
+        cast(Any, owner)._get_interpolated_poses = interpolate
+
+        def make_sh_layer(_context, parameters):
+            positions = parameters["positions"]
+            n_rows = positions.shape[0]
+            return LayerDataSH(
+                positions=positions,
+                rotations=positions.new_zeros((n_rows, 4)),
+                scales=positions.new_zeros((n_rows, 3)),
+                densities=positions.new_zeros((n_rows, 1)),
+                extra_signal=positions.new_zeros((n_rows, 0)),
+                camera_extra_signal=positions.new_zeros((n_rows, 0)),
+                lidar_extra_signal=positions.new_zeros((n_rows, 0)),
+                features_albedo=positions.new_zeros((n_rows, 3)),
+                features_specular=positions.new_zeros((n_rows, 0)),
+                embed_data=None,
+            )
+
+        for is_static in (False, True):
+            owner.is_static = is_static
+            lights.is_static = is_static
+            calibrate.reset_mock()
+            interpolate.reset_mock()
+            with self.subTest(is_static=is_static):
+                # Empty owner matches preserve fresh calibrated motion, shared
+                # by the body and dependent lights rather than deleting rows.
+                motion = lights.prepare_motion(cast(RenderingData, object()), None, False, tracks_edit)
+                torch.testing.assert_close(motion.poses, calibrated_poses)
+                self.assertEqual(motion.poses.dtype, torch.float32)
+                self.assertIs(motion.keep_mask, keep_mask)
+                self.assertEqual(motion.keep_mask.dtype, torch.bool)
+                self.assertIs(motion.timestamps_us, resolved_timestamps)
+                self.assertEqual(motion.timestamps_us.dtype, torch.int64)
+                if is_static:
+                    self.assertIsNone(motion.track_time_data)
+                else:
+                    self.assertIsNotNone(motion.track_time_data)
+
+                for node, n_rows, shared_motion in ((owner, 3, None), (lights, 2, motion)):
+                    context = gaussians_model.BaseGaussianModel.CollectionContext(
+                        rendering_data=cast(RenderingData, object()),
+                        is_training_batch=False,
+                        tracks_edit=tracks_edit,
+                        prepared_motion=shared_motion,
+                        build_segment_plan=True,
+                    )
+                    positions = torch.arange(n_rows * 3, dtype=torch.float32).reshape(n_rows, 3)
+                    original_positions = positions.clone()
+                    row_ids = torch.zeros(n_rows, dtype=torch.int32)
+                    parameters = {
+                        "positions": positions,
+                        "gaussian_cuboid_ids": row_ids,
+                    }
+                    with patch.object(gaussians_model.SHGaussianModel, "get_layer_data", side_effect=make_sh_layer):
+                        result = node.get_layer_data(context, parameters)
+                    torch.testing.assert_close(result.positions, original_positions)
+                    self.assertIs(result.positions, positions)
+                    self.assertIs(result.tracks_ids, row_ids)
+                    torch.testing.assert_close(result.poses, calibrated_poses)
+                    self.assertIs(result.keep_mask, keep_mask)
+                    self.assertIsNone(context.kept_rows)
+                    if is_static:
+                        self.assertIsNone(context.track_time_data)
+                    else:
+                        assert context.track_time_data is not None
+                        self.assertIs(context.track_time_data.tracks_timestamps_us, motion_data[1])
+                        self.assertIs(context.track_time_data.tracks_packinfo, motion_data[2])
+                    self.assertIs(context.additional_data["interpolated_track_timestamps"][0], resolved_timestamps)
+                    self.assertIs(parameters["positions"], positions)
+                    self.assertIs(parameters["gaussian_cuboid_ids"], row_ids)
+                # The standalone body prepares motion; dependent lights reuse it.
+                self.assertEqual(calibrate.call_count, 2)
+                self.assertEqual(interpolate.call_count, 2)
 
     def test_static_tracks_resolve_to_frame_midpoint_timestamps(self):
         timestamps = torch.tensor([[1000, 1600]], dtype=torch.int64)
@@ -1435,6 +1625,25 @@ class TestRemoveGaussiansExtraSignalMasking(unittest.TestCase):
             self.assertEqual(restored.shape, originals[name].shape, f"{name} not restored to full shape")
             torch.testing.assert_close(restored.detach(), originals[name])
 
+    def test_anchored_rigid_layer_round_trips_its_ids_through_removal(self):
+        # A Simuli anchored rigid layer carries anchor and unique ids. Saving must not trip the rigid layer's
+        # cuboid-id bookkeeping, removal must keep the ids row-aligned, and restore must bring them back.
+        model = _make_removal_model(extra_dim=2, camera_dim=3, lidar_dim=5)
+        anchor_ids = torch.arange(12, dtype=torch.int64).reshape(6, 2)
+        unique_ids = torch.arange(100, 106, dtype=torch.int64)
+        model.gaussian_anchor_ids = nn.Buffer(anchor_ids.clone())
+        model.gaussian_unique_ids = nn.Buffer(unique_ids.clone())
+        trajectories, cuboid_dims = _removal_trajectory()
+
+        include_mask = model.remove_gaussians_in_trajectories(trajectories, cuboid_dims)
+
+        self.assertTrue(torch.equal(model.gaussian_anchor_ids, anchor_ids[include_mask]))
+        self.assertTrue(torch.equal(model.gaussian_unique_ids, unique_ids[include_mask]))
+        model.restore_training_parameters()
+        self.assertTrue(torch.equal(model.gaussian_anchor_ids, anchor_ids))
+        self.assertTrue(torch.equal(model.gaussian_unique_ids, unique_ids))
+        self.assertTrue(torch.equal(model.gaussian_cuboid_ids, torch.arange(6)))
+
     def test_restore_tolerates_snapshot_without_extra_signal_keys(self):
         # Compatibility: an override snapshot produced before camera/lidar extra signals were tracked
         # lacks those keys. restore_training_parameters must not KeyError; the (never-masked) fields are
@@ -1623,6 +1832,8 @@ def _make_completeness_node(cls: type[gaussians_model.BaseGaussianModel], n: int
     model.lidar_extra_signal = nn.Parameter(_rows(5))
     model.features_albedo = nn.Parameter(_rows(3))
     model.features_specular = nn.Parameter(_rows(1))
+    if issubclass(cls, MotionBasisDeformableGaussianModel):
+        model.motion_basis_coefficients = nn.Parameter(_rows(12))
     # restriction_policy gates DeformableRigidAssetModel's hook reinstall, everything else ignores the stub.
     model.config = cast(Any, SimpleNamespace(restriction_policy="none"))
 

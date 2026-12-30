@@ -17,6 +17,7 @@ from PIL import Image as PILImage
 Resolution = tuple[int, int]
 Scale2D = float | tuple[float, float]
 ResolutionRounding = Literal["round", "floor"]
+CropAnchor = Literal["start", "center", "end"]
 
 
 class TransformableCameraParameters(Protocol):  # pragma: no cover - typing-only protocol
@@ -250,12 +251,13 @@ class ImageResolutionTransform:
         return cls(source_resolution, resolution, resolution, scale)
 
     @classmethod
-    def cover_and_center_crop(
+    def cover_and_crop(
         cls,
         source_resolution: Resolution,
         output_resolution: Resolution,
+        anchor: CropAnchor = "center",
     ) -> ImageResolutionTransform:
-        """Preserve aspect ratio while covering and center-cropping an exact output."""
+        """Preserve aspect ratio while covering and cropping an exact output."""
         source_width, source_height = source_resolution
         output_width, output_height = output_resolution
         scale = max(output_width / source_width, output_height / source_height)
@@ -263,9 +265,15 @@ class ImageResolutionTransform:
         resized_pre_crop_height = round(source_height * scale)
         resized_pre_crop_resolution = (resized_pre_crop_width, resized_pre_crop_height)
         assert resized_pre_crop_width >= output_width and resized_pre_crop_height >= output_height
+        if anchor not in ("start", "center", "end"):
+            raise ValueError(f"Unsupported crop anchor: {anchor}")
+
+        def crop_offset(excess: int) -> int:
+            return {"start": 0, "center": excess // 2, "end": excess}[anchor]
+
         image_domain_offset = (
-            (resized_pre_crop_width - output_width) // 2,
-            (resized_pre_crop_height - output_height) // 2,
+            crop_offset(resized_pre_crop_width - output_width),
+            crop_offset(resized_pre_crop_height - output_height),
         )
         return cls(
             source_resolution=source_resolution,
@@ -274,6 +282,14 @@ class ImageResolutionTransform:
             image_domain_scale=scale,
             image_domain_offset=image_domain_offset,
         )
+
+    @classmethod
+    def cover_and_center_crop(
+        cls,
+        source_resolution: Resolution,
+        output_resolution: Resolution,
+    ) -> ImageResolutionTransform:
+        return cls.cover_and_crop(source_resolution, output_resolution, "center")
 
     @property
     def subsample_factor(self) -> Scale2D:

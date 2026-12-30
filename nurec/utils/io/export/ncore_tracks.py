@@ -80,7 +80,7 @@ def generate_sensor_tracks(
                 "tracks": [],
             }
         elif isinstance(sensor, ncore.data.LidarSensorProtocol):
-            T_sensor_rig = sensor.T_sensor_rig
+            T_sensor_rig = sensor.get_T_sensor_rig()
             assert T_sensor_rig is not None, f"Sensor {sensor_id} has no static transform to rig"
             track_dict[sensor_id][camera_frame_idx] = {
                 "start_timestamp_us": int(frame_start_timestamp_us),

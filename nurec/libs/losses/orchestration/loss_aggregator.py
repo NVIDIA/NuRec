@@ -16,6 +16,7 @@ from nurec.libs.losses.orchestration.loss_producers import (
     call_independent_loss,
     configure_losses,
     initialize_losses,
+    require_camera_view_counts,
     update_losses,
 )
 from nurec.models.base import BaseModel
@@ -35,6 +36,7 @@ class LossAggregator:
 
     def __init__(self, config: LossConfig, trainer_config: TrainerConfig, **kwargs) -> None:
         self.losses, _ = configure_losses(config, trainer_config, lambda *_: False, True)
+        self.view_growing_names = frozenset(loss.name for loss in self.losses if loss.grows_with_camera_views)
 
     @property
     def configured_losses(self) -> list[BaseLoss]:
@@ -50,7 +52,9 @@ class LossAggregator:
         primitive: BaseInstantNuRecPrimitive | None = None,
         supervision_pack: BaseInstantNuRecSupervisionPack | None = None,
         context: DataAndRenderingBatch | None = None,
+        camera_views: int = 1,
     ) -> LossAggregatorReturn:
+        require_camera_view_counts(self.losses, step, results, camera_views)
         ret: dict[str, LossReturn] = {}
 
         for loss in self.losses:
@@ -70,7 +74,7 @@ class LossAggregator:
                         ret[loss.name] = loss_ret
 
         with ScopedTimer("LossAggregator/reduce"):
-            return LossAggregatorReturn(ret)
+            return LossAggregatorReturn(ret, camera_views, self.view_growing_names)
 
     def update_step_train_batch_start(self, epoch: int, global_step: int, system, **kwargs) -> dict[str, torch.Tensor]:
         return update_losses(self.losses, epoch, global_step, system, **kwargs)

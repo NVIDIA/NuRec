@@ -54,6 +54,12 @@ from nurec.systems.gaussians import GaussiansSystem
     help="Percentage of gaussians to export. Only used for 3DGRT format. Range (0, 100].",
     default=100,
 )
+@click.option(
+    "--include-lidar-layers",
+    is_flag=True,
+    default=False,
+    help="Also export the Simuli LiDAR-only layers (model.lidar_layers), which are not part of the camera scene.",
+)
 @click.argument("hydra-args", nargs=-1)
 @torch.inference_mode()
 def export_gaussian_plys(
@@ -63,6 +69,7 @@ def export_gaussian_plys(
     hydra_args: list[str],
     format: GaussianExportFormat,
     percentage_gaussians: float,
+    include_lidar_layers: bool = False,
 ):
     config = parse_typed_config(config_name=config_name, hydra_args=[*hydra_args, "mode=val"])
 
@@ -80,4 +87,9 @@ def export_gaussian_plys(
     else:
         output_path = Path(output_dir)
 
-    system.model.export_plys(output_path, format=format, percentage_gaussians=percentage_gaussians)
+    system.model.export_plys(
+        output_path,
+        format=format,
+        percentage_gaussians=percentage_gaussians,
+        include_lidar_layers=include_lidar_layers,
+    )

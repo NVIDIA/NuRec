@@ -1,0 +1,151 @@
+diff --git a/mmseg/trt/trt_inferencer.py b/mmseg/trt/trt_inferencer.py
+--- a/mmseg/trt/trt_inferencer.py
++++ b/mmseg/trt/trt_inferencer.py
+@@ -13,35 +13,42 @@
+ # limitations under the License.
+ """Base TensorRT inferencer."""
+ 
++import os
+ from abc import ABC, abstractmethod
+-from typing import Any, Dict, List, Optional
++from typing import Any, Dict, List, Optional, Union
+ 
+ import numpy as np
+ import tensorrt as trt
+ 
+ 
+-def load_engine(trt_runtime: trt.Runtime, engine_path: str) -> trt.ICudaEngine:
+-    """Helper function to load an exported engine."""
+-    with open(engine_path, 'rb') as f:
+-        engine_data = f.read()
+-    engine = trt_runtime.deserialize_cuda_engine(engine_data)
++EngineSource = Union[str, os.PathLike, bytes, bytearray, memoryview, trt.IStreamReaderV2]
++
++
++def load_engine(trt_runtime: trt.Runtime, engine_path: EngineSource) -> trt.ICudaEngine:
++    """Load a path, serialized buffer, or TensorRT stream reader."""
++    if isinstance(engine_path, (str, os.PathLike)):
++        with open(engine_path, 'rb') as f:
++            engine_path = f.read()
++    engine = trt_runtime.deserialize_cuda_engine(engine_path)
+     return engine
+ 
+ 
+ class TRTInferencer(ABC):
+     """Base TRT Inferencer."""
+ 
+-    def __init__(self, engine_path: str) -> None:
++    def __init__(self, engine_path: EngineSource) -> None:
+         """Init.
+ 
+         Args:
+-            engine_path (str): The path to the serialized engine to load from disk.
++            engine_path (EngineSource): File path, serialized buffer or TensorRT
++                reader. Retained for the lifetime of this inferencer.
+         """
+         # Load TRT engine
+         self.logger: trt.ILogger = trt.Logger(trt.Logger.WARNING)
+         trt.init_libnvinfer_plugins(self.logger, namespace='')
+         # Initialize runtime needed for loading TensorRT engine from file
+         self.trt_runtime: trt.Runtime = trt.Runtime(self.logger)
++        self._engine_source = engine_path
+         self.engine: trt.ICudaEngine = load_engine(self.trt_runtime,
+                                                    engine_path)
+         self.context: trt.IExecutionContext = self.engine.create_execution_context(
+diff --git a/mmseg/apis/inference.py b/mmseg/apis/inference.py
+--- a/mmseg/apis/inference.py
++++ b/mmseg/apis/inference.py
+@@ -21,6 +21,7 @@
+ from mmseg.registry import MODELS
+ from mmseg.structures import SegDataSample
+ from mmseg.trt import Mask2formerInferencer
++from mmseg.trt.trt_inferencer import EngineSource
+ from mmseg.utils import SampleList, dataset_aliases, get_classes, get_palette
+ 
+ 
+@@ -30,7 +31,7 @@
+     device: str = 'cuda:0',
+     cfg_options: Optional[dict] = None,
+     resolution: Optional[tuple] = None,
+-    trt_checkpoint: Optional[str] = None,
++    trt_checkpoint: Optional[EngineSource] = None,
+     on_dataset_meta=None,
+ ):
+     """Initialize a segmentor from config file.
+@@ -45,7 +46,7 @@
+         cfg_options (dict, optional): Options to override some settings in
+             the used config.
+         resolution (tuple, optional): The resolution of input images.
+-        trt_checkpoint (str, optional): Path to the serialized TensorRT engine.
++        trt_checkpoint (EngineSource, optional): TensorRT path, buffer or reader.
+             If set, the model will be loaded as a TensorRT model.
+             Default is None.
+         on_dataset_meta (callable, optional): Receives dataset metadata before
+diff --git a/mmseg/trt/mask2former_inferencer.py b/mmseg/trt/mask2former_inferencer.py
+--- a/mmseg/trt/mask2former_inferencer.py
++++ b/mmseg/trt/mask2former_inferencer.py
+@@ -23,7 +23,7 @@
+ import tensorrt as trt
+ import torch
+ 
+-from .trt_inferencer import TRTInferencer
++from .trt_inferencer import EngineSource, TRTInferencer
+ from .trt_utils import allocate_buffers, do_inference
+ 
+ 
+@@ -32,7 +32,7 @@
+ 
+     def __init__(
+         self,
+-        engine_path: str,
++        engine_path: EngineSource,
+         input_shape: Optional[Tuple[int, int, int, int]] = None,
+         batch_size: Optional[int] = None,
+         data_format: str = 'channel_first',
+@@ -41,7 +41,7 @@
+         """Initializes TensorRT objects needed for model inference.
+ 
+         Args:
+-            engine_path (str): path where TensorRT engine should be stored.
++            engine_path (EngineSource): TensorRT path, buffer or reader.
+             input_shape (Optional[Tuple[int, int, int, int]]): (batch, channel, height, width) for dynamic shape engine.
+             batch_size (Optional[int]): batch size for dynamic shape engine.
+             data_format (str): either channel_first or channel_last.
+@@ -208,25 +208,15 @@
+         return [out.device for out in self.outputs]
+ 
+     def __del__(self) -> None:
+-        """Clear things up on object deletion."""
+-        # Clear session and buffer
+-        if self.trt_runtime:
+-            del self.trt_runtime
+-
+-        if self.context:
+-            del self.context
+-
+-        if self.engine:
+-            del self.engine
+-
+-        if self.stream:
+-            del self.stream
+-
+-        # Input/output device buffers are torch CUDA tensors (not pycuda
+-        # allocations), so there is no manual .free(); dropping the references
+-        # lets torch's caching allocator reclaim the GPU memory on collection.
+-        if self.inputs:
+-            del self.inputs
+-
+-        if self.outputs:
+-            del self.outputs
++        """Release dependents before their runtime and serialized-source owner.
++
++        Assignment also makes cleanup safe after partial initialization and on
++        repeated calls. Callers must finish outstanding inference before deletion.
++        """
++        self.context = None
++        self.engine = None
++        self.trt_runtime = None
++        self._engine_source = None
++        self.stream = None
++        # Torch owns the input/output device allocations.
++        self.inputs = self.outputs = None

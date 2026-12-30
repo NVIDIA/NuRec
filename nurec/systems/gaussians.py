@@ -6,6 +6,7 @@ from __future__ import annotations
 import gc
 import glob
 import logging
+import math
 import os
 
 from pathlib import Path
@@ -27,7 +28,7 @@ from torchmetrics.image import StructuralSimilarityIndexMeasure
 from torchmetrics.image.lpip import LearnedPerceptualImagePatchSimilarity
 
 from ncore.data import ConcreteLidarModelParametersUnion, FrameTimepoint
-from nurec.config.component_only import CameraFrameSelection, CameraLossNormalization
+from nurec.config.component_only import CameraFrameSelection, CameraLossNormalization, ComponentState
 from nurec.config.nurec import NuRecConfig
 from nurec.config.systems import (
     GaussiansSystemConfig,
@@ -54,10 +55,25 @@ from nurec.models.gaussians.initializations import (
     InProcessInstantNuRecInitialization,
     InstantNuRecPlyInitialization,
 )
+from nurec.models.gaussians.strategies.gsplat_mcmc_adapter import (
+    FRESH_UNIQUE_ID_GENERATION_CHECKPOINT_KEY,
+    checkpointed_fresh_unique_id_generation,
+    fresh_unique_id_generation,
+    restore_fresh_unique_id_generation,
+)
+from nurec.models.gaussians.strategies.mcmc import MCMCStrategy
+from nurec.models.gaussians.strategies.warmup_cull import WarmupCull, require_cull_ran
+from nurec.models.gaussians.thin_3dgut import constrained_log_scales
 from nurec.models.gaussians.utils import Asset, PLYGaussianLoader
-from nurec.models.post_processing import PPISPPostProcessing
+from nurec.models.post_processing import PPISPPostProcessing, apply_due_ppisp_temporal_filters
 from nurec.systems.active_tile_mapping_prewarmer import ActiveTileMappingPrewarmer
 from nurec.systems.base import BaseSystemSO
+from nurec.systems.convergence_tracking import (
+    CONVERGENCE_TRACKER_CHECKPOINT_KEY,
+    ConvergenceTracking,
+    ConvergenceTrackingError,
+    create_convergence_tracking,
+)
 from nurec.systems.registry import register as register_system
 from nurec.utils.batch import DataAndRenderingBatch, DataBatch, generate_grid_2d_indices
 from nurec.utils.component_only_mask import (
@@ -99,6 +115,9 @@ from nurec.visualdebugger import VisualDebugger, get_visualdebugger
 
 log = logging.getLogger(__name__)
 
+# Kind of each Gaussian optimizer group, by group name: a name always classifies the same way.
+_SELECTIVE_GROUP_KINDS: dict[str | None, str] = {}
+
 if TYPE_CHECKING:
     from nurec.datasets.samplers.holdout import CoveragePlan
 
@@ -139,12 +158,38 @@ def _validate_in_process_instant_nurec_consumers(config: NuRecConfig) -> None:
         )
 
 
+def reject_lidar_layers_with_training_harmonizer_under_ddp(config: NuRecConfig) -> None:
+    """Reject the Simuli `lidar_layers` split together with the training Harmonizer on more than one GPU.
+
+    Under the split, the SelectiveAdam/MCMC visibility union a rank all-reduces is laid out by the sensors that
+    rank rendered. The training Harmonizer swaps in a single-modality batch on a per-rank random draw, so ranks
+    would all-reduce unions of different lengths and hang.
+    """
+    if (
+        "train" in config.mode
+        and config.model.lidar_layers is not None
+        and config.harmonizer.training.enabled
+        and config.trainer.world_size > 1
+    ):
+        raise ValueError(
+            "model.lidar_layers (Simuli) does not support harmonizer.training.enabled with trainer.world_size > 1: "
+            "ranks would reduce visibility unions of different layouts. Disable the training Harmonizer or train "
+            "on a single GPU."
+        )
+
+
 @register_system("gaussians-system")
 class GaussiansSystem(BaseSystemSO):
     config: GaussiansSystemConfig
     model: GaussiansComposite
     test_out_types: list[str]
     loss: LossOrchestrator
+    # Per-row convergence tracking (system.convergence_tracker). Built in ``on_train_start``; None unless enabled.
+    # A class-level default so systems built without ``__init__`` (tests) read None.
+    _convergence_tracking: ConvergenceTracking | None = None
+    # The tracking state of the checkpoint a resumed run loaded (on_load_checkpoint), restored when the tracking is
+    # built in on_train_start and dropped then.
+    _convergence_tracker_resume_state: dict[str, Any] | None = None
 
     def _create_losses(self, config: NuRecConfig) -> LossOrchestrator:
         assert config.loss is not None
@@ -156,6 +201,7 @@ class GaussiansSystem(BaseSystemSO):
         in_process_instant_nurec_initializer: InProcessInstantNuRecInitializer | None = None,
     ) -> None:
         super().__init__(config)
+        reject_lidar_layers_with_training_harmonizer_under_ddp(config)
         # Run entrypoints inject this dependency only when in-process instant_nurec is configured.
         # Store it per system and defer execution until ``setup()``, after
         # Lightning assigns the runtime device; ``None`` preserves the ordinary
@@ -328,7 +374,6 @@ class GaussiansSystem(BaseSystemSO):
 
         self.criterions: dict[str, Metric] = {
             "ssim": StructuralSimilarityIndexMeasure().to("cuda"),
-            "lpips": LearnedPerceptualImagePatchSimilarity(normalize=True).to("cuda"),
         }
 
         self._training_harmonizer.maybe_init_harmonizer_model()
@@ -383,7 +428,9 @@ class GaussiansSystem(BaseSystemSO):
         )
         self._lr_scheduler_epoch_steps = None
         if scale_samples:
-            samples_per_distributed_batch = world_size * self.train_batch_size
+            samples_per_distributed_batch = (
+                world_size * self.train_batch_size * self.trainer_config.gradient_accumulation_steps
+            )
             configured_steps = -(-configured_samples // samples_per_distributed_batch)
             effective_steps = -(-effective_samples // samples_per_distributed_batch)
             if configured_steps > effective_steps:
@@ -458,7 +505,8 @@ class GaussiansSystem(BaseSystemSO):
     ) -> None:
         """Bound exported Gaussian state without mutating the live model."""
         system = cast(GaussiansSystem, module)
-        overrides = system.model.gaussians_strategy.serialization_state_dict_overrides(system.model.gaussians_nodes)
+        overrides = system.model.gaussian_serialization_state_dict_overrides()
+        overrides = system._training_scale_cap_overrides(overrides)
         key_prefix = f"{prefix}model.gaussians_nodes."
         for relative_key, value in overrides.items():
             key = f"{key_prefix}{relative_key}"
@@ -526,6 +574,9 @@ class GaussiansSystem(BaseSystemSO):
         return criterion
 
     def get_lpips_criterion(self) -> LearnedPerceptualImagePatchSimilarity:
+        # Built on first use: constructing it downloads the AlexNet backbone weights.
+        if "lpips" not in self.criterions:
+            self.criterions["lpips"] = LearnedPerceptualImagePatchSimilarity(normalize=True).to("cuda")
         criterion = self.criterions["lpips"]
         assert isinstance(criterion, LearnedPerceptualImagePatchSimilarity)
         return criterion
@@ -540,14 +591,25 @@ class GaussiansSystem(BaseSystemSO):
 
     def on_train_start(self) -> None:
         super().on_train_start()
+        self._apply_training_constraints()
+        self._bind_convergence_tracking()
         if self.resume:
             return
         self.model.on_train_from_scratch_start(self)
+        self._apply_training_constraints()
         # Second component-inventory line: lazy Gaussian layers
         # (background, road — initialized from lidar on first use) have
         # materialized by now, so this one shows real parameter counts
         # where the construction-time line showed "0 (lazy)".
         self.model._log_component_inventory(when="post-init")
+
+    def on_train_sample_start(self, sample_index: int) -> None:
+        # Runs inside BaseSystem's coordinated forward-error gate, before rendering.
+        super().on_train_sample_start(sample_index)
+        strategy = self.model.gaussians_strategy
+        if sample_index == 0:
+            strategy.on_train_step_start()
+        strategy.on_train_sample_start()
 
     def on_train_batch_end(
         self,
@@ -556,23 +618,169 @@ class GaussiansSystem(BaseSystemSO):
         batch_local_idx: int,
     ) -> None:
         super().on_train_batch_end(outputs, batch, batch_local_idx)
+        if isinstance(batch, list):
+            batch = batch[-1]
+        # The PPISP temporal filter after this step's optimizer update (global_step counts the completed updates); the
+        # final checkpoint is written after this hook (nurec/utils/callbacks.py, _EpochEndModelCheckpoint).
+        apply_due_ppisp_temporal_filters(self.model, completed_steps=self.global_step)
+        # The tracker folds this step's contribution before the strategy moves any row, and checks the rows and
+        # refreshes after it.
+        tracking = self._convergence_tracking
+        if tracking is not None:
+            tracking.after_step(self.global_step)
         with self._mcmc_exception_context():
             self.model.raise_if_publication_failed()
             with ScopedTimer("GaussiansSystem/model/update_step_train_batch_end"):
                 self.model.update_step_train_batch_end(self.current_epoch, self.global_step, batch, self)
+        if tracking is not None:
+            tracking.after_strategy(self.global_step)
         # Memory-based garbage collection
         if self._should_collect_garbage():
             with ScopedTimer("GaussiansSystem/_should_collect_garbage"):
                 gc.collect()
                 torch.cuda.empty_cache()
 
+    @torch.no_grad()
+    def _training_scale_cap_overrides(
+        self, overrides: Mapping[str, torch.Tensor] | None = None
+    ) -> dict[str, torch.Tensor]:
+        """Compute cap-then-thin projections on copies; validate all layers before writes.
+
+        The cap retains its original base-Gaussian scale semantics. Thin also
+        constrains track-scaled forms, so its positive floor can make the
+        intersection infeasible when a trainable track scale changes.
+        """
+        result = dict(overrides or {})
+        cap_by_layer_m = dict(self.config.training_scale_cap_by_layer_m)
+        if not cap_by_layer_m:
+            return result
+        if any(not math.isfinite(cap) or cap <= 0 for cap in cap_by_layer_m.values()):
+            raise ValueError("training scale caps must be finite and positive")
+        declared = self.model.declared_layer_ids
+        unknown = set(cap_by_layer_m) - declared
+        if unknown:
+            raise ValueError(f"training scale cap contains unknown layers: {sorted(unknown)}")
+        skipped = self.model._initialization_skipped_layer_ids
+        if not isinstance(skipped, set) or not skipped <= declared:
+            raise ValueError("Invalid initialization-skipped layer inventory for training scale cap")
+        thin = self.model.config.renderer.thin_3dgut
+        for layer_id, cap_m in cap_by_layer_m.items():
+            if layer_id not in self.model.gaussians_nodes:
+                if (
+                    layer_id in skipped
+                    or layer_id in self.model.omitted_track_layer_ids
+                    or self.model._component_state(layer_id) == ComponentState.disabled
+                ):
+                    continue
+                raise ValueError(f"training scale cap active layer is unexpectedly absent: {layer_id}")
+            node = self.model.gaussians_nodes[layer_id]
+            if isinstance(node.scales, torch.nn.UninitializedParameter):
+                continue
+            key = f"{layer_id}.scales"
+            scales = result.get(key, node.scales)
+            if node.config.scale_activation.lower() == "exp":
+                ceiling = math.log(cap_m)
+                projected = scales.clamp_max(ceiling)
+            else:
+                activated = node.scale_activation(scales)
+                ceiling = node.scale_activation_inv(scales.new_tensor(cap_m))
+                projected = torch.where(activated > cap_m, ceiling, scales)
+            if thin.enabled and (thin.layer_names is None or layer_id in thin.layer_names):
+                if node.config.scale_activation != "exp":
+                    raise ValueError(f"{layer_id}: thin_3dgut constraints require scale_activation='exp'")
+                projected = constrained_log_scales(projected, thin, self.model._thin_3dgut_track_offsets(node))
+                if bool((projected > ceiling).any()):
+                    raise ValueError(f"{layer_id}: training scale cap and thin_3dgut floor are infeasible")
+            result[key] = projected
+        return result
+
+    @torch.no_grad()
+    def _apply_training_scale_cap(self) -> None:
+        """Project enabled representation constraints without changing ownership."""
+        projections = self._training_scale_cap_overrides()
+        if not projections:
+            return
+        # A fixed distillation teacher cannot drift due to changed constraints.
+        # Validate every layer first so a rejected configuration is non-mutating.
+        if self._constraints_must_preserve_teacher():
+            for key, projected in projections.items():
+                layer_id = key.removesuffix(".scales")
+                if not torch.equal(projected, self.model.gaussians_nodes[layer_id].scales):
+                    raise ValueError(f"{layer_id}: constraints would change the fixed PPISP teacher")
+            return
+        log_counts = self.global_step % 1000 == 0
+        total_clamped = 0
+        for key, projected in projections.items():
+            layer_id = key.removesuffix(".scales")
+            node = self.model.gaussians_nodes[layer_id]
+            changed = projected != node.scales
+            node.scales.copy_(projected)
+            for entry in getattr(node, "optimizers", ()):
+                state = entry["optimizer"].state.get(node.scales, {})
+                for name in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq", "momentum_buffer"):
+                    moment = state.get(name)
+                    if isinstance(moment, torch.Tensor) and moment.shape == node.scales.shape:
+                        moment.masked_fill_(changed, 0)
+            if log_counts:
+                count = int(changed.sum())
+                self.log(f"gaussians/training_scale_cap_axes/{layer_id}", float(count), prog_bar=False)
+                total_clamped += count
+        if log_counts:
+            self.log("gaussians/training_scale_cap_axes", float(total_clamped), prog_bar=False)
+
+    def _constraints_must_preserve_teacher(self) -> bool:
+        return self.model.controller_distillation_active or getattr(self, "_restored_fixed_teacher", False)
+
+    def _apply_training_constraints(self) -> None:
+        self._apply_training_scale_cap()
+        self.model.enforce_thin_3dgut_parameters(preserve_teacher=self._constraints_must_preserve_teacher())
+
     def on_train_end(self) -> None:
         self.model.drain_fused_gather_generation_plan_refresh()
         super().on_train_end()
+        if self._convergence_tracking is not None:
+            # Refused when the last optimiser step was recorded but not folded.
+            self._convergence_tracking.close(self.global_step)
+        # A run that ends before its warm-up cull ran (an epoch-based run shorter than the cull step, with no
+        # max_steps for the strategy to check against) is an error, not a silent full-size run.
+        cull = self._warmup_cull()
+        if cull is not None:
+            require_cull_ran(cull, self.global_step)
+
+    def _warmup_cull(self) -> WarmupCull | None:
+        """The MCMC strategy's warm-up cull, or None (another strategy, or the cull is off)."""
+        strategy = getattr(self.model, "gaussians_strategy", None)
+        return strategy.warmup_cull if isinstance(strategy, MCMCStrategy) else None
+
+    def _bind_convergence_tracking(self) -> None:
+        """Build the convergence tracking (None unless system.convergence_tracker is enabled) and bind what reads it
+        to the MCMC strategy: the donor gate's rows leave each relocation and addition donor pool, and the warm-up
+        cull ranks rows by the tracker's contribution average (the tracker follows the strategy's row events, so it is
+        in the layer's current row layout)."""
+        # A system assembled without ``__init__`` (a unit-test double) has no config and nothing to bind.
+        if getattr(self, "config", None) is None:
+            self._convergence_tracking = None
+            return
+        tracking = create_convergence_tracking(self)
+        self._convergence_tracking = tracking
+        self._convergence_tracker_resume_state = None  # restored (or not) by now; the CPU copy is not kept
+        strategy = getattr(self.model, "gaussians_strategy", None)
+        if tracking is None or not isinstance(strategy, MCMCStrategy):
+            # Without the tracker a warm-up cull has no ranking value; the config refuses that when it is parsed.
+            return
+        donor_gate = tracking.donor_gate
+        if donor_gate is not None:
+            strategy.set_source_ineligible_rows_provider(
+                donor_gate.ineligible_rows, min_pool_share=donor_gate.min_pool_share
+            )
+        if strategy.warmup_cull is not None:
+            strategy.set_cull_signal_provider(tracking.contribution, restart_reason=tracking.restart_reason)
 
     def teardown(self, stage: str) -> None:
-        self.model.drain_fused_gather_generation_plan_refresh()
-        super().teardown(stage)
+        try:
+            self.model.drain_fused_gather_generation_plan_refresh()
+        finally:
+            super().teardown(stage)
 
     def _should_collect_garbage(self) -> bool:
         """Check if garbage collection should be triggered based on memory usage"""
@@ -585,18 +793,25 @@ class GaussiansSystem(BaseSystemSO):
         if self.global_step % check_interval != 0:
             return False
 
-        # Get memory information using PyTorch
+        # Treat other processes' allocations as unavailable, not as memory
+        # this process can reclaim. The remaining budget is the currently free
+        # memory plus this process's PyTorch reservation (including its cache).
         free_mem, total_mem = torch.cuda.mem_get_info()
-        used_mem = total_mem - free_mem
-        usage_ratio = used_mem / total_mem
+        reserved_mem = min(torch.cuda.memory_reserved(), total_mem - free_mem)
+        budget = free_mem + reserved_mem
+        usage_ratio = reserved_mem / budget if budget else 1.0
 
-        # Log GPU memory info when we check
-        used_gb = used_mem / (1024**3)
-        total_gb = total_mem / (1024**3)
-        usage_percent = usage_ratio * 100
-        log.info(f"GPU Memory: {usage_percent:.1f}% ({used_gb:.1f}GB / {total_gb:.1f}GB)")
-
-        return usage_ratio > self.config.collect_garbage_mem_usage
+        log.info(
+            f"GPU Memory: {(total_mem - free_mem) / (1024**3):.1f}GB used / {total_mem / (1024**3):.1f}GB; "
+            f"PyTorch reserved: {reserved_mem / (1024**3):.1f}GB / {budget / (1024**3):.1f}GB available budget "
+            f"({usage_ratio * 100:.1f}%)"
+        )
+        min_free = self.config.collect_garbage_min_free_bytes
+        return (
+            budget == 0
+            or (min_free > 0 and free_mem <= min_free)
+            or usage_ratio > self.config.collect_garbage_mem_usage
+        )
 
     def _mcmc_exception_context(self):
         """Coordinate rank-local MCMC failures before another rank can enter a collective."""
@@ -633,9 +848,11 @@ class GaussiansSystem(BaseSystemSO):
             clamp_output=clamp_output,
             global_step=self.global_step,
             prepare_selective_adam_visibility=prepare_selective_adam_visibility,
+            # Only the image dump of test.save_extra_signals reads this copy, and it never saves a training render.
+            keep_rgb_before_post_processing=self.config.test.save_extra_signals and not is_training_batch,
         )
 
-    def training_step(self, batch: DataAndRenderingBatch, batch_local_idx: int):
+    def training_step(self, batch: DataAndRenderingBatch | list[DataAndRenderingBatch], batch_local_idx: int):
         """Prewarm once after DDP's first buffer sync and before the first render.
 
         Lightning invokes this method through ``DistributedDataParallel``.
@@ -663,8 +880,7 @@ class GaussiansSystem(BaseSystemSO):
         discarding work that may already be in flight.
         """
         self._raise_if_publication_failed()
-        # Runs inside BaseSystem's coordinated forward-error gate, before rendering.
-        self.model.gaussians_strategy.on_train_step_start()
+        # The strategy's step and sample starts ran in on_train_sample_start, inside the same forward gate.
 
         assert self._pending_selective_adam_visibility is None, (
             "A previous SelectiveAdam visibility union was not consumed by "
@@ -675,7 +891,7 @@ class GaussiansSystem(BaseSystemSO):
             "BaseSystem.training_step before the next training forward"
         )
         node_ids, selective_layer_ids = self._get_selective_adam_step_layers()
-        prepare_selective_adam_visibility = bool(selective_layer_ids) and not self.model.controller_distillation_active
+        prepare_selective_adam_visibility = self._prepares_visibility_union(selective_layer_ids)
 
         # Training-time Harmonizer controller
         use_training_harmonizer = self._training_harmonizer.should_use_novel_view()
@@ -696,7 +912,11 @@ class GaussiansSystem(BaseSystemSO):
                 prepare_selective_adam_visibility=prepare_selective_adam_visibility,
             )
 
+        is_substitute_batch = maybe_training_batch is not None
         out = forward_call()
+
+        # The pose-LM ray stash of this forward's camera frame takes the frame's rendered distance and opacity.
+        self._pose_lm_attach_render(batch, out, is_substitute_batch=is_substitute_batch)
 
         # If training-time Harmonizer is enabled and used this step, replace gt with harmonizer target computed from dirty render
         if use_training_harmonizer and maybe_training_batch is not None:
@@ -726,6 +946,35 @@ class GaussiansSystem(BaseSystemSO):
 
         return loss_return
 
+    def _pose_lm_attach_render(
+        self, batch: DataAndRenderingBatch, out: GaussiansCompositeReturn, *, is_substitute_batch: bool
+    ) -> None:
+        """Hand the camera render's per-pixel distance and opacity to the pose-LM ray stash.
+
+        Only when the camera view geometry's stash is on (the PoseLM optimizer turns it on) and this forward recorded
+        a frame. The stash belongs to the frame whose rays were built in this forward; a Harmonizer novel view is not a
+        recorded camera frame, so a stash on a substitute batch is refused rather than stepped."""
+        # A system under test may carry a model stub without a calibration module (gaussians_component_only_test drives
+        # training_losses with one); no calibration means no pose-LM stash.
+        geometry = getattr(getattr(self.model, "calib", None), "camera_view_geometry", None)
+        if geometry is None or not geometry.pose_lm_stash_enabled or geometry.pose_lm_stash is None:
+            return
+        if is_substitute_batch:
+            raise RuntimeError(
+                "the pose-LM optimizer (model.calib.optimizer.name=pose_lm) steps recorded camera frames; it cannot run "
+                "with training-time Harmonizer novel views"
+            )
+        rendered = out.rendered_cam
+        if rendered is None or rendered.distance is None:
+            raise RuntimeError(
+                "the pose-LM optimizer needs the camera render's per-pixel distance: set "
+                "model.renderer.outputs.camera.enable_distance=true"
+            )
+        camera = batch.data.camera
+        if camera is None or len(camera.meta) != 1:
+            raise RuntimeError("the pose-LM optimizer steps one camera frame per training step")
+        geometry.attach_pose_lm_render(int(camera.meta[0].unique_frame_idx), rendered.distance, rendered.opacity)
+
     def _forward_controller_distillation(self, batch: DataAndRenderingBatch) -> GaussiansCompositeReturn:
         """Render the frozen scene, then train only the PPISP controller."""
         with torch.no_grad():
@@ -750,7 +999,7 @@ class GaussiansSystem(BaseSystemSO):
         return out
 
     def _sync_selective_enabled(self) -> None:
-        """Push per-group ``selective_enabled`` flags from config to every Gaussian optimizer.
+        """Write each parameter group's configured ``mask_mode`` onto every Gaussian SelectiveAdam.
 
         Called once per training batch so that flipping ``self.model.config.gaussian_*_selective``
         at runtime takes effect on the next step without swapping optimizer classes.
@@ -759,13 +1008,35 @@ class GaussiansSystem(BaseSystemSO):
         """
         from nurec.utils.optim import SelectiveAdam, classify_gaussian_optimizer_group
 
-        for node in self.model.gaussians_nodes.values():
+        model = self.model
+        # The configured setting of each group kind, read once per call so a runtime flip still applies.
+        enabled_by_kind: dict[str, bool] = {}
+        for node in model.gaussians_nodes.values():
             for opt_config in getattr(node, "optimizers", []):
                 opt = opt_config["optimizer"]
                 if not isinstance(opt, SelectiveAdam):
                     continue
-                group = classify_gaussian_optimizer_group(opt.param_groups)
-                opt.selective_enabled = self.model._initial_selective_enabled(group)
+                for param_group in opt.param_groups:
+                    name = param_group.get("name")
+                    group = _SELECTIVE_GROUP_KINDS.get(name)
+                    if group is None:
+                        group = _SELECTIVE_GROUP_KINDS[name] = classify_gaussian_optimizer_group([param_group])
+                    enabled = enabled_by_kind.get(group)
+                    if enabled is None:
+                        enabled = enabled_by_kind[group] = model._initial_selective_enabled(group)
+                    SelectiveAdam.set_group_selective(param_group, enabled)
+
+    def _prepares_visibility_union(self, selective_layer_ids: list[str]) -> bool:
+        """Whether this step's forward builds the per-row visibility union.
+
+        SelectiveAdam's layers, visible-only MCMC noise, and the convergence tracker read it;
+        controller distillation renders without it (and the tracker refuses distillation when built).
+        """
+        strategy = getattr(self.model, "gaussians_strategy", None)
+        perturb_visibility_layer_ids = getattr(strategy, "perturb_visibility_layer_ids", None)
+        needs_perturb_visibility = bool(callable(perturb_visibility_layer_ids) and perturb_visibility_layer_ids())
+        wanted = bool(selective_layer_ids) or self._convergence_tracking is not None or needs_perturb_visibility
+        return wanted and not self.model.controller_distillation_active
 
     def _get_selective_adam_step_layers(self) -> tuple[list[str], list[str]]:
         """Return render-order nodes and layers needing selective updates this step."""
@@ -777,28 +1048,25 @@ class GaussiansSystem(BaseSystemSO):
             node_id
             for node_id in node_ids
             if any(
-                isinstance(opt_config["optimizer"], SelectiveAdam) and opt_config["optimizer"].selective_enabled
+                isinstance(opt_config["optimizer"], SelectiveAdam) and opt_config["optimizer"].needs_visibility()
                 for opt_config in getattr(self.model.gaussians_nodes[node_id], "optimizers", [])
             )
         ]
-        if not selective_layer_ids:
+        if not selective_layer_ids and self._convergence_tracking is None:
             return node_ids, selective_layer_ids
 
-        # BaseSystem's manual loop (automatic_optimization=False) runs zero_grad ->
-        # forward/stage -> launch -> backward -> resolve/set_visibility -> optimizer.step
-        # once per batch. SelectiveAdam consumes and clears that mask in step(). PL
-        # gradient accumulation would let the last micro-batch's mask overwrite earlier
-        # masks while retaining their gradients, so reject it until visibility is
-        # OR-accumulated across micro-batches.
+        # Lightning accumulation bypasses NRE's visibility-aware manual accumulation
+        # (trainer.gradient_accumulation_steps, which OR-accumulates SelectiveAdam
+        # visibility across samples). The convergence tracker folds the same mask.
         if self.is_trainer_attached:
             accumulate_grad_batches = getattr(self.trainer, "accumulate_grad_batches", 1)
+            reader = "SelectiveAdam" if selective_layer_ids else "The convergence tracker"
             assert accumulate_grad_batches == 1, (
-                "SelectiveAdam is incompatible with gradient accumulation "
+                f"{reader} is incompatible with Lightning gradient accumulation "
                 f"(accumulate_grad_batches={accumulate_grad_batches}). The per-step visibility mask "
                 "would only reflect the last micro-batch, so the optimizer step would update "
                 "parameters using a mask that does not match the accumulated gradients. Set "
-                "accumulate_grad_batches=1, or OR-accumulate per-element visibility across "
-                "micro-batches and call set_visibility() once before the optimizer step."
+                "accumulate_grad_batches=1 and use trainer.gradient_accumulation_steps instead."
             )
         return node_ids, selective_layer_ids
 
@@ -835,6 +1103,17 @@ class GaussiansSystem(BaseSystemSO):
         self._pending_selective_adam_node_ids = tuple(node_ids)
         self._pending_selective_adam_layer_ids = frozenset(selective_layer_ids)
         if pending.local_source_missing:
+            if self._convergence_tracking is not None:
+                # SelectiveAdam's dense fallback (every row visible) is safe for the optimizer, not for the tracker:
+                # it would fold the radii of rows the camera did not render, which may be NaN or inf. The gsplat
+                # renderers report a row visible when its projected radius is positive; they report none for a
+                # sparse-segments render.
+                raise ConvergenceTrackingError(
+                    "the convergence tracker folds the step's per-row visibility union, but the renderers reported no "
+                    "complete per-row visibility (none, as for a model.renderer.sparse_segments render, or one of the "
+                    "wrong size), so the union fell back to every row visible and the tracker would fold the radii of "
+                    "rows the camera did not render. Set system.convergence_tracker.enabled=false for such a run"
+                )
             self._warn_selective_adam_dense_fallback(sorted(selective_layer_ids))
 
     def _stage_pending_mcmc_visibility(self, pending: AsyncVisibilityUnion) -> None:
@@ -871,14 +1150,24 @@ class GaussiansSystem(BaseSystemSO):
 
         # Normalize once; per-layer slices are read-only views shared by enabled SelectiveAdam instances.
         visibility_mask = visibility.detach().bool()
-        # Every layer advances the offset, but only enabled SelectiveAdam instances receive
-        # a mask; dense groups synthesize an all-ones mask inside optimizer.step().
+        strategy = getattr(self.model, "gaussians_strategy", None)
+        perturb_visibility_layer_ids = getattr(strategy, "perturb_visibility_layer_ids", None)
+        record_perturb_visibility = getattr(strategy, "record_perturb_visibility", None)
+        perturb_layer_ids: frozenset[str] = frozenset()
+        if callable(perturb_visibility_layer_ids) and callable(record_perturb_visibility):
+            perturb_layer_ids = perturb_visibility_layer_ids()
+        # Every layer advances the offset; visible-only perturbation and optimizer consumers receive layer masks.
         offset = 0
         for node_id in node_ids:
             node = self.model.gaussians_nodes[node_id]
             count = node.get_num_gaussians()
             layer_vis = visibility_mask[offset : offset + count]
             offset += count
+            if node_id in perturb_layer_ids and callable(record_perturb_visibility):
+                record_perturb_visibility(node_id, layer_vis)
+            # The convergence tracker reads every rendered layer's mask, in this loop's order (the radii's order).
+            if self._convergence_tracking is not None:
+                self._convergence_tracking.note_layer_visibility(node_id, layer_vis)
             if node_id not in selective_layer_ids:
                 continue
             if self.logger_enabled:
@@ -892,8 +1181,8 @@ class GaussiansSystem(BaseSystemSO):
                 )
             for opt_config in getattr(node, "optimizers", []):
                 opt = opt_config["optimizer"]
-                if isinstance(opt, SelectiveAdam) and opt.selective_enabled:
-                    opt.set_visibility(layer_vis)
+                if isinstance(opt, SelectiveAdam) and opt.needs_visibility():
+                    opt.accumulate_visibility(layer_vis)
 
         assert offset == visibility.numel(), (
             f"SelectiveAdam visibility slicing consumed {offset} of {visibility.numel()} "
@@ -915,6 +1204,10 @@ class GaussiansSystem(BaseSystemSO):
             finally:
                 self._pending_mcmc_visibility = None
 
+        # The tracker records the step's row counts and camera radii before the optimizer step; the visibility masks
+        # follow.
+        if self._convergence_tracking is not None:
+            self._convergence_tracking.before_optimizer_step()
         pending = self._pending_selective_adam_visibility
         if pending is None:
             return
@@ -933,7 +1226,10 @@ class GaussiansSystem(BaseSystemSO):
             self._pending_selective_adam_layer_ids = frozenset()
 
     def _launch_optimizers_async_preparation(self) -> None:
-        """Launch staged visibility WORLD collectives exactly once per step."""
+        """Launch staged visibility WORLD collectives once per accumulation sample.
+
+        Runs after the sample's coordinated forward gate and before its backward.
+        """
         mcmc_pending = self._pending_mcmc_visibility
         if mcmc_pending is not None:
             with ScopedTimer("GaussiansSystem/mcmc_visibility/launch_async_all_reduce"):
@@ -1286,8 +1582,14 @@ class GaussiansSystem(BaseSystemSO):
                 dims_offset=torch.FloatTensor(self.track_padding_m).to(self.device),
             )
 
+    def _project_parameters_after_optimizer_step(self) -> None:
+        self._apply_training_constraints()
+
     def on_before_checkpoint_capture(self) -> None:
         super().on_before_checkpoint_capture()
+        self._apply_training_constraints()
+        # Pending per-step strategy state (accumulated visibility) is applied before the sort moves rows.
+        self.model.gaussians_strategy.on_before_checkpoint_capture(self.model.gaussians_nodes)
         self.maybe_morton_sort_gaussians()
 
     def maybe_morton_sort_gaussians(self) -> None:
@@ -1508,6 +1810,7 @@ class GaussiansSystem(BaseSystemSO):
             )
 
     def validation_camera_step(self, batch: DataAndRenderingBatch, rendered: GaussiansRenderReturn) -> None:
+        """Compute and collect camera validation metrics from valid labelled rays."""
         if (camera := batch.data.camera) is None:
             log.warning(f"No camera data for {unpack_optional(batch.data.idx)}, skipping validation metrics")
             return
@@ -1524,7 +1827,7 @@ class GaussiansSystem(BaseSystemSO):
         # only validate valid rays (rays that are *not* marked as invalid)
         valid_rays_mask = camera.labels.get_mask_flags_none(RayFlags.INVALID).squeeze()  # h, w
         if valid_rays_mask.any():
-            rendered_rgb = rearrange(rendered.rgb, "(h w) c -> h w c", h=h)
+            rendered_rgb = rearrange(unpack_optional(rendered.rgb), "(h w) c -> h w c", h=h)
             valid_rgb = rendered_rgb[valid_rays_mask]
             valid_rgb_gt = rgb_gt[valid_rays_mask]
 
@@ -2047,7 +2350,7 @@ class GaussiansSystem(BaseSystemSO):
             valid_mask_pred
         ]
 
-        rangeview_range_pred[rangeview_range_gt == torch.inf] = 0
+        rangeview_range_pred[rangeview_range_pred == torch.inf] = 0
         rangeview_range_gt[rangeview_range_gt == torch.inf] = 0
 
         image_name = f"{unpack_optional(batch_idx):06d}"
@@ -2442,6 +2745,51 @@ class GaussiansSystem(BaseSystemSO):
 
         return super().load_state_dict(updated_state_dict, *args, **kwargs)
 
+    def on_load_checkpoint(self, checkpoint: Checkpoint) -> None:
+        teacher = checkpoint.get("nre.gaussians.fixed_teacher")
+        if teacher is not None and (
+            not isinstance(teacher, dict)
+            or type(teacher.get("version")) is not int
+            or teacher["version"] != 1
+            or type(teacher.get("active")) is not bool
+        ):
+            raise ValueError("Malformed fixed-teacher checkpoint metadata")
+        saved_step = checkpoint.get("global_step", checkpoint.get("system.checkpoint.last_checkpoint_step", 0))
+        start_step = self.model._distillation_start_step
+        # Legacy checkpoints lack an explicit transition flag. Conservatively
+        # protect an already reached teacher boundary before the first projection.
+        self._restored_fixed_teacher = not self.resume_weights_only and (
+            teacher["active"] if teacher is not None else start_step >= 0 and saved_step >= start_step
+        )
+        if self._restored_fixed_teacher and (start_step < 0 or start_step > saved_step):
+            raise ValueError("Full-state teacher resume requires a compatible distillation schedule")
+        super().on_load_checkpoint(checkpoint)
+        state = checkpoint.get(CONVERGENCE_TRACKER_CHECKPOINT_KEY)
+        self._convergence_tracker_resume_state = state if isinstance(state, dict) else None
+        id_nodes = [node for node in self.model.gaussians_nodes.values() if node.config.create_unique_gaussian_ids]
+        if id_nodes:
+            # Bound the next generation by both metadata and IDs, including legacy artifacts.
+            saved_generation = max(
+                checkpoint.get(FRESH_UNIQUE_ID_GENERATION_CHECKPOINT_KEY) or 0,
+                checkpointed_fresh_unique_id_generation(checkpoint.get("state_dict", {})),
+            )
+            restore_fresh_unique_id_generation(id_nodes, saved_generation)
+
     def on_save_checkpoint(self, checkpoint: Checkpoint) -> None:
         self._raise_if_publication_failed()
+        # Before the superclass hook, which serializes the artifact checkpoint from this dict.
+        id_nodes = [node for node in self.model.gaussians_nodes.values() if node.config.create_unique_gaussian_ids]
+        if id_nodes:
+            checkpoint[FRESH_UNIQUE_ID_GENERATION_CHECKPOINT_KEY] = fresh_unique_id_generation(id_nodes)
+        else:
+            checkpoint.pop(FRESH_UNIQUE_ID_GENERATION_CHECKPOINT_KEY, None)
         super().on_save_checkpoint(checkpoint)
+        if self._convergence_tracking is not None:
+            # Lightning runs this hook after it read the state dict, and both after notify_before_checkpoint_capture's
+            # Morton sort, which the strategy's permutation listener has already applied to the trackers: the tracker
+            # rows are in the saved parameters' order.
+            checkpoint[CONVERGENCE_TRACKER_CHECKPOINT_KEY] = self._convergence_tracking.state_dict()
+        checkpoint["nre.gaussians.fixed_teacher"] = {
+            "version": 1,
+            "active": bool(self._constraints_must_preserve_teacher()),
+        }

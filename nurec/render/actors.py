@@ -58,6 +58,11 @@ class ActorsSnapshot:
 
     Each actor has two poses because of rolling shutter support.
     The contents are specific to the time range used to obtain this "snapshot", e.g. from ActorTracks.
+
+    With no scope, an empty selection leaves an owner unchanged; a nonempty
+    selection hides that owner's unlisted tracks. A present scope hides only
+    omitted IDs in that scope, while listed pose overrides apply independently.
+    An empty scope hides nothing.
     """
 
     # TODO: Switch to tensor of repeatable indices (~repeated actor instances) for a full vectorization.
@@ -65,10 +70,17 @@ class ActorsSnapshot:
     actor_poses: torch.Tensor  # [M, 2, 7], start and end tquat pose of each actor's cuboid, [tx,ty,tz,qx,qy,qz,qw]
     # poses[i,0,:] is the start pose and poses[i,1,:] is the end pose of the actor with ID ids[i].
     cuboid_dims: Optional[torch.Tensor] = None  # Per-actor full edge lengths (shape (M,3), order matching actor_ids)
+    # None uses legacy per-owner selection; a present scope controls omitted IDs.
+    scope_actor_ids: Optional[List[str]] = None
 
     @classmethod
-    def empty(cls):
-        return cls(actor_ids=[], actor_poses=torch.empty((0, 2, 7), dtype=torch.float32), cuboid_dims=None)
+    def empty(cls, scope_actor_ids: Optional[List[str]] = None):
+        return cls(
+            actor_ids=[],
+            actor_poses=torch.empty((0, 2, 7), dtype=torch.float32),
+            cuboid_dims=None,
+            scope_actor_ids=scope_actor_ids,
+        )
 
     def __post_init__(self):
         assert self.actor_poses.shape == (len(self.actor_ids), 2, 7), (
@@ -78,6 +90,8 @@ class ActorsSnapshot:
             assert self.cuboid_dims.shape == (len(self.actor_ids), 3), (
                 f"cuboid_dims {tuple(self.cuboid_dims.shape)} does not match {len(self.actor_ids)} actor_ids"
             )
+        if self.scope_actor_ids is not None:
+            assert len(set(self.scope_actor_ids)) == len(self.scope_actor_ids), "duplicate snapshot scope IDs"
 
     def num_actors(self) -> int:
         """Number of actors contained in the snapshot"""

@@ -12,9 +12,11 @@ package(default_visibility = DEFAULT_VISIBILITY)
 py_library(
     name = "pylib",
     srcs = [
+        "detection_consistency.py",
         "eval_ground_mesh.py",
         "eval_rendering_metrics.py",
         "gt_from_ncore.py",
+        "lpas_scoring.py",
         "mesh_processing.py",
     ],
     visibility = DEFAULT_VISIBILITY + [
@@ -25,6 +27,7 @@ py_library(
         "//nurec/artifact:pylib",
         "//nurec/benchmark/utils:pylib",
         "//nurec/datasets:pylib_tracks",
+        "//nurec/metrics:pylib",
         "//nurec/metrics/impl:pylib",
         "//nurec/utils:pylib",
         "//nurec/utils:pylib_cuboid",
@@ -32,6 +35,7 @@ py_library(
         "//nurec/utils/io/export:pylib",
         pip_requirement("click"),
         pip_requirement("dataclasses-json"),
+        pip_requirement("huggingface-hub"),
         pip_requirement("matplotlib"),
         pip_requirement("nvidia-ncore"),
         pip_requirement("numpy"),
@@ -44,6 +48,7 @@ py_library(
         pip_requirement("torch"),
         pip_requirement("torchvision"),
         pip_requirement("tqdm"),
+        pip_requirement("transformers"),
         pip_requirement("trimesh"),
     ],
 )
@@ -89,5 +94,29 @@ pytest_test(
     ],
     deps = [
         ":pylib",
+    ],
+)
+
+pytest_test(
+    name = "detection_consistency_test",
+    srcs = [
+        "detection_consistency_test.py",
+    ],
+    deps = [
+        ":pylib",
+    ],
+)
+
+pytest_test(
+    name = "lpas_scoring_test",
+    size = "medium",
+    srcs = ["lpas_scoring_test.py"],
+    deps = [
+        ":pylib",
+        pip_requirement("click"),
+        pip_requirement("numpy"),
+        pip_requirement("opencv-python"),
+        pip_requirement("torch"),
+        pip_requirement("pyyaml"),
     ],
 )

@@ -3,17 +3,23 @@
 
 """Lightweight configuration for shared segmentation device pipelines."""
 
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Protocol, Sequence
+from functools import partial
+from typing import Any, Callable, Iterator
 
 import torch
 
 from apps.av.aux_gen.device_frame import (
+    AuxiliaryProcessorFactory,
     DeviceFrameOutputSpec,
     DeviceFramePipeline,
     DeviceFrameProcessor,
     processor_directory,
 )
+from apps.av.aux_gen.profiling import profile_scope
+from nurec.utils.cleanup import run_cleanup
 
 
 MASK2FORMER_PROCESSOR = "mask2former"
@@ -23,39 +29,6 @@ SEMANTIC_LABELS_OUTPUT = "semantic_labels"
 SEMANTIC_LOGITS_OUTPUT = "semantic_logits"
 SEMANTIC_UNCERTAINTY_OUTPUT = "semantic_uncertainty"
 SAM2_MASK_OUTPUT = "sam2_mask"
-
-
-class AuxiliaryProcessorFactory(Protocol):
-    """Create one extension-owned processor for the shared device pipeline.
-
-    An extending entrypoint supplies an implementation so this module stays
-    independent of any particular auxiliary model. Instances travel to GPU
-    service processes inside the pipeline factory, so they must be picklable
-    and must not import model code before they are called.
-    """
-
-    def output_specs(self, resolution: tuple[int, int]) -> tuple[DeviceFrameOutputSpec, ...]:
-        """Describe the outputs the created processor produces.
-
-        Args:
-            resolution: Raw image resolution as ``(width, height)`` pixels.
-
-        Returns:
-            Ordered output specifications for parent allocation.
-        """
-        ...
-
-    def __call__(self, *, semantic_class_names: Sequence[str]) -> DeviceFrameProcessor:
-        """Create the processor on the current CUDA device.
-
-        Args:
-            semantic_class_names: Ordered Mask2Former semantic class names,
-                or an empty sequence when Mask2Former is disabled.
-
-        Returns:
-            A processor implementing the shared device-frame protocol.
-        """
-        ...
 
 
 def _mask2former_output_specs(
@@ -168,12 +141,25 @@ def segmentation_output_specs(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _ProcessorInitialization:
+    """One loader and its cache scope; a None resolution shares across sizes."""
+
+    key: tuple[str, tuple[int, int] | None]
+    load: Callable[[], Any]
+    publishes_classes: bool = False
+
+
 @dataclass(slots=True)
 class SegmentationDeviceFramePipelineFactory:
-    """Create resolution-specific Mask2Former and SAM2 pipelines lazily.
+    """Initialize independent processors concurrently inside the GPU service.
 
     An extending entrypoint may supply one additional processor through
-    ``auxiliary_processor``; this module never names or imports it.
+    ``auxiliary_processor`` and additional image-condition processors through
+    ``condition_processors``. These and SAM2 are cached across resolutions;
+    Mask2Former is cached per resolution. All use the same initialization path,
+    and this module never names or imports extension models. Supplemental
+    TensorRT manifest paths travel in ``trt_pack_manifests`` into spawned workers.
 
     The estimator import intentionally occurs only when a GPU service invokes
     the factory. Parent and CPU camera-worker processes can import and pickle
@@ -186,8 +172,10 @@ class SegmentationDeviceFramePipelineFactory:
     include_mask2former: bool = True
     output_uncertainty_mask: bool = False
     auxiliary_processor: AuxiliaryProcessorFactory | None = None
-    _sam2_processor: Any | None = field(default=None, init=False, repr=False)
-    _auxiliary_processor: Any | None = field(default=None, init=False, repr=False)
+    condition_processors: tuple[AuxiliaryProcessorFactory, ...] = ()
+    trt_pack_manifests: tuple[str, ...] = ()
+    trt_attention_backend: str = "auto"
+    _processors: dict[tuple[str, tuple[int, int] | None], Any] = field(default_factory=dict, init=False, repr=False)
 
     def output_specs(
         self,
@@ -213,9 +201,11 @@ class SegmentationDeviceFramePipelineFactory:
             include_mask2former=self.include_mask2former,
             auxiliary_specs=(
                 () if self.auxiliary_processor is None else self.auxiliary_processor.output_specs(resolution)
-            ),
+            )
+            + tuple(spec for factory in self.condition_processors for spec in factory.output_specs(resolution)),
         )
 
+    @profile_scope("aux_gen/segmentation_device_pipeline:SegmentationDeviceFramePipelineFactory.__call__")
     def __call__(self, resolution: tuple[int, int]) -> DeviceFramePipeline:
         """Create a device pipeline for one image resolution.
 
@@ -227,29 +217,61 @@ class SegmentationDeviceFramePipelineFactory:
             optional extension-owned processor initialized on the current CUDA
             device.
         """
-        mask2former = None
+        factories = {
+            **({"auxiliary": self.auxiliary_processor} if self.auxiliary_processor is not None else {}),
+            **{f"condition_{index}": factory for index, factory in enumerate(self.condition_processors)},
+        }
+        needs_classes = any(
+            (name, None) not in self._processors and getattr(factory, "requires_semantic_class_names", True)
+            for name, factory in factories.items()
+        )
+        classes_ready: Future[tuple[str, ...]] | None = Future() if self.include_mask2former and needs_classes else None
+        initializers = []
         if self.include_mask2former:
-            from apps.av.aux_gen.estimators import Mask2FormerSegmentationEstimator
-
-            mask2former = Mask2FormerSegmentationEstimator(
-                list(resolution),
-                estimate_logits=self.estimate_logits,
-                enable_trt=self.enable_trt,
-                output_uncertainty_mask=self.output_uncertainty_mask,
+            initializers.append(
+                _ProcessorInitialization(
+                    (MASK2FORMER_PROCESSOR, resolution),
+                    partial(
+                        _initialize_mask2former,
+                        list(resolution),
+                        estimate_logits=self.estimate_logits,
+                        enable_trt=self.enable_trt,
+                        trt_pack_manifests=self.trt_pack_manifests,
+                        trt_attention_backend=self.trt_attention_backend,
+                        output_uncertainty_mask=self.output_uncertainty_mask,
+                        classes_ready=classes_ready,
+                    ),
+                    publishes_classes=True,
+                )
             )
-        if self.include_sam2 and self._sam2_processor is None:
+        if self.include_sam2:
             from apps.av.aux_gen.estimators import PromptlessSAM2EgoMaskEstimator
 
-            self._sam2_processor = PromptlessSAM2EgoMaskEstimator()
-        if self.auxiliary_processor is not None and self._auxiliary_processor is None:
-            self._auxiliary_processor = self.auxiliary_processor(
-                semantic_class_names=tuple(mask2former.stuff_classes) if mask2former is not None else (),
+            initializers.append(
+                _ProcessorInitialization(
+                    (SAM2_PROCESSOR, None), partial(_initialize_processor, PromptlessSAM2EgoMaskEstimator)
+                )
             )
-        processors = processor_directory(
-            *((mask2former,) if mask2former is not None else ()),
-            *((self._sam2_processor,) if self._sam2_processor is not None else ()),
-            *((self._auxiliary_processor,) if self._auxiliary_processor is not None else ()),
+        initializers.extend(
+            _ProcessorInitialization((name, None), partial(_initialize_extension_processor, factory, classes_ready))
+            for name, factory in factories.items()
         )
+        with _initialization_service(max_workers=max(1, len(initializers))) as pool:
+            futures: list[Future[Any]] = []
+            for initialization in initializers:
+                if initialization.key in self._processors:
+                    future: Future[Any] = Future()
+                    future.set_result(self._processors[initialization.key])
+                else:
+                    future = pool.submit(initialization.load)
+                if initialization.publishes_classes and classes_ready is not None:
+                    # Covers cached metadata and failures before the loader runs.
+                    future.add_done_callback(partial(_publish_semantic_classes, classes_ready=classes_ready))
+                futures.append(future)
+            initialized = {job.key: future.result() for job, future in zip(initializers, futures, strict=True)}
+        self._processors.update(initialized)
+        processors = processor_directory(*initialized.values())
+        mask2former = initialized.get((MASK2FORMER_PROCESSOR, resolution))
         return DeviceFramePipeline(
             input_spec=(
                 mask2former.get_device_input_spec()
@@ -258,3 +280,101 @@ class SegmentationDeviceFramePipelineFactory:
             ),
             processors=processors,
         )
+
+
+def _initialize_extension_processor(
+    factory: AuxiliaryProcessorFactory, classes_ready: Future[tuple[str, ...]] | None
+) -> DeviceFrameProcessor:
+    """Initialize one independent image processor after any required vocabulary.
+
+    Args:
+        factory: Picklable configuration for the concrete processor.
+        classes_ready: Optional semantic vocabulary promise from Mask2Former.
+
+    Returns:
+        Ready processor on this initialization thread's selected CUDA device.
+    """
+    classes = (
+        classes_ready.result()
+        if classes_ready is not None and getattr(factory, "requires_semantic_class_names", True)
+        else ()
+    )
+    return _initialize_processor(partial(factory, semantic_class_names=classes))
+
+
+def _publish_semantic_classes(initialization: Future[Any], classes_ready: Future[tuple[str, ...]]) -> None:
+    """Publish cached class names or release waiters when initialization fails."""
+    if classes_ready.done():
+        return
+    if initialization.cancelled():
+        classes_ready.cancel()
+    elif (error := initialization.exception()) is not None:
+        classes_ready.set_exception(error)
+    else:
+        classes_ready.set_result(tuple(initialization.result().stuff_classes))
+
+
+def _initialize_processor(factory: Callable[[], Any]) -> Any:
+    """Construct a processor and finish lazy model loading through metadata()."""
+    processor = factory()
+    _ = processor.metadata()
+    return processor
+
+
+def _initialize_mask2former(
+    resolution: list[int], *, classes_ready: Future[tuple[str, ...]] | None = None, **kwargs: Any
+) -> Any:
+    """Build the estimator for resolution with kwargs; return it when ready.
+
+    Publish class names or import/construction failure through classes_ready.
+    Initialization failures also propagate to the caller.
+    """
+    try:
+        from apps.av.aux_gen.estimators import Mask2FormerSegmentationEstimator
+
+        if classes_ready is not None and kwargs.get("enable_trt", True):
+            kwargs["on_dataset_meta"] = lambda meta: classes_ready.set_result(tuple(meta["classes"]))
+        processor = Mask2FormerSegmentationEstimator(resolution, **kwargs)
+        if classes_ready is not None and not classes_ready.done():
+            classes_ready.set_result(tuple(processor.stuff_classes))
+        return processor
+    except Exception as error:
+        if classes_ready is not None and not classes_ready.done():
+            classes_ready.set_exception(error)
+        raise
+
+
+@contextmanager
+def _initialization_service(max_workers: int = 3) -> Iterator[ThreadPoolExecutor]:
+    """Initialize independent models concurrently and wait before publishing them.
+
+    Each worker selects the caller's CUDA device. Model construction uses the
+    default CUDA stream; CPU construction and checkpoint reads can overlap.
+    Exiting joins every worker and synchronizes CUDA, including on failure.
+    Callers obtain results through futures so loader exceptions propagate.
+
+    Args:
+        max_workers: Maximum number of concurrent initialization threads.
+
+    Yields:
+        A thread pool accepting model initialization callables.
+
+    Raises:
+        ValueError: If max_workers is not positive.
+        RuntimeError: If CUDA initialization or synchronization fails.
+    """
+    device_id = torch.cuda.current_device() if torch.cuda.is_available() else None
+    error: BaseException | None = None
+    try:
+        with ThreadPoolExecutor(
+            max_workers=max_workers,
+            thread_name_prefix="model-init",
+            initializer=partial(torch.cuda.set_device, device_id) if device_id is not None else None,
+        ) as pool:
+            yield pool
+    except BaseException as initialization_error:
+        error = initialization_error
+        raise
+    finally:
+        if device_id is not None:
+            run_cleanup(partial(torch.cuda.synchronize, device_id), error)

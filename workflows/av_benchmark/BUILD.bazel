@@ -28,24 +28,6 @@ filegroup(
     ],
 )
 
-# The published-row mapping. Kept separate from ':pylib' so nurec_tools does not pull in the
-# chain runner and its runfiles dependency.
-py_library(
-    name = "row_lib",
-    srcs = ["benchmark_row.py"],
-    visibility = ["//apps:__pkg__"],
-    deps = [
-        pip_requirement("click"),
-        pip_requirement("pyyaml"),
-    ],
-)
-
-pytest_test(
-    name = "benchmark_row_test",
-    srcs = ["benchmark_row_test.py"],
-    deps = [":row_lib"],
-)
-
 py_library(
     name = "reference_map_lib",
     srcs = ["reference_map.py"],
@@ -58,9 +40,31 @@ py_library(
 )
 
 pytest_test(
+    name = "nurec_tools_runfiles_test",
+    srcs = ["nurec_tools_runfiles_test.py"],
+    data = [":run"],
+    deps = ["@rules_python//python/runfiles"],
+)
+
+pytest_test(
     name = "reference_map_test",
     srcs = ["reference_map_test.py"],
     deps = [":reference_map_lib"],
+)
+
+py_library(
+    name = "policy_openloop_lib",
+    srcs = ["policy_openloop.py"],
+    deps = [
+        pip_requirement("numpy"),
+        pip_requirement("pillow"),
+    ],
+)
+
+pytest_test(
+    name = "policy_openloop_test",
+    srcs = ["policy_openloop_test.py"],
+    deps = [":policy_openloop_lib"],
 )
 
 py_library(
@@ -73,8 +77,9 @@ py_library(
         "//:core_package_group",
     ],
     deps = [
+        "//apps/av/benchmark:pylib",
+        "//apps/av/benchmark:runner_lib",
         "@rules_python//python/runfiles",
-        pip_requirement("pyyaml"),
     ],
 )
 
@@ -86,6 +91,7 @@ py_binary(
     data = [
         "//:run",
         "//apps:nurec_tools",
+        "//apps/av/benchmark:run_launcher",
     ] + glob(["specs/*.yaml"]) + glob(["configs/**/*.yaml"]),
     main = "run.py",
     # Not built by wildcard patterns: it pulls in the full release binaries, and the benchmark job
@@ -101,7 +107,7 @@ py_binary(
 py_binary(
     name = "run_launcher",
     srcs = ["run.py"],
-    data = glob(["specs/*.yaml"]) + glob(["configs/**/*.yaml"]),
+    data = ["//apps/av/benchmark:run_launcher"] + glob(["specs/*.yaml"]) + glob(["configs/**/*.yaml"]),
     main = "run.py",
     visibility = [],
     deps = [":pylib"],

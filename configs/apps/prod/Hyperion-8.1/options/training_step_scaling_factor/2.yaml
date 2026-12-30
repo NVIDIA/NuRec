@@ -1,0 +1,10 @@
+# @package _global_
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Divide every config-step schedule by 2 (training_step_scaling_factor): the 30k-step recipe trains in 15,000 trainer
+# steps, and config step 4000 fires at trainer step 2000. Leaves written in trainer steps (the convergence tracker's
+# donor_from_step, the Fourier freeze, the PPISP temporal filter) are not divided. Selected by car2sim_15k.
+
+trainer:
+  training_step_scaling_factor: 2

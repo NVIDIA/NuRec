@@ -67,6 +67,7 @@ class TranslateWorldToNurecUpgradeTest(unittest.TestCase):
             initialization={"name": "ply", "translate_world_to_nre": False},
             layers={"background": {"initialization": {"name": "instant_nurec_ply", "translate_world_to_nre": True}}},
         )
+        original = OmegaConf.to_container(cfg, resolve=False)
         out = upgrade_config(cfg, version_target=self.TARGET)
         self.assertEqual(
             OmegaConf.to_container(out.model),
@@ -78,6 +79,8 @@ class TranslateWorldToNurecUpgradeTest(unittest.TestCase):
             },
         )
         self.assertEqual(out.version.version_string, "26.10.104")
+        out.model.initialization.name = "changed"
+        self.assertEqual(OmegaConf.to_container(cfg, resolve=False), original)
 
     def test_new_key_is_unchanged(self) -> None:
         cfg = _config(initialization={"translate_world_to_nurec": True})
@@ -91,8 +94,10 @@ class TranslateWorldToNurecUpgradeTest(unittest.TestCase):
 
     def test_conflicting_duplicates_are_rejected(self) -> None:
         cfg = _config(initialization={"translate_world_to_nurec": True, "translate_world_to_nre": False})
+        original = OmegaConf.to_container(cfg, resolve=False)
         with self.assertRaisesRegex(ValueError, "translate_world_to_nre"):
             upgrade_config(cfg, version_target=self.TARGET)
+        self.assertEqual(OmegaConf.to_container(cfg, resolve=False), original)
 
     def test_missing_mandatory_values_are_skipped(self) -> None:
         cfg = _config(initialization={"translate_world_to_nre": True, "path": "???"}, out_dir="???")
@@ -105,6 +110,43 @@ class TranslateWorldToNurecUpgradeTest(unittest.TestCase):
         cfg.version.version_minor = 9
         out = upgrade_config(cfg, version_target=self.TARGET)
         self.assertIn("translate_world_to_nurec", out.model.initialization)
+
+
+class UpgradeConfigIndependenceTest(unittest.TestCase):
+    def test_upgrade_does_not_resolve_the_callers_cached_interpolation(self) -> None:
+        value = ["before"]
+        OmegaConf.register_new_resolver("upgrade_input_value", lambda: value[0], use_cache=True)
+        try:
+            cfg = _config(value="${upgrade_input_value:}")
+            out = upgrade_config(cfg, version_target=Version.from_components(26, 10, 104))
+            value[0] = "after"
+            self.assertEqual(out.model.value, "before")
+            self.assertEqual(cfg.model.value, "after")
+        finally:
+            OmegaConf.clear_resolver("upgrade_input_value")
+
+    def test_paths_without_version_upgrades_preserve_independent_unresolved_values(self) -> None:
+        version = {"version_major": 26, "version_minor": 10, "version_patch": 104}
+        cases: tuple[tuple[dict[str, object], Version], ...] = (
+            ({}, Version.from_components(26, 10, 104)),
+            ({"version": version}, Version.from_components(26, 10, 104)),
+            ({"version": version}, Version.from_components(26, 10, 105)),
+            ({"version": version, "dataset": {"name": "instant_nurec"}}, Version.from_components(26, 10, 105)),
+        )
+        for extra, target in cases:
+            for interpolated in (False, True):
+                with self.subTest(extra=extra, target=target, interpolated=interpolated):
+                    cfg = OmegaConf.create({"model": {"weights": [1, 2], "path": "???"}, **extra})
+                    if interpolated:
+                        cfg.selected = "${model.weights.0}"
+                    original = OmegaConf.to_container(cfg, resolve=False)
+                    out = upgrade_config(cfg, version_target=target)
+                    self.assertTrue(OmegaConf.is_missing(out.model, "path"))
+                    out.model.weights[0] = 99
+                    if interpolated:
+                        self.assertTrue(OmegaConf.is_interpolation(out, "selected"))
+                        self.assertEqual(out.selected, 99)
+                    self.assertEqual(OmegaConf.to_container(cfg, resolve=False), original)
 
 
 if __name__ == "__main__":

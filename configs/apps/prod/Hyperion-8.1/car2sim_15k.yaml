@@ -1,0 +1,109 @@
+# @package _global_
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Six-camera Car2Sim in 15k optimizer steps: the classic MCMC recipe on car2sim_6cam's sensors and options, with the
+# step-based schedules compressed by two and the changes below to win back the quality a shorter run loses. Select it
+# by name; car2sim.yaml still resolves to car2sim_6cam. It trains in one process (trainer.world_size 1).
+#
+# Step units. The step leaves below come in two units, and each one names its unit:
+# - config step: written on car2sim_6cam's 30k-step scale and divided by trainer.training_step_scaling_factor (2 here),
+#   so config step 4000 fires at trainer step 2000. The densification schedule (add.start_iteration), the warm-up
+#   cull's cull_step and the learning-rate schedules are config steps.
+# - trainer step: the optimizer step the trainer counts (0 to 14999 here), not scaled. The convergence tracker's
+#   donor_from_step and the dynamic rigids' Fourier freeze (fourier_freeze_until_step) are trainer steps.
+# Changing training_step_scaling_factor moves the config steps and leaves the trainer steps where they are.
+#
+# These changes recover quality the shorter run loses:
+#
+# - Camera poses are stepped by a Levenberg-Marquardt pose step (model/calib free_pose_lm, kappa 8) instead of Adam.
+#   It removes most of the pose error a short run has no time to train away.
+# - The background starts from the full instant_nurec point cloud (5 M points instead of 850 k) and, at config step
+#   3564 (trainer step 1782), is culled to the 1.2 M rows with the highest convergence-tracker contribution (rows no
+#   camera render has seen by then are culled too). On a 20-second six-camera clip (594 frames per camera, 3,564 in
+#   all) trainer step 1782 is half a coverage pass of the frames; keep_n is an absolute count. Both were tuned on
+#   20-second clips; a much longer clip would want a later cull_step. The culled start keeps structure that a random
+#   850 k start never gets to grow in 15k steps.
+# - The convergence tracker runs alongside: it supplies the cull's ranking, and from trainer step 2500
+#   (config step 5000, after the cull) its donor gate keeps MCMC relocation and addition from copying rows whose
+#   contribution is in the lowest 90 percent of their layer, on the background and both actor layers. If excluding
+#   them would leave fewer than 8 percent of a layer's rows as donors, the gate stands down for that pass.
+#   A clip without pedestrian or vehicle tracks builds no dynamic_deformables or dynamic_rigids layer; the gate then
+#   skips the missing layer with one logged warning and trains on.
+# - MCMC additions start at config step 4000 (trainer step 2000, after the cull) instead of 20000, so the rows
+#   regrown after the cull train for most of the run, and the dynamic rigids' temporal colour bands unfreeze at trainer
+#   step 2500 instead of 10000 (12,500 steps of band training instead of 5,000).
+# - The background's density and scale rates anneal over the last third of the run (full rate to config step 20000,
+#   then a decay to a tenth by config step 30000; option
+#   instant_nurec_position_lr_5.06e-5_albedo_lr_2.5e-4_late_density_scale_anneal_scale_lr_1e-2). The remaining loss of
+#   the short run sits in the smooth, bright tiles, where a constant rate leaves opacity and scale jitter at the end.
+# - The opacity regulariser (loss gaussian_density) is doubled to 0.01. It lifts the hardest tiles and the tile tails,
+#   the mirror image of the anneal, and the two add up.
+#
+# The dynamic rigids also get the colour-feature learning rate their 20-band temporal appearance intends
+# (option position_lr_4e-5_albedo_div4_late_appearance_anneal, see that file).
+#
+# Four more changes, each measured against the recipe before it:
+#
+# - PPISP: the ISP learning rate is doubled (ppisp_lr 0.004) and a one-shot temporal median filter of the per-frame
+#   exposure and colour parameters (window 5, within each camera) runs 2000 updates before the end and after the last
+#   update (model.post_processing.b.temporal_filter). A 15k run leaves more frame-to-frame exposure jitter than a 30k
+#   run, which shows as colour offsets on bright, flat tiles; the filter removes it, and the higher rate lets the ISP
+#   follow the 30k run's trajectory where it lagged.
+# - The background's scale rate is doubled, 0.005 to 0.01 (the background option above): with half the steps the
+#   scales are step-limited, as the camera poses were.
+# - The dynamic rigids' appearance group anneals over the last third of the run like the background's density and scale
+#   (option position_lr_4e-5_albedo_div4_late_appearance_anneal): it removes the frame-to-frame brightness jitter the
+#   constant rate leaves on vehicle bodies.
+# - The dynamic deformables' scale rate is doubled, 0.005 to 0.01 (option dynamic_deformables_optimizer/scale_lr_1e-2):
+#   a guard against the collapse of the pedestrian layer under the shared relocation pool.
+#
+# Training-time saving: the lidar collect runs the collector's geometry-only kernels (option lidar_collect/geometry_only:
+# positions, rotations, scales and densities with the track poses), so the spherical-harmonics and extra-signal traffic
+# of the lidar collect goes; the camera collect is unchanged. Its outputs equal the full collect's and its gradients
+# match within the parity rule collect_test enforces. Presets whose lidar signals need the full collect (intensity, ray
+# drop) keep model.lidar_collect at full.
+#
+# The preset keeps enforce_empty_cache_after_parameter_update at its default (the CUDA allocator cache emptied after
+# every relocation and addition event), as every other preset does: keeping the cache saves a few seconds per run but
+# lets the device's used memory grow through the run.
+#
+# Since merge request !5163 car2sim_6cam trains the TamingGS-inspired MCMC strategy (taminggs_mcmc, 27,000 samples per
+# epoch, 1.5 M Gaussians, growth and relocation every 450 steps); this preset pins the classic recipe it was tuned with
+# through the four overrides below. Each TamingGS mechanism (the strategy itself, its cap, cadence and schedule, the
+# scored donor draw, the visibility rule, the growth budget, a per-layer pool and allocation, a gradient-aware cull)
+# was measured inside this recipe and not taken.
+#
+# The measurements behind each change (quality, training time, memory and the TamingGS comparison) are in the
+# descriptions of merge request !5141, where the changes were first proposed, and of the merge request that superseded
+# it and added this file.
+
+defaults:
+  - /apps/prod/Hyperion-8.1/car2sim_6cam
+  # The preset's own choices, each an option group so a derived config can swap or drop it (override <group>: <option>
+  # or null); the preset's body sets nothing. Added, not overridden: car2sim_6cam selects none of these groups (the
+  # deformable layer keeps sh_gaussians' optimizer list there).
+  - /apps/prod/Hyperion-8.1/options/training_step_scaling_factor: "2"
+  - /apps/prod/Hyperion-8.1/options/dynamic_deformables_optimizer: scale_lr_1e-2
+  - /apps/prod/Hyperion-8.1/options/warmup_cull: tracker_top_1200000_at_3564
+  - /apps/prod/Hyperion-8.1/options/convergence_tracker: donor_gate_from_2500
+  - /apps/prod/Hyperion-8.1/options/ppisp_lr: "4e-3"
+  - /apps/prod/Hyperion-8.1/options/ppisp_temporal_filter: median_5_at_2000_and_0_before_end
+  - /apps/prod/Hyperion-8.1/options/gaussian_density_loss_weight: "1e-2"
+  - /apps/prod/Hyperion-8.1/options/lidar_collect: geometry_only
+  # The classic MCMC recipe this preset was measured with. car2sim_6cam selects the TamingGS MCMC recipe (strategy
+  # taminggs_mcmc, schedule taminggs_450_to_27000, 1.5 M Gaussians, 27000 samples per epoch); the warm-up cull, the
+  # donor gate and the step scaling were tuned and measured on the classic strategy, its densify_20000_to_35000
+  # schedule (here densify_4000_to_35000, the same with the addition start at 4000), 2 M Gaussians and 30000 samples
+  # per epoch (15000 trainer steps at the step scaling factor 2). The convergence tracker follows the classic
+  # strategy's rows only. Hydra wants override entries after every plain entry, hence the order.
+  - override /apps/prod/Hyperion-8.1/options/strategy: mcmc
+  - override /apps/prod/Hyperion-8.1/options/mcmc_schedule: densify_4000_to_35000
+  - override /apps/prod/Hyperion-8.1/options/mcmc_max_gaussians: "2000000"
+  - override /apps/prod/Hyperion-8.1/options/samples_per_epoch: "30000"
+  - override /apps/prod/Hyperion-8.1/options/background_init_points: "5000000"
+  - override /apps/prod/Hyperion-8.1/options/dynamic_rigids_optimizer: position_lr_4e-5_albedo_div4_late_appearance_anneal
+  - override /apps/prod/Hyperion-8.1/options/dynamic_rigids_fourier_freeze: "2500"
+  - override /apps/prod/Hyperion-8.1/options/background_optimizer: instant_nurec_position_lr_5.06e-5_albedo_lr_2.5e-4_late_density_scale_anneal_scale_lr_1e-2
+  - override /model/calib: free_pose_lm
+  - _self_

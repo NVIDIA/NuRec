@@ -25,6 +25,7 @@ def test_paths_construct_only_their_own_modules_and_run_lifecycle_once(owner):
     producers = [mock.Mock(name=name) for name in ("rgb", "psnr")]
     for producer in producers:
         producer.update_step_train_batch_start.return_value = {}
+        producer.grows_with_camera_views = False
     modules = SimpleNamespace(available=["rgb_l1_mean"], losses=[])
     with (
         mock.patch(

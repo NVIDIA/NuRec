@@ -232,6 +232,12 @@ model = RenderableModel.load_from_artifact(
 
 Re-enable both feature gates for the trained extra signals, or just the gate that carries the signals you actually need. Set `model.renderer.outputs.camera.enable_distance=True` when distance output is also needed, and `model.renderer.outputs.camera.enable_normals=True` (or the `lidar` key) to render normals from a model trained with normal supervision.
 
+### Per-call outputs
+
+The gates say what the loaded model can render; a camera call renders only what it reads. `RenderableModel.render_camera_frame` and `render_camera_frame_from_ray_bundle` narrow the distance gate to `CameraRenderOptions.distance_image` and both feature gates to `semantic_image` for that call, so a model loaded with every gate on (as `serve-grpc` loads it, to serve any product from one cached backend) blends 3 channels for a colour-only frame and pays for distance or the semantic head only on the frames that ask for them. A frame that asks for semantics renders every gated output, distance included (see `GSplatRenderer._output_gates`). Nothing is reloaded between calls. A gate that is off stays off: asking for a product the model was not loaded for still raises `MissingRenderOutputError`.
+
+`GaussiansComposite.forward(requested_camera_outputs=RequestedOutputs(...))` is the underlying argument; its default, `EVERY_OUTPUT`, applies the configured gates unchanged, which is what training and the lidar path use. This covers Gaussian composites; other model types render what their gates leave on.
+
 ## Best Practices
 
 ### Signal Type Selection

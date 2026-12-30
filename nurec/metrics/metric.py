@@ -59,8 +59,8 @@ class MetricResult:
 
     def to(self, device: DeviceLikeType) -> MetricResult:
         """Move the metric result values to a specific device. Metadata is not moved."""
-        for value in self.values.values():
-            value.to(device)
+        for key, value in self.values.items():
+            self.values[key] = value.to(device)
         return self
 
     def to_serializable_dict(self, include_metadata: bool = False) -> dict[str, Any]:

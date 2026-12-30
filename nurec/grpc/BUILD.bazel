@@ -57,7 +57,6 @@ py_library(
         ":pylib_pose",  # nurec.grpc.pose — serve.py re-exports the pose helpers
         "//apps/viewer:pylib",
         "//nurec/artifact:pylib",
-        "//nurec/libs/sensors:camera_kernels",
         "//nurec/libs/vren:pylib",
         "//nurec/asset_edits:pylib",  # asset-edits runtime installed by serve.py
         "//nurec/datasets:pylib",
@@ -72,10 +71,12 @@ py_library(
         "//nurec/utils:pylib_image_resolution",
         "//nurec/utils:pylib_ncore_types",
         "//nurec/utils/debug:pylib",
+        "@gsplat//:pylib",
         pip_requirement("pytorch_lightning"),
         pip_requirement("imageio"),
         pip_requirement("numpy"),
         pip_requirement("pillow"),
+        pip_requirement("pydantic"),
         pip_requirement("torch"),
         pip_requirement("torchvision"),
         pip_requirement("einops"),
@@ -183,6 +184,7 @@ pytest_test(
 
 pytest_test(
     name = "serve_test",
+    timeout = "long",
     srcs = [
         "backend_cache_test.py",
         "downloader_test.py",
@@ -285,6 +287,7 @@ pytest_test(
     ],
     deps = [
         ":pylib",
+        ":pylib_multiproc",
         "//nurec/grpc/protos:grpc_pb2",
         pip_requirement("click"),
     ],
@@ -336,6 +339,25 @@ mypy_test(
     ],
 )
 
+py_test(
+    name = "worker_cuda_ipc_spawn_test",
+    srcs = ["worker_cuda_ipc_spawn_test.py"],
+    main = "worker_cuda_ipc_spawn_test.py",
+    deps = [
+        ":cache_keys",
+        ":pylib",
+        ":pylib_multiproc",
+        pip_requirement("torch"),
+    ],
+)
+
+mypy_test(
+    name = "worker_cuda_ipc_spawn_test_mypy",
+    deps = [
+        ":worker_cuda_ipc_spawn_test",
+    ],
+)
+
 # Standalone so a parent process can terminate the CUDA child and report a deterministic failure if
 # concurrent calls deadlock inside the native extension instead of hanging the Bazel test runner.
 py_test(
@@ -346,6 +368,7 @@ py_test(
     main = "nvjpeg_batch_encoder_concurrency_test.py",
     deps = [
         ":pylib",
+        "//nurec/utils:pylib_tests",
         pip_requirement("torch"),
     ],
 )

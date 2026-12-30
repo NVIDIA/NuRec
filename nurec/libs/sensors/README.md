@@ -11,10 +11,10 @@ GPU-accelerated camera and LiDAR projection with differentiable kernels.
 
 The library is organized into two layers:
 
-| Layer       | Location   | Purpose                                                                       |
-| ----------- | ---------- | ----------------------------------------------------------------------------- |
-| **Layer 0** | `kernels/` | GPU kernels (Slang) with Python bindings. Stateless projection operations.    |
-| **Layer 2** | `models/`  | Stateful `nn.Module` wrappers with learnable parameters and frame structures. |
+| Layer       | Location   | Purpose                                                                    |
+| ----------- | ---------- | -------------------------------------------------------------------------- |
+| **Layer 0** | `kernels/` | GPU kernels (Slang) with Python bindings. Stateless projection operations. |
+| **Layer 2** | `models/`  | Stateful LiDAR models and frames. Camera models live in gsplat.            |
 
 ```
 nurec/libs/sensors/
@@ -24,7 +24,6 @@ nurec/libs/sensors/
 │   ├── common/       # Pose, trajectory types
 │   └── pose_calib/   # Pose calibration kernels
 └── models/
-    ├── cameras/      # CameraModel, ImageFrame
     ├── lidars/       # LidarModel, LidarFrame
     └── common/       # Base Frame, return types
 ```
@@ -93,7 +92,7 @@ Cartesian → Spherical:
 
 ## Camera Models
 
-### OpenCV Pinhole (`OpenCVPinholeCameraModel`)
+### OpenCV Pinhole
 
 OpenCV's Standard pinhole camera model with rational radial, tangential, and thin prism distortion coefficients.
 
@@ -127,7 +126,7 @@ OpenCV's Standard pinhole camera model with rational radial, tangential, and thi
 - `tangential_coeffs`: `[p1, p2]` - Tangential (decentering) distortion
 - `thin_prism_coeffs`: `[s1, s2, s3, s4]` - Thin prism distortion
 
-### OpenCV Fisheye (`OpenCVFisheyeCameraModel`)
+### OpenCV Fisheye
 
 OpenCV’s fisheye camera model with polynomial distortion for ultra-wide angle and fisheye lenses.
 
@@ -156,7 +155,7 @@ OpenCV’s fisheye camera model with polynomial distortion for ultra-wide angle 
 - `principal_point`: `(cx, cy)` - Principal point in pixels
 - `forward_poly`: `[k1, k2, k3, k4]` - Distortion polynomial coefficients
 
-### F-Theta (`FThetaCameraModel`)
+### F-Theta
 
 NVIDIA’s FTheta camera model with polynomial distortion parameterization, suitable for both perspective and wide field-of-view cameras.
 
@@ -259,31 +258,30 @@ world_rays = lidars.elements_to_world_rays_shutter_pose(
 )
 ```
 
-### Layer 2: High-Level Model API
+### Camera API
 
 ```python
-from nurec.libs.sensors.models import (
-    OpenCVPinholeCameraModel,
+from gsplat.sensors.models import (
+    CameraModel,
     OpenCVPinholeProjection,
     NoExternalDistortion,
     ShutterType,
     Pose,
     DynamicPose,
-    ImageFrame,
 )
 
 # Create camera projection
-projection = OpenCVPinholeProjection.from_components(
+projection = OpenCVPinholeProjection(
     focal_length=torch.tensor([1000.0, 1000.0]),
     principal_point=torch.tensor([960.0, 540.0]),
     radial_coeffs=torch.zeros(6),
     tangential_coeffs=torch.zeros(2),
     thin_prism_coeffs=torch.zeros(4),
-    resolution=torch.tensor([1920, 1080]),
+    resolution=(1920, 1080),
 )
 
 # Create camera model
-camera = OpenCVPinholeCameraModel(
+camera = CameraModel(
     projection=projection,
     external_distortion=NoExternalDistortion(),
     resolution=(1920, 1080),
@@ -291,14 +289,14 @@ camera = OpenCVPinholeCameraModel(
 )
 
 # Project world points to image
-pose = Pose(translation=translation, rotation=rotation)
+pose = Pose(translation=translation, rotation=rotation_wxyz)
 dynamic_pose = DynamicPose.from_static_pose(pose)
 
 result = camera.world_points_to_image_points_shutter_pose(
-    world_points, dynamic_pose
+    world_points, dynamic_pose, return_valid_flag=True
 )
-# result.image_points: (N, 2) projected coordinates
-# result.valid: (N,) validity mask
+# result.image_points: (M, 2) valid projected coordinates
+# result.valid_flag: (N,) validity mask
 ```
 
 ### LiDAR Example

@@ -14,6 +14,8 @@ import gsplat  # type: ignore[import-untyped]
 import numpy as np
 import torch
 
+from gsplat.geometry.functional.pose import se3pose_to_inverse_matrix
+
 from ncore.data import (
     BivariateWindshieldModelParameters,
     ConcreteCameraModelParametersUnion,
@@ -34,18 +36,18 @@ from nurec.config.model import (
     SensorOutputConfig,
     TileSizeStrategy,
 )
-from nurec.libs.geometry.kernels.pose import se3pose_to_inverse_matrix
 from nurec.libs.geometry.kernels.quaternion import quat_slerp
 from nurec.models.base import BaseModel
+from nurec.models.gaussians import renderers_batch
 from nurec.models.gaussians.segment_plan import SegmentPlan, assert_sparse_segments_supported
 from nurec.utils.batch import FrameMeta, RenderingData
 from nurec.utils.cached_device_tensor import CachedDeviceTensorPool, bounded_cache
 from nurec.utils.geometry import tquat_to_se3_matrix
 from nurec.utils.misc import get_union_types, unpack_optional
 from nurec.utils.ncore_types import require_concrete_external_distortion_parameters
-from nurec.utils.prober import get_global_prober
 from nurec.utils.profiling import ScopedTimer
 from nurec.utils.renamed_keys import adopt_renamed_key
+from nurec.utils.render_meta_keys import RADII_PER_ROW_KEY
 from nurec.utils.tile_mask import (
     CameraToLidarTileMapping,
     precompute_from_element_to_tile,
@@ -68,6 +70,107 @@ def _concatenate_extra_signals(parts: list[torch.Tensor]) -> torch.Tensor:
     # regression coverage land with gsplat !432; bump the MODULE.bazel pin
     # once that MR is on nv/main so the shipped ABI matches the docs.
     return parts[0] if len(parts) == 1 else torch.cat(parts, dim=-1)
+
+
+class RequestedOutputs(NamedTuple):
+    """The gated outputs one render call reads.
+
+    Narrows the renderer's ``outputs.<sensor>`` gates for that call; a gate the config turned off
+    stays off. ``extra_signals`` covers the common and the sensor-specific extra signals, which
+    are unpacked from one tensor. A call that reads them renders every gated output; one that
+    does not renders distance only when ``distance`` asks for it.
+    """
+
+    distance: bool
+    extra_signals: bool
+
+
+EVERY_OUTPUT = RequestedOutputs(distance=True, extra_signals=True)
+
+
+_PARALLEL_BATCH_U16_CAPACITY_ERROR = (
+    "max batches per tile must be <= 65534 for u16-packed ParallelBatch priming/replay state"
+)
+
+
+def _rasterize_with_parallel_batch_capacity_fallback(
+    *, renderer_config: gsplat.RendererConfig, **render_kwargs: Any
+) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
+    """Retry the exact ParallelBatch u16-capacity failure with MixedBatch.
+
+    MixedBatch uses the same batch-parallel backward as ParallelBatch but its
+    serial forward does not encode the per-tile priming/replay count in u16.
+    All Gaussian and rendering inputs are passed through unchanged.  The match
+    is deliberately narrow so unrelated renderer failures remain fatal.
+    """
+    try:
+        return gsplat.rasterization(renderer_config=renderer_config, **render_kwargs)
+    except RuntimeError as error:
+        is_parallel = isinstance(renderer_config, gsplat.RendererConfig_ParallelBatch)
+        if not is_parallel or _PARALLEL_BATCH_U16_CAPACITY_ERROR not in str(error):
+            raise
+        # Drop the traceback before retrying: its frames retain the aborted
+        # ParallelBatch temporaries and would make empty_cache() ineffective.
+        error.__traceback__ = None
+
+    logging.getLogger(__name__).warning(
+        "GSplat ParallelBatch exceeded its u16 priming/replay capacity; "
+        "retrying this render with MixedBatch while preserving all Gaussian inputs"
+    )
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    return gsplat.rasterization(
+        renderer_config=gsplat.RendererConfig_MixedBatch(
+            unstructured_lidar=renderer_config.unstructured_lidar,
+        ),
+        **render_kwargs,
+    )
+
+
+def _projected_pixel_radius_max_from_radii(
+    radii: torch.Tensor,
+    gaussian_count: int,
+    gaussian_ids: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Normalize dense or packed GSplat radii into row-aligned max radii."""
+    values = radii
+    if gaussian_ids is None and values.ndim >= 3 and values.shape[-2:] == (gaussian_count, 2):
+        # Dense multi-camera metadata is [..., C, N, 2]. Preserve the scene's
+        # visibility union and the largest projected footprint across cameras.
+        return values.amax(dim=-1).flatten(0, -2).amax(dim=0).float().clamp_min(0.0).contiguous()
+    while values.ndim > 2 and values.shape[0] == 1:
+        values = values.squeeze(0)
+    if gaussian_ids is not None:
+        # gaussian_ids is authoritative for packed metadata. Check it before
+        # dense-shape inference because nnz can coincidentally equal N.
+        ids = gaussian_ids.reshape(-1).to(device=values.device, dtype=torch.long)
+        if values.ndim == 1 and values.numel() == ids.numel():
+            sparse_rx = sparse_ry = values.float()
+        elif values.ndim == 2 and values.shape == (ids.numel(), 2):
+            sparse_rx, sparse_ry = values[:, 0].float(), values[:, 1].float()
+        elif values.ndim == 2 and values.shape == (ids.numel(), 1):
+            sparse_rx = sparse_ry = values[:, 0].float()
+        else:
+            raise ValueError(
+                f"Packed GSplat radii shape {tuple(radii.shape)} cannot be mapped through "
+                f"gaussian_ids shape {tuple(gaussian_ids.shape)}"
+            )
+        sparse_radius_max = torch.maximum(sparse_rx, sparse_ry).clamp_min(0.0)
+        radius_max = torch.zeros(gaussian_count, dtype=sparse_radius_max.dtype, device=sparse_radius_max.device)
+        radius_max.scatter_reduce_(0, ids, sparse_radius_max, reduce="amax", include_self=True)
+        return radius_max.contiguous()
+    if values.ndim == 2 and values.shape == (1, gaussian_count):
+        values = values.squeeze(0)
+    if values.ndim == 1 and values.numel() == gaussian_count:
+        rx = ry = values.float()
+    elif values.ndim == 2 and values.shape == (gaussian_count, 2):
+        rx, ry = values[:, 0].float(), values[:, 1].float()
+    elif values.ndim == 2 and values.shape == (gaussian_count, 1):
+        rx = ry = values[:, 0].float()
+    else:
+        raise ValueError(f"GSplat radii shape {tuple(radii.shape)} cannot be mapped to {gaussian_count} Gaussian rows")
+    radius_max = torch.maximum(rx, ry).clamp_min(0.0)
+    return radius_max.reshape(-1).contiguous()
 
 
 class _CamToLidarMappingCommonKwargs(TypedDict):
@@ -96,7 +199,13 @@ class _CamToLidarMappingCommonKwargs(TypedDict):
 
 
 class BaseGaussianRenderer(ABC):
-    def __init__(self, config: BaseRendererConfig, model: BaseModel) -> None:
+    # Collector-owned Fourier phase/tensor references borrowed for the current render, or None.
+    # Only annotated here so standalone renderers retain their existing lazy attribute lifetime.
+    _fourier_fold_ref: dict[str, Any] | None
+
+    def __init__(self, config: BaseRendererConfig, model: BaseModel, clamp_rgb: bool | None = None) -> None:
+        # ``clamp_rgb`` is part of the common constructor signature so ``factory`` can forward it
+        # to any variant; subclasses that clamp their final RGB resolve it (see GSplatRenderer).
         self.config = config
         # Latch for the one-shot "active tiling requested but no mask supplied" warning that
         # subclasses emit from render(); GaussiansComposite is the sole producer of the mask.
@@ -138,6 +247,7 @@ class BaseGaussianRenderer(ABC):
         frame_meta: Optional[List[FrameMeta]] = None,
         segment_plan: SegmentPlan | None = None,
         shared_camera_scene: bool = False,
+        requested_outputs: RequestedOutputs = EVERY_OUTPUT,
     ) -> GaussiansRenderReturn: ...
 
     def band0_fold_supported(
@@ -147,6 +257,7 @@ class BaseGaussianRenderer(ABC):
         features_dim: int,
         extra_signal_dim: int,
         sensor_extra_signal_dim: int,
+        requested_outputs: RequestedOutputs = EVERY_OUTPUT,
     ) -> bool:
         """Would a render of this sensor honor a band-0 Fourier fold?
 
@@ -162,6 +273,7 @@ class BaseGaussianRenderer(ABC):
             features_dim: Width of the collected `features` (albedo + specular).
             extra_signal_dim: Width of the collected sensor-agnostic `extra_signal`.
             sensor_extra_signal_dim: Width of this sensor's extra-signal tensor.
+            requested_outputs: The outputs the render will be asked for, as passed to `render`.
         """
         return False
 
@@ -284,7 +396,9 @@ class BaseGaussianRenderer(ABC):
         return GaussiansRenderReturn.from_tuple(result)
 
     @staticmethod
-    def factory(name: str, config: BaseRendererConfig, model: BaseModel) -> BaseGaussianRenderer:
+    def factory(
+        name: str, config: BaseRendererConfig, model: BaseModel, clamp_rgb: bool | None = None
+    ) -> BaseGaussianRenderer:
         """Factory method to create renderer instances.
 
         Available renderers:
@@ -296,6 +410,10 @@ class BaseGaussianRenderer(ABC):
             name: Renderer variant name
             config: Renderer configuration
             model: Model instance
+            clamp_rgb: Whether the renderer clamps its final RGB to [0, 1]. The owner of the
+                downstream pipeline must decide this: a renderer built from a Gaussian layer cannot
+                see an enclosing composite's post-processing, which needs unclamped HDR radiance.
+                ``None`` derives it from the model's own config (standalone use).
 
         Returns:
             BaseGaussianRenderer instance
@@ -307,7 +425,7 @@ class BaseGaussianRenderer(ABC):
         }
         if name not in variants:
             raise ValueError(f"Unknown renderer variant: {name}. Available variants: {list(variants.keys())}")
-        return variants[name](config, model)
+        return variants[name](config, model, clamp_rgb=clamp_rgb)
 
     def collect_profilings(self) -> dict[str, float]:
         return {}
@@ -413,16 +531,21 @@ class SensorModelParametersAdapter(ABC):
         sensor_params: ConcreteCameraModelParametersUnion,
         device: torch.device,
         tensor_pool: CachedDeviceTensorPool,
+        *,
+        cache_intrinsics: bool = True,
     ):
         self.sensor_params = sensor_params
         self.device = device
         self.tensor_pool = tensor_pool
+        self.cache_intrinsics = cache_intrinsics
 
     @staticmethod
     def factory(
         sensor_params: ConcreteCameraModelParametersUnion,
         device: torch.device,
         tensor_pool: CachedDeviceTensorPool,
+        *,
+        cache_intrinsics: bool = True,
     ) -> SensorModelParametersAdapter:
         """Factory method to create appropriate camera adapter.
 
@@ -435,13 +558,21 @@ class SensorModelParametersAdapter(ABC):
             Camera adapter instance
         """
         if isinstance(sensor_params, OpenCVPinholeCameraModelParameters):
-            return PinholeSensorParametersAdapter(sensor_params, device, tensor_pool)
+            return PinholeSensorParametersAdapter(sensor_params, device, tensor_pool, cache_intrinsics=cache_intrinsics)
         elif isinstance(sensor_params, OpenCVFisheyeCameraModelParameters):
-            return FisheyeSensorParametersAdapter(sensor_params, device, tensor_pool)
+            return FisheyeSensorParametersAdapter(sensor_params, device, tensor_pool, cache_intrinsics=cache_intrinsics)
         elif isinstance(sensor_params, FThetaCameraModelParameters):
-            return FThetaSensorParametersAdapter(sensor_params, device, tensor_pool)
+            return FThetaSensorParametersAdapter(sensor_params, device, tensor_pool, cache_intrinsics=cache_intrinsics)
         else:
             raise TypeError(f"Unsupported camera model: {type(sensor_params)}")
+
+    def _intrinsics(self, fx: float, fy: float, cx: float, cy: float) -> torch.Tensor:
+        # Only callers with stable, untransformed calibration may consume the
+        # non-evicting pool. Arbitrary per-frame transforms allocate outside it.
+        values = (float(fx), 0.0, float(cx), 0.0, float(fy), float(cy), 0.0, 0.0, 1.0)
+        if self.cache_intrinsics:
+            return self.tensor_pool.get(values, self.device).view(1, 1, 3, 3)
+        return torch.tensor(values, dtype=torch.float32, device=self.device).view(1, 1, 3, 3)
 
     @abstractmethod
     def get_camera_model_name(self) -> gsplat.CameraModel:
@@ -471,9 +602,7 @@ class PinholeSensorParametersAdapter(SensorModelParametersAdapter):
 
         fx, fy = params.focal_length[0], params.focal_length[1]
         cx, cy = params.principal_point[0], params.principal_point[1]
-        Ks = self.tensor_pool.get(
-            (float(fx), 0.0, float(cx), 0.0, float(fy), float(cy), 0.0, 0.0, 1.0), self.device
-        ).view(1, 1, 3, 3)
+        Ks = self._intrinsics(fx, fy, cx, cy)
 
         return {"radial_coeffs": radial, "tangential_coeffs": tangential, "Ks": Ks}
 
@@ -492,9 +621,7 @@ class FisheyeSensorParametersAdapter(SensorModelParametersAdapter):
 
         fx, fy = params.focal_length[0], params.focal_length[1]
         cx, cy = params.principal_point[0], params.principal_point[1]
-        Ks = self.tensor_pool.get(
-            (float(fx), 0.0, float(cx), 0.0, float(fy), float(cy), 0.0, 0.0, 1.0), self.device
-        ).view(1, 1, 3, 3)
+        Ks = self._intrinsics(fx, fy, cx, cy)
 
         return {"radial_coeffs": radial, "Ks": Ks}
 
@@ -529,9 +656,7 @@ class FThetaSensorParametersAdapter(SensorModelParametersAdapter):
         fx = params.angle_to_pixeldist_poly[1]
         fy = params.angle_to_pixeldist_poly[1]
         cx, cy = params.principal_point[0], params.principal_point[1]
-        Ks = self.tensor_pool.get(
-            (float(fx), 0.0, float(cx), 0.0, float(fy), float(cy), 0.0, 0.0, 1.0), self.device
-        ).view(1, 1, 3, 3)
+        Ks = self._intrinsics(fx, fy, cx, cy)
 
         return {"ftheta_coeffs": ftheta_params, "Ks": Ks}
 
@@ -544,13 +669,15 @@ class GSplatRenderer(BaseGaussianRenderer):
     """
 
     config: GSplatRendererConfig  # type: ignore[assignment] # Narrow type
+    # Actual compatible raster subgroup sizes from the most recent batch call, in submission order.
+    last_camera_batch_sizes: list[int]
 
     @property
     def supports_shared_camera_batch(self) -> bool:
         return True
 
-    def __init__(self, config: GSplatRendererConfig, model: BaseModel) -> None:
-        super().__init__(config, model)
+    def __init__(self, config: GSplatRendererConfig, model: BaseModel, clamp_rgb: bool | None = None) -> None:
+        super().__init__(config, model, clamp_rgb)
         self.config = config
 
         self._camera_sensor_tensors = CachedDeviceTensorPool(
@@ -558,8 +685,9 @@ class GSplatRenderer(BaseGaussianRenderer):
             name="gsplat_camera_sensor_tensors",
             overflow_message=(
                 "Capacity is measured in entries keyed by tensor values, device, and inference mode. "
-                "A distinct pinhole calibration uses up to 3 entries, fisheye 2, and FTheta 1; "
-                "transformed intrinsics can add K entries, and normal/inference modes are distinct. "
+                "A stable pinhole calibration uses up to 3 entries, fisheye 2, and FTheta 1. "
+                "Transformed or unknown per-frame K matrices allocate outside this pool. "
+                "Normal and inference modes are distinct. "
                 "Increase it with the Hydra override "
                 "model.renderer.max_camera_tensor_cache_entries=<entries>."
             ),
@@ -644,6 +772,13 @@ class GSplatRenderer(BaseGaussianRenderer):
 
         # Storage for last rendering meta (for absgrad access by densification strategies)
         self.last_rendering_meta: Optional[dict] = None
+        # Observers that read the meta without absgrad (the convergence tracker's radii) set this to keep it.
+        self.keep_rendering_meta: bool = False
+        # While on (the convergence tracker turns it on with keep_rendering_meta), a kept meta also holds
+        # "radii_per_row", the per-row reduction of its radii computed below for the visibility (amax over the trailing
+        # per-axis extent, flattened), so the tracker's fold reads it instead of reducing the same radii again. Off by
+        # default: the meta is as before.
+        self.keep_radii_per_row: bool = False
 
         self.use_rays: bool = config.use_rays
         # Log once per process; composite creates camera + lidar renderer with same config
@@ -660,8 +795,11 @@ class GSplatRenderer(BaseGaussianRenderer):
         model_dict = model.serialize_to_json_dict(with_state_dict=False)
         adopt_renamed_key(model_dict, "nurec_data", "nre_data")
         model_config = model_dict.get("nurec_data", {}).get("config", {})
-        self._saturate_radiance: bool = model_config.get("saturate_radiance", True)
-        self._has_post_processing: bool = len(getattr(model, "post_processings", ())) > 0
+        self._clamp_rgb: bool = (
+            clamp_rgb
+            if clamp_rgb is not None
+            else model_config.get("saturate_radiance", True) and len(getattr(model, "post_processings", ())) == 0
+        )
 
         # Load extra signal SH degrees from the model's particle config.
         # SH degrees must match across enabled signals because gsplat uses a single degree.
@@ -691,6 +829,22 @@ class GSplatRenderer(BaseGaussianRenderer):
         )
         self._lidar_extra_signals_sh_degree: Optional[int] = lidar_sph_degree if lidar_sph_degree else None
 
+    def _output_gates(self, is_camera: bool, requested_outputs: RequestedOutputs) -> dict:
+        """This sensor's output gates for one call: the configured ones, narrowed to what the call reads."""
+        out = self._camera_outputs if is_camera else self._lidar_outputs
+        # A call that reads the extra signals renders the gates as configured, distance included:
+        # gsplat blends a frame in one launch only at a channel width it was built with
+        # (num_channels in .bazelrc), and NRE builds the width that carries the semantic head
+        # together with distance, not the one without it.
+        if requested_outputs.extra_signals:
+            return out
+        return {
+            **out,
+            "enable_distance": out["enable_distance"] and requested_outputs.distance,
+            "enable_extended_features": False,
+            "enable_sensor_extended_features": False,
+        }
+
     def band0_fold_supported(
         self,
         *,
@@ -698,6 +852,7 @@ class GSplatRenderer(BaseGaussianRenderer):
         features_dim: int,
         extra_signal_dim: int,
         sensor_extra_signal_dim: int,
+        requested_outputs: RequestedOutputs = EVERY_OUTPUT,
     ) -> bool:
         """Whether a render of this sensor reaches gsplat's fold-capable SH path.
 
@@ -708,8 +863,8 @@ class GSplatRenderer(BaseGaussianRenderer):
         drops the fold.
 
         Every term mirrors what render() derives below for the same sensor. All of
-        them are functions of the renderer config and the collected tensor widths, so
-        the answer is available at collect time.
+        them are functions of the renderer config, the collected tensor widths and the
+        outputs the call asks for, so the answer is available at collect time.
         """
         use_3dgut = True if not is_camera else self.config.name == "3dgut-gsplat"
         # 3DGUT silently disables both, so the query must apply the same coercion or
@@ -717,7 +872,7 @@ class GSplatRenderer(BaseGaussianRenderer):
         packed = False if use_3dgut else self.config.packed
         sparse_grad = False if use_3dgut else self.config.sparse_grad
 
-        out = self._camera_outputs if is_camera else self._lidar_outputs
+        out = self._output_gates(is_camera, requested_outputs)
         # extra_signals reach gsplat as one concatenated tensor; the fold-capable SH
         # forward does not thread them.
         has_extra_signals = (out["enable_extended_features"] and extra_signal_dim > 0) or (
@@ -749,7 +904,10 @@ class GSplatRenderer(BaseGaussianRenderer):
         resolution: CUSTOM forwards the configured (square) tile size; RESOLUTION defers to
         gsplat's per-resolution pick (8 below 1080p, 16 at/above, on the eval3d/3DGUT path).
         Building the mask at this size is what lets active tiling work under either strategy
-        without the caller pinning a tile size."""
+        without the caller pinning a tile size. Macro modes do not support active masks."""
+        if self.config.camera_tiling_mode != "plain":
+            raise ValueError("Active tile masks require camera_tiling_mode='plain'")
+
         # `_resolve_tile_size` is a non-public gsplat symbol:
         # - comes from the pinned gsplat commit, not from gsplat's public API
         # - imported, not reimplemented, so the mask lands on gsplat's own resolved tile grid
@@ -1200,7 +1358,7 @@ class GSplatRenderer(BaseGaussianRenderer):
         else:
             raise ValueError(f"Unknown renderer_config: {self.config.renderer_config!r}")
 
-        render_colors, render_alphas, meta = gsplat.rasterization(
+        render_colors, render_alphas, meta = _rasterize_with_parallel_batch_capacity_fallback(
             means=gaussian_params.means.unsqueeze(0),
             quats=gaussian_params.quats.unsqueeze(0),
             scales=gaussian_params.scales.unsqueeze(0),
@@ -1212,7 +1370,7 @@ class GSplatRenderer(BaseGaussianRenderer):
             height=1,
             near_plane=near_plane,
             far_plane=far_plane,
-            render_mode="Ed",
+            render_mode="Ed" if self.config.lidar_distance_mode(unstructured=True) == "expected" else "d",
             camera_model="lidar",
             with_ut=True,
             with_eval3d=True,
@@ -1296,6 +1454,7 @@ class GSplatRenderer(BaseGaussianRenderer):
         frame_meta: Optional[List[FrameMeta]] = None,
         segment_plan: SegmentPlan | None = None,
         shared_camera_scene: bool = False,
+        requested_outputs: RequestedOutputs = EVERY_OUTPUT,
     ) -> GaussiansRenderReturn:
         """Render Gaussians using gsplat (camera or lidar path; dispatched per sensor).
 
@@ -1322,6 +1481,7 @@ class GSplatRenderer(BaseGaussianRenderer):
             shared_camera_scene: Render all views from one collected scene, for
                 inference only. Every view must reference the same camera-intrinsics
                 object.
+            requested_outputs: The gated outputs this call reads (see `RequestedOutputs`).
 
         Returns:
             GaussiansRenderReturn with RGB, ray distance, opacity, normals, and
@@ -1344,15 +1504,28 @@ class GSplatRenderer(BaseGaussianRenderer):
             is_camera = sensor_params is not None and isinstance(
                 sensor_params, get_union_types(ConcreteCameraModelParametersUnion)
             )
+            if rendering_data.rays_in_camera_space and (
+                not shared_camera_scene
+                or not is_camera
+                or not self._use_3dgut
+                or torch.is_grad_enabled()
+                or self._has_rolling_shutter(cast(ConcreteCameraModelParametersUnion, sensor_params))
+            ):
+                raise ValueError("Camera-local rays require global-shutter 3DGUT camera inference")
             if rendering_data.b > 1 and not is_camera:
                 raise ValueError("GSplatRenderer supports multi-view batches only for cameras")
+            if is_camera and self.config.camera_tiling_mode != "plain":
+                if rendering_data.active_tile_mask is not None:
+                    raise ValueError("Active tile masks require camera_tiling_mode='plain'")
+                if segment_plan is not None:
+                    raise ValueError("Sparse segment plans require camera_tiling_mode='plain'")
 
             # Single-owner contract: the composite builds the mask and hands it over on
             # rendering_data (see `_warn_missing_active_tile_mask_once` on the base).
             if self.config.active_tile_mask.enabled and is_camera and rendering_data.active_tile_mask is None:
                 self._warn_missing_active_tile_mask_once()
 
-            out = self._camera_outputs if is_camera else self._lidar_outputs
+            out = self._output_gates(is_camera, requested_outputs)
             enable_features: bool = out["enable_features"]
             enable_normals: bool = out["enable_normals"]
             enable_distance: bool = out["enable_distance"]
@@ -1447,25 +1620,13 @@ class GSplatRenderer(BaseGaussianRenderer):
                 camera_params = cast(ConcreteCameraModelParametersUnion, sensor_params)
                 width = rendering_data.w
                 height = rendering_data.h
-                # Create camera adapter using polymorphism
-                sensor_adapter = SensorModelParametersAdapter.factory(
+                camera_model, gsplat_sensor_params, external_distortion_params = self._camera_adapter_params(
                     camera_params,
                     device,
-                    self._camera_sensor_tensors,
+                    cache_intrinsics=frame_meta is not None
+                    and bool(frame_meta)
+                    and all(meta.subsample is None for meta in frame_meta),
                 )
-
-                external_distortion_params = require_concrete_external_distortion_parameters(
-                    camera_params.external_distortion_parameters
-                )
-                external_distortion_adapter = (
-                    ExternalDistortionAdapter.factory(external_distortion_params, device)
-                    if external_distortion_params is not None
-                    else None
-                )
-
-                # Get camera model info from adapter
-                camera_model = sensor_adapter.get_camera_model_name()
-                gsplat_sensor_params = sensor_adapter.get_gsplat_sensor_params()
                 if rendering_data.b > 1:
                     for name, value in gsplat_sensor_params.items():
                         if not isinstance(value, torch.Tensor):
@@ -1477,16 +1638,10 @@ class GSplatRenderer(BaseGaussianRenderer):
                             )
                         gsplat_sensor_params[name] = value.expand(1, rendering_data.b, *value.shape[2:])
 
-                external_distortion_params = (
-                    external_distortion_adapter.get_distortion_params()
-                    if external_distortion_adapter is not None
-                    else None
-                )
-
                 # Build camera matrices using adapter (start-of-frame pose).
                 viewmat = self._build_viewmats(rendering_data, device)
 
-                if self.use_rays:
+                if self.use_rays and not rendering_data.rays_in_camera_space:
                     # TODO: add ray footprint support to gsplat
                     # TODO: add support for ray timestamp input to gsplat
                     gsplat_sensor_params["rays"] = (
@@ -1553,18 +1708,22 @@ class GSplatRenderer(BaseGaussianRenderer):
                 # Lidar must not apply view-dependent compensation to opacity
                 rasterize_mode = "classic"
 
-            # Extract Gaussian parameters
-            gaussian_params = self._extract_gaussian_parameters(gaussian_parameters, device)
+            # Extract Gaussian parameters. A depth-only render (enable_features false) gets no colours:
+            # gsplat reads them only for its colour render modes, and the features may be stand-ins.
+            gaussian_params = self._extract_gaussian_parameters(
+                gaussian_parameters, device, with_colors=enable_features
+            )
+            colors = gaussian_params.colors
 
             # Determine rendering mode: RGB-only vs SH
             # RGB-only: n_active_features=0 and colors are (N, 3)
             # SH mode: n_active_features>0 and colors are (N, K, 3)
-            colors_shape = gaussian_params.colors.shape
-            is_rgb_only = colors_shape[-1] == 3 and len(colors_shape) == 2  # (N, 3) shape
+            is_rgb_only = colors is not None and colors.ndim == 2 and colors.shape[-1] == 3  # (N, 3) shape
 
             # Validate n_active_features against stored features (only for SH mode)
             if enable_features and not is_rgb_only:
-                n_stored_bands = colors_shape[1]  # (N, K, 3) -> K bands
+                assert colors is not None
+                n_stored_bands = colors.shape[1]  # (N, K, 3) -> K bands
                 n_requested_bands = (n_active_features + 1) ** 2
                 assert n_requested_bands <= n_stored_bands, (
                     f"Feature dimension mismatch: requested sh_degree={n_active_features} "
@@ -1627,8 +1786,14 @@ class GSplatRenderer(BaseGaussianRenderer):
             # when enable_distance is set. Depth-only models (no features) always keep
             # depth. Skipping depth when it is gated off is the CDIM 4 -> 3 win.
             # 3DGUT denotes along-the-ray (hit) distance lowercase 'd'; 3DGS uses z-depth 'D'.
-            rgb_with_depth: gsplat.RenderMode = "RGB-d" if use_3dgut else "RGB+D"
-            depth_only: gsplat.RenderMode = "d" if use_3dgut else "D"
+            # Expected hit distance divides the accumulated distance by accumulated opacity.
+            # Leave the legacy 3DGS z-depth output unchanged.
+            distance_mode = (
+                self.config.distance_mode_camera if is_camera else self.config.lidar_distance_mode(unstructured=False)
+            )
+            expected_distance = distance_mode == "expected"
+            rgb_with_depth: gsplat.RenderMode = ("RGB-Ed" if expected_distance else "RGB-d") if use_3dgut else "RGB+D"
+            depth_only: gsplat.RenderMode = ("Ed" if expected_distance else "d") if use_3dgut else "D"
             render_mode: gsplat.RenderMode
             if not enable_features:
                 render_mode = depth_only
@@ -1688,6 +1853,10 @@ class GSplatRenderer(BaseGaussianRenderer):
             tile_size = None if tile_size_strategy == TileSizeStrategy.RESOLUTION else self.tile_size
 
             render_kwargs: dict[str, Any] = {}
+            if is_camera and self.config.camera_tiling_mode != "plain":
+                render_kwargs["macro_tile"] = True
+                if self.config.camera_tiling_mode == "macro-8":
+                    tile_size = 8
 
             # Sparse Gaussian segments are an explicit draw plan from the composite; no plan
             # means every row is live and the frame is drawn the dense way. A plan can only
@@ -1721,7 +1890,7 @@ class GSplatRenderer(BaseGaussianRenderer):
             # Forwarded when the collector folded a layer (_fourier_fold_ref set) and
             # this render reaches the fold-capable SH path. theta = 2*pi*remap(time),
             # host fp64 (ground-truth-correct, matching the holistic remap embedding),
-            # passed as a scalar.
+            # uploaded as a one-element fp64 tensor without blocking the host.
             #
             # band0_fold_supported is the same predicate the collector consulted before
             # folding, so the two decisions cannot diverge.
@@ -1732,6 +1901,7 @@ class GSplatRenderer(BaseGaussianRenderer):
                 sensor_extra_signal_dim=int(
                     gaussian_parameters["camera_extra_signal" if is_camera else "lidar_extra_signal"].shape[-1]
                 ),
+                requested_outputs=requested_outputs,
             )
             fold = getattr(self, "_fourier_fold_ref", None)
             if fold is not None and fold_supported:
@@ -1740,7 +1910,11 @@ class GSplatRenderer(BaseGaussianRenderer):
                 )
                 time_embed = ratio * (fold["remap_max"] - fold["remap_min"]) + fold["remap_min"]
                 render_kwargs["fourier_albedo"] = fold["albedo"]
-                render_kwargs["fourier_theta"] = 2.0 * math.pi * time_embed
+                render_kwargs["fourier_theta"] = (
+                    torch.tensor([2.0 * math.pi * time_embed], dtype=torch.float64)
+                    .pin_memory()
+                    .to(device=fold["albedo"].device, non_blocking=True)
+                )
                 render_kwargs["fourier_row_range"] = (fold["start"], fold["start"] + fold["size"])
 
             # Backstop, unreachable in normal operation: the collector only folds after
@@ -1774,17 +1948,15 @@ class GSplatRenderer(BaseGaussianRenderer):
 
             # Call gsplat rasterization
             with ScopedTimer("GSplatRenderer/render/rasterization"):
-                render_colors, render_alphas, meta = gsplat.rasterization(
+                render_colors, render_alphas, meta = _rasterize_with_parallel_batch_capacity_fallback(
                     **render_kwargs,
                     means=gaussian_params.means.unsqueeze(0),  # (1, N, 3)
                     quats=gaussian_params.quats.unsqueeze(0),  # (1, N, 4)
                     scales=gaussian_params.scales.unsqueeze(0),  # (1, N, 3)
                     opacities=gaussian_params.opacities.unsqueeze(0),  # (1, N)
                     # SH path: pass [N, K, 3] with no batch dim (gsplat dedups across the batch).
-                    # Post-activation RGB path: keep the [..., N, D] form.
-                    colors=(
-                        gaussian_params.colors if sh_degree_param is not None else gaussian_params.colors.unsqueeze(0)
-                    ),
+                    # Post-activation RGB path: keep the [..., N, D] form. Depth-only: no colours.
+                    colors=(None if colors is None else colors if sh_degree_param is not None else colors.unsqueeze(0)),
                     viewmats=viewmat.unsqueeze(0),  # (1, C, 4, 4)
                     width=width,
                     height=height,
@@ -1821,7 +1993,7 @@ class GSplatRenderer(BaseGaussianRenderer):
 
                 # Store meta dict for densification strategy access (if absgrad enabled)
                 # Strategies can access meta["means2d"].absgrad after backward pass
-                if absgrad:
+                if absgrad or self.keep_rendering_meta:
                     self.last_rendering_meta = meta
 
             # Parse outputs
@@ -1867,15 +2039,28 @@ class GSplatRenderer(BaseGaussianRenderer):
                 # Base visibility: the Gaussian projects into the frustum (gsplat radii > 0).
                 # This is mask-independent — projection runs for every Gaussian.
                 visibility = None
+                projected_pixel_radius_max = None
                 radii = meta.get("radii")
-                if radii is not None:
-                    # The pinned gsplat always gives radii a trailing size-2 axis (per-axis
-                    # extent): [..., C, N, 2] non-packed, [nnz, 2] packed. Reduce it away to
-                    # get one radius per Gaussian.
-                    if radii.ndim > 1:
-                        radii = radii.amax(dim=-1)
-                    # Scene-level visibility is the union over this shared scene's cameras.
-                    visibility = (radii.flatten(0, -2).amax(dim=0) if radii.ndim > 1 else radii) > 0
+                # Sparse inference returns active draw-list rows, not scene rows.
+                # Footprint training is dense; never reinterpret sparse radii as
+                # scene metadata even when the active count happens to equal N.
+                if radii is not None and segment_plan is None:
+                    projected_pixel_radius_max = _projected_pixel_radius_max_from_radii(
+                        radii,
+                        int(gaussian_params.means.shape[0]),
+                        meta.get("gaussian_ids"),
+                    )
+                    if (
+                        self.keep_radii_per_row
+                        and self.last_rendering_meta is meta
+                        and meta.get("gaussian_ids") is None
+                    ):
+                        # Preserve the tracker's raw per-camera layout and dtype; it validates
+                        # one camera's scene rows. Packed draw rows are not scene rows even
+                        # when their counts match, so they must not enter the tracker.
+                        per_row = radii.amax(dim=-1) if radii.ndim > 1 else radii
+                        meta[RADII_PER_ROW_KEY] = per_row.reshape(-1)
+                    visibility = projected_pixel_radius_max > 0
 
                 # Active tiling refinement: AND in "lands in >= 1 active tile". gsplat counts
                 # only ACTIVE tiles in meta["tiles_per_gauss"] (IntersectTile / IntersectTileLidar
@@ -1939,8 +2124,8 @@ class GSplatRenderer(BaseGaussianRenderer):
                     frustum_visibility = None
 
                 # Saturate final RGB only when no downstream post-processing
-                # needs the renderer's HDR output.
-                if rgb is not None and self._saturate_radiance and not self._has_post_processing:
+                # needs the renderer's HDR output (decided by the renderer's owner).
+                if rgb is not None and self._clamp_rgb:
                     rgb = rgb.clamp(0.0, 1.0)
 
                 return GaussiansRenderReturn(
@@ -1951,7 +2136,35 @@ class GSplatRenderer(BaseGaussianRenderer):
                     extra_ray_signals=extra_ray_signals,
                     visibility=visibility,
                     frustum_visibility=frustum_visibility,
+                    projected_pixel_radius_max=projected_pixel_radius_max,
                 )
+
+    def render_batch(
+        self,
+        rendering_data,
+        gaussian_parameters,
+        n_active_features,
+        extra_ray_signal_infos,
+        frame_meta,
+        fourier_folds=None,
+        requested_outputs: RequestedOutputs | None = None,
+    ) -> list[GaussiansRenderReturn]:
+        """Render independent camera/frame views with private packing and raster helpers.
+
+        Inputs and Fourier snapshots follow the same view order. Results retain
+        that order; last_camera_batch_sizes records actual compatible raster groups.
+        Current-frame work remains inside the caller's render timing.
+        """
+        return renderers_batch.render_batch(
+            self,
+            rendering_data,
+            gaussian_parameters,
+            n_active_features,
+            extra_ray_signal_infos,
+            frame_meta,
+            fourier_folds,
+            requested_outputs=requested_outputs,
+        )
 
     class _GaussianParameters(NamedTuple):
         """Gaussian parameters extracted for rendering (private to GSplatRenderer).
@@ -1961,19 +2174,24 @@ class GSplatRenderer(BaseGaussianRenderer):
             quats: Quaternion rotations in wxyz format (N, 4)
             scales: Gaussian scales (N, 3)
             opacities: Gaussian opacities post-sigmoid (N,)
-            colors: Spherical harmonic coefficients (N, K, 3)
+            colors: Spherical harmonic coefficients (N, K, 3), or RGB (N, 3); None when extracted
+                without colours, for a depth-only render mode
         """
 
         means: torch.Tensor
         quats: torch.Tensor
         scales: torch.Tensor
         opacities: torch.Tensor
-        colors: torch.Tensor
+        colors: Optional[torch.Tensor]
 
     def _extract_gaussian_parameters(
-        self, gaussian_params: dict[str, torch.Tensor], device: torch.device
+        self, gaussian_params: dict[str, torch.Tensor], device: torch.device, with_colors: bool = True
     ) -> _GaussianParameters:
         """Extract and prepare Gaussian parameters for gsplat.
+
+        Without colours (``with_colors`` false, for a depth-only render mode, where gsplat reads no
+        colour) the features are neither required nor read and ``colors`` is None, so a collect whose
+        features are stand-ins (``model.lidar_collect=geometry_only``) never reaches gsplat's colours.
 
         Note: gaussian_params from collect_gaussian_parameters() contains
         post-activated values via get_*() methods:
@@ -1985,6 +2203,7 @@ class GSplatRenderer(BaseGaussianRenderer):
         Args:
             gaussian_params: Dict with Gaussian parameters
             device: Target device for tensors
+            with_colors: Whether to extract the colours from the features
 
         Returns:
             _GaussianParameters named tuple with validated and prepared parameters
@@ -1993,7 +2212,7 @@ class GSplatRenderer(BaseGaussianRenderer):
             AssertionError: If input shapes are invalid
         """
         # Validate required keys
-        required_keys = ["positions", "rotations", "scales", "densities", "features"]
+        required_keys = ["positions", "rotations", "scales", "densities", *(["features"] if with_colors else [])]
         for key in required_keys:
             assert key in gaussian_params, f"Missing required parameter: {key}"
 
@@ -2002,7 +2221,6 @@ class GSplatRenderer(BaseGaussianRenderer):
         quats = gaussian_params["rotations"]  # (N, 4) wxyz, normalized
         scales = gaussian_params["scales"]  # (N, 3) exp-activated
         opacities = gaussian_params["densities"]  # (N,) or (N, 1) sigmoid-activated
-        features = gaussian_params["features"]  # (N, K*3) SH coefficients
 
         # Validate shapes
         n_gaussians = means.shape[0]
@@ -2019,6 +2237,15 @@ class GSplatRenderer(BaseGaussianRenderer):
         assert opacities.ndim == 1 and opacities.shape[0] == n_gaussians, (
             f"Expected densities shape ({n_gaussians},) or ({n_gaussians}, 1), got {opacities.shape}"
         )
+        if not with_colors:
+            return self._GaussianParameters(
+                means=means.to(device),
+                quats=quats.to(device),
+                scales=scales.to(device),
+                opacities=opacities.to(device),
+                colors=None,
+            )
+        features = gaussian_params["features"]  # (N, K*3) SH coefficients
         assert features.ndim == 2 and features.shape[0] == n_gaussians, (
             f"Expected features shape ({n_gaussians}, K*3), got {features.shape}"
         )
@@ -2123,6 +2350,23 @@ class GSplatRenderer(BaseGaussianRenderer):
             torch.is_inference_mode_enabled(),
         )
 
+    def _camera_adapter_params(
+        self, camera_params: ConcreteCameraModelParametersUnion, device: torch.device, *, cache_intrinsics: bool = False
+    ) -> tuple[str, dict, Any]:
+        """Read the current calibration values. NCore camera parameters can change in place between renders."""
+        sensor_adapter = SensorModelParametersAdapter.factory(
+            camera_params, device, self._camera_sensor_tensors, cache_intrinsics=cache_intrinsics
+        )
+        external_distortion_params = require_concrete_external_distortion_parameters(
+            camera_params.external_distortion_parameters
+        )
+        distortion_params = (
+            ExternalDistortionAdapter.factory(external_distortion_params, device).get_distortion_params()
+            if external_distortion_params is not None
+            else None
+        )
+        return sensor_adapter.get_camera_model_name(), sensor_adapter.get_gsplat_sensor_params(), distortion_params
+
     def _build_viewmats(
         self, rendering_data: RenderingData, device: torch.device, use_midframe: bool = False
     ) -> torch.Tensor:
@@ -2142,18 +2386,6 @@ class GSplatRenderer(BaseGaussianRenderer):
             pose_tquat = rendering_data.poses_tquat_startend[:, 0]
 
         viewmat = se3pose_to_inverse_matrix(pose_tquat[..., :3], pose_tquat[..., 3:])
-
-        # Prober integration - save data for testing the viewmat computation
-        if (
-            prober_result := get_global_prober()(
-                0,  # step
-                "gsplat_viewmat",
-                poses_tquat=pose_tquat,
-                viewmat_grad=viewmat,
-            )
-        ) is not None:
-            # Connect the gradient probing to the rest of the computation graph
-            (viewmat,) = prober_result
 
         return viewmat.to(device)
 

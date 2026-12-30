@@ -58,6 +58,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
+    Any,
     Callable,
     Dict,
     Iterable,
@@ -77,6 +78,7 @@ import torch.nn as nn
 from nurec.utils.io.export.ppisp_export.sh_match.node_iteration import (
     SINGLE_NODE_FALLBACK_KEY,
     iter_gaussian_nodes,
+    lidar_only_layer_ids,
 )
 from nurec.utils.io.export.ppisp_export.sh_match.optimization import TrainingViewContext
 
@@ -168,6 +170,7 @@ class SHMatchRenderableModel(Protocol):
         self,
         rendering_data: object,
         is_training_batch: bool = ...,
+        gaussian_nodes: Optional[List[str]] = ...,
     ) -> Dict[str, torch.Tensor]: ...
 
     def get_n_active_features(self) -> int: ...
@@ -221,7 +224,9 @@ class SHParameterSnapshot:
 
 
 def snapshot_sh_fit_parameters(model: SHMatchRenderableModel) -> SHParameterSnapshot:
-    """Take a frozen copy of every SH-fit parameter on every gaussian node.
+    """Take a frozen copy of every SH-fit parameter on every camera-population gaussian node.
+
+    The nodes are those of :func:`iter_gaussian_nodes`, so Simuli LiDAR-only layers are not snapshotted.
 
     Args:
         model: Object satisfying :class:`SHMatchRenderableModel`. Each
@@ -243,7 +248,7 @@ def snapshot_sh_fit_parameters(model: SHMatchRenderableModel) -> SHParameterSnap
         )
 
     per_node: Dict[str, Dict[str, torch.Tensor]] = {}
-    for node_id, node in nodes.items():
+    for node_id, node in iter_gaussian_nodes(model):
         node_snapshot: Dict[str, torch.Tensor] = {}
         for name in SH_FIT_PARAMETER_NAMES:
             if not hasattr(node, name):
@@ -347,6 +352,11 @@ def make_sh_match_render_callables(
         raise TypeError(f"model.get_n_active_features must be callable, got {type(model).__name__}")
 
     rng_cell = _RNGSyncCell()
+    # Under the Simuli `lidar_layers` split the camera renders only the remaining layers, as in training.
+    collect_kwargs: Dict[str, Any] = {}
+    if lidar_only := lidar_only_layer_ids(model):
+        node_ids = cast(Any, model).get_gaussians_node_ids()
+        collect_kwargs["gaussian_nodes"] = [node_id for node_id in node_ids if node_id not in lidar_only]
 
     def reference_render(view: TrainingViewContext) -> torch.Tensor:
         batch = _unpack_view(view)
@@ -361,6 +371,7 @@ def make_sh_match_render_callables(
                 params = model.collect_gaussian_parameters(
                     batch.rendering_data,
                     is_training_batch=is_training_batch,
+                    **collect_kwargs,
                 )
             return _render_and_extract_rgb(model, batch, params)
 
@@ -370,6 +381,7 @@ def make_sh_match_render_callables(
         params = model.collect_gaussian_parameters(
             batch.rendering_data,
             is_training_batch=is_training_batch,
+            **collect_kwargs,
         )
         return _render_and_extract_rgb(model, batch, params)
 

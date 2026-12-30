@@ -6,13 +6,14 @@ from __future__ import annotations
 import signal
 
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import torch
 
 from pytorch_lightning import LightningModule
+from pytorch_lightning.callbacks import LearningRateMonitor
 from pytorch_lightning.loggers.logger import DummyLogger
 
 from nurec.config.fixed_camera_render import FixedCameraRenderConfig
@@ -21,6 +22,7 @@ from nurec.config.image_resolution import (
     ImageResolutionConfig,
     RelativeImageResolutionConfig,
 )
+from nurec.config.logger import DummyLoggerConfig, TensorboardLoggerConfig, WandbLoggerConfig
 from nurec.datasets.ncore import NCORESequentialDataset
 from nurec.systems.base import BaseSystem, BaseSystemSO
 from nurec.utils.callbacks import (
@@ -92,6 +94,29 @@ class TestTimingLogger:
         getattr(callback, hook)(SimpleNamespace(), pl_module)
 
         pl_module.collect_metric.assert_called_once_with(metric, 12.5, timing_method="wall_clock")
+
+
+def test_timing_logger_times_mid_epoch_resume_without_epoch_start_hook() -> None:
+    callback = TimingLogger()
+
+    with patch("nurec.utils.callbacks.time.time", side_effect=[10.0, 14.5]):
+        callback.on_train_start(None, None)  # type: ignore[arg-type]
+        callback.on_train_epoch_end(None, None)  # type: ignore[arg-type]
+
+    assert callback.train_elapsed_time_s == 4.5
+    assert callback.train_epoch_start_end_timer_s is None
+
+
+def test_timing_logger_uses_epoch_boundary_for_fresh_training() -> None:
+    callback = TimingLogger()
+
+    with patch("nurec.utils.callbacks.time.time", side_effect=[8.0, 10.0, 16.0]):
+        callback.on_train_start(None, None)  # type: ignore[arg-type]
+        callback.on_train_epoch_start(None, None)  # type: ignore[arg-type]
+        callback.on_train_epoch_end(None, None)  # type: ignore[arg-type]
+
+    assert callback.train_elapsed_time_s == 6.0
+    assert callback.train_epoch_start_end_timer_s is None
 
 
 def test_checkpoint_skips_topk_when_monitor_disappears_after_validation(tmp_path, caplog) -> None:
@@ -202,10 +227,8 @@ class TestNotifyBeforeCheckpointCapture:
         assert events == []
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_make_callbacks_respects_progress_bar_setting(tmp_path, monkeypatch, enabled) -> None:
-    monkeypatch.delenv("PID_PATH", raising=False)
-    config: Any = SimpleNamespace(
+def _make_callbacks_config(tmp_path, *, enable_progress_bar: bool = False, logger: Any = None) -> Any:
+    return SimpleNamespace(
         ckpt_dir=str(tmp_path),
         checkpoint=SimpleNamespace(
             save_on_train_epoch_end=False,
@@ -215,14 +238,99 @@ def test_make_callbacks_respects_progress_bar_setting(tmp_path, monkeypatch, ena
             save_top_k=0,
             save_on_preemption=False,
         ),
-        trainer=SimpleNamespace(enable_progress_bar=enabled),
+        trainer=SimpleNamespace(enable_progress_bar=enable_progress_bar),
         mode="train",
         fixed_camera_render=SimpleNamespace(enabled=False),
+        logger=logger if logger is not None else DummyLoggerConfig(name="dummy"),
     )
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_make_callbacks_respects_progress_bar_setting(tmp_path, monkeypatch, enabled) -> None:
+    monkeypatch.delenv("PID_PATH", raising=False)
+    config = _make_callbacks_config(tmp_path, enable_progress_bar=enabled)
 
     callbacks = make_callbacks(config)
 
     assert any(isinstance(callback, SmoothedProgressBar) for callback in callbacks) is enabled
+
+
+@pytest.mark.parametrize(
+    ("logger", "expected"),
+    [
+        (DummyLoggerConfig(name="dummy"), False),
+        # A dummy logger switched on still drops every metric.
+        (DummyLoggerConfig(name="dummy", enabled=True), False),
+        (
+            TensorboardLoggerConfig(
+                name="tensorboard", run_name="t", log_graph=False, default_hp_metric=False, prefix=""
+            ),
+            True,
+        ),
+        (
+            WandbLoggerConfig(
+                name="wandb",
+                run_name="t",
+                anonymous=False,
+                offline=True,
+                group="g",
+                tags=[],
+                job_type="train",
+                entity="e",
+                log_model=False,
+                project="p",
+            ),
+            True,
+        ),
+        # A real logger with NRE's own logging off still receives the learning rates.
+        (
+            TensorboardLoggerConfig(
+                name="tensorboard", enabled=False, run_name="t", log_graph=False, default_hp_metric=False, prefix=""
+            ),
+            True,
+        ),
+    ],
+    ids=["dummy", "dummy_enabled", "tensorboard", "wandb", "tensorboard_disabled"],
+)
+def test_make_callbacks_adds_lr_monitor_only_for_a_real_logger(tmp_path, monkeypatch, logger, expected) -> None:
+    """The dummy logger drops the learning rates, while each log step of the monitor syncs once per parameter group."""
+    monkeypatch.delenv("PID_PATH", raising=False)
+
+    callbacks = make_callbacks(_make_callbacks_config(tmp_path, logger=logger))
+
+    assert sum(isinstance(callback, LearningRateMonitor) for callback in callbacks) == int(expected)
+
+
+@pytest.mark.parametrize(
+    ("max_steps", "current_epoch", "num_batches", "expected"),
+    [
+        (15, 0, 30, 15),  # car2sim_15k's shape: the epoch has twice the batches the run takes
+        (45, 1, 30, 15),  # a run that stops mid-way through its second epoch
+        (60, 0, 30, 30),  # the stop lies after this epoch
+        (-1, 0, 30, 30),  # no step budget: the dataloader's length
+        (0, 0, 30, 30),
+        (15, 0, float("inf"), float("inf")),  # an infinite loader keeps Lightning's total
+    ],
+)
+def test_progress_bar_total_stops_at_max_steps(
+    max_steps: int, current_epoch: int, num_batches: float, expected: float
+) -> None:
+    """A preset with training_step_scaling_factor 2 keeps the sampler's epoch at its unscaled length and stops at
+    max_steps, so without a cap the bar ends at 50 percent with twice the real time remaining. The total is the batches
+    this epoch runs before the stop, counted from the epoch so a mid-epoch resume keeps it."""
+    bar = SmoothedProgressBar()
+    bar._trainer = cast(
+        Any,
+        SimpleNamespace(
+            num_training_batches=num_batches,
+            max_steps=max_steps,
+            accumulate_grad_batches=1,
+            current_epoch=current_epoch,
+            max_epochs=1,
+            global_step=0,
+        ),
+    )
+    assert bar.total_train_batches == expected
 
 
 def test_epoch_end_handles_missing_saved_step_internal(tmp_path) -> None:

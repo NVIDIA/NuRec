@@ -1040,3 +1040,22 @@ class TestScopedTimerThreading:
             actual = result["actual"]
 
             print(f"  Thread {thread_id}: expected {expected:.4f}s, got {actual:.4f}s")
+
+
+def test_final_summary_reports_mean_without_warmup_and_distribution() -> None:
+    printed: list[str] = []
+    with patch.object(ScopedTimer, "get_global_print_func", return_value=printed.append):
+        ScopedTimer._final_summary({"single": [5.0], "many": [100.0, 1.0, 2.0, 3.0, 4.0]})
+
+    assert printed[0] == "--- Timings Summary: ---"
+    assert printed[1] == " - single 5.0 (ms)"
+    # mean excludes the first (warm-up) duration, the distribution includes all durations
+    assert printed[2] == " - many 2.5 (ms) [n=5 median=3.00 p90=100.00 max=100.00 total=110.00]"
+
+
+def test_final_summary_median_of_even_count_averages_the_middle_durations() -> None:
+    printed: list[str] = []
+    with patch.object(ScopedTimer, "get_global_print_func", return_value=printed.append):
+        ScopedTimer._final_summary({"even": [1.0, 2.0, 3.0, 4.0]})
+
+    assert printed[1] == " - even 3.0 (ms) [n=4 median=2.50 p90=4.00 max=4.00 total=10.00]"

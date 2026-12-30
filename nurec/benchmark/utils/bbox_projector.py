@@ -86,7 +86,7 @@ class BBoxProjector:
             )
 
             # Get sensor-to-rig transformation (camera mounting position)
-            t_sensor_rig = self.camera_sensor.T_sensor_rig
+            t_sensor_rig = self.camera_sensor.get_T_sensor_rig()
             if t_sensor_rig is None:
                 raise ValueError(
                     f"No sensor-to-rig transform available for sensor {self.camera_sensor.sensor_id}; "

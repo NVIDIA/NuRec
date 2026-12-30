@@ -22,11 +22,23 @@ message OpenIpcSessionRequest {
     // EVENT_ORDERED is supported only by batch_render_camera. Older servers ignore
     // this field; clients must check the accepted mode in the response.
     IpcCompletionMode completion_mode = 4;
+    // Older servers ignore this field; clients must check the accepted policy in the response.
+    IpcFitPolicy fit_policy = 5;
 }
 
 enum IpcCompletionMode {
     COMPLETION_ON_RETURN = 0;
     EVENT_ORDERED = 1;
+}
+
+// How a frame must relate to the session's buffers.
+enum IpcFitPolicy {
+    // The frame size equals the session size.
+    FIT_EXACT = 0;
+    // Any frame whose packed planes fit a buffer. The planes are packed for the frame's
+    // own width and height from offset 0 (plane c at c * width * height), and the reply
+    // reports that size. Bytes past the frame are unspecified.
+    FIT_WITHIN = 1;
 }
 
 message OpenIpcSessionResponse {
@@ -42,6 +54,7 @@ message OpenIpcSessionResponse {
     repeated bytes cuda_ipc_ready_event_handles = 8;
     string linux_boot_id = 9;
     uint32 cuda_runtime_version = 10;
+    IpcFitPolicy fit_policy = 11;
 }
 
 message CloseIpcSessionRequest {

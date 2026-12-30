@@ -20,7 +20,11 @@ from apps.av.aux_gen.ncore_aux_data import (
     _SegmentationHostWorkerConfig,
     _SegmentationHostWorkerReady,
 )
-from apps.av.aux_gen.worker_spawn_test_support import SPAWN_TEST_TIMEOUT_SECONDS, open_payload_in_spawned_process
+from apps.av.aux_gen.worker_spawn_test_support import (
+    SPAWN_TEST_TIMEOUT_SECONDS,
+    check_frame_conditions_in_spawned_service,
+    open_payload_in_spawned_process,
+)
 from nurec.ncore_backends import DatasetRequest, resolve_dataset
 
 
@@ -55,6 +59,7 @@ def _receive_ready_in_spawned_process(config: _SegmentationHostWorkerConfig, upd
 
 
 def main() -> None:
+    check_frame_conditions_in_spawned_service()
     payload = _manifest_payload()
     backend_name, sequence_id = open_payload_in_spawned_process(payload)
     if backend_name != "ncore-v4" or sequence_id != SEQUENCE:

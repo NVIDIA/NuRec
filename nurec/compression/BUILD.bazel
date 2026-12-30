@@ -56,6 +56,7 @@ py_library(
         ":pylib_gaussian_codec",
         "//nurec/artifact:pylib",
         "//nurec/datasets:pylib",
+        "//nurec/utils:pylib_checkpoint_transfer",
         "//nurec/utils:pylib_types",
         "//nurec/utils/io:pylib",
         "//nurec/utils/upgrade:pylib",

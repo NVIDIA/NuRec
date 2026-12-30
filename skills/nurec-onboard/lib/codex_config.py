@@ -45,7 +45,7 @@ def build_overrides(
         input_path: Validated workflow input YAML.
         data_path: Validated raw dataset directory.
         workdir: Validated workflow output directory.
-        requires_docker: Whether the selected manifest requires Docker.
+        requires_docker: Whether the launched target runs Docker commands.
         read_paths: Additional readable Codex runtime paths.
         write_paths: Additional writable cache and scratch paths.
 

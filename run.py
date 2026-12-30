@@ -20,6 +20,26 @@ if _entrypoint_file is not None:
     if _entrypoint_dir not in sys.path:
         sys.path.insert(0, _entrypoint_dir)
 
+
+def _start_mps_if_requested(repo_dir: str) -> None:
+    """Start MPS for `serve-grpc --start-mps` before any import can initialize CUDA.
+
+    Importing the `nurec` package imports torch, so this loads the stdlib-only helper by file path.
+    """
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "_nurec_mps_prelaunch", os.path.join(repo_dir, "nurec", "utils", "mps_prelaunch.py")
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.start_mps_if_requested(sys.argv)
+
+
+if __name__ == "__main__":
+    _start_mps_if_requested(os.path.dirname(os.path.abspath(__file__)))
+
 import pkgutil
 
 import click
@@ -45,6 +65,7 @@ LAZY_COMMANDS: dict[str, str] = {
     "export-depth": "nurec.utils.io.export.depth:export_depth",
     "export-ego-mask": "nurec.utils.io.export.ego_mask:export_ego_mask",
     "export-external-assets": "nurec.utils.io.export.external_assets:export_external_assets",
+    "export-construction-assets": "nurec.utils.io.export.construction_assets:export_construction_assets",
     "export-ncore-tracks": "nurec.utils.io.export.ncore_tracks:export_ncore_tracks",
     "export-mesh": "nurec.utils.io.export.mesh:export_mesh",
     "export-gaussian-plys": "nurec.utils.io.export.gaussian_plys:export_gaussian_plys",
@@ -69,6 +90,7 @@ LAZY_COMMANDS: dict[str, str] = {
     "eval-ground-mesh": "nurec.benchmark.eval_ground_mesh:eval_ground_mesh",
     "export-ncore-benchmark-gt": "nurec.benchmark.gt_from_ncore:export_benchmark_gt_from_ncore",
     "eval-rendering-metrics": "nurec.benchmark.eval_rendering_metrics:eval_rendering_metrics",
+    "eval-detection-consistency": "nurec.benchmark.detection_consistency:eval_detection_consistency",
     "compute-metrics": "nurec.metrics.compute_metrics:compute_metrics",
     "compress-usdz": "nurec.compression.compress_usdz:compress_usdz",
     "decompress-usdz": "nurec.compression.decompress_usdz:decompress_usdz",

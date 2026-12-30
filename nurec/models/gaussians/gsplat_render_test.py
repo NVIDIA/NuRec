@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Test suite for GSplatRenderer using msgpack-based test cases.
@@ -25,19 +25,22 @@ import gzip
 import os
 import pickle
 
-from typing import Any, Callable, Optional, Union
+from contextlib import contextmanager, nullcontext
+from typing import Any, Callable, Optional, Union, cast
 
 import msgpack
 import numpy as np
 import pytest
 import torch
 
+from gsplat.ftheta import _validate_ftheta_parameters
 from omegaconf import OmegaConf
 from PIL import Image
 
 from ncore.data import ConcreteCameraModelParametersUnion
 from nurec.config.model import GSplatRendererConfig
 from nurec.models.base import BaseModel
+from nurec.models.gaussians import renderers_batch, renderers_batch_prepare, renderers_batch_raster
 from nurec.models.gaussians.renderers import GSplatRenderer
 from nurec.utils.batch import FrameMeta, RenderingData
 from nurec.utils.renamed_keys import adopt_renamed_key
@@ -851,3 +854,1199 @@ def test_render_mode_rgb_skips_depth_channel():
     # an independent appended channel) -> confirms the 4->3 change is quality-preserving.
     torch.testing.assert_close(rgbd[..., :3], rgb, rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(alpha_rgbd, alpha_rgb, rtol=1e-4, atol=1e-4)
+
+
+def _make_camera_batch_request(n: int, offset: float, *, parallel: bool) -> dict[str, Any]:
+    """Small independent camera state, including the explicit world rays."""
+    import gsplat
+
+    device = torch.device("cuda")
+    width, height = 64, 48
+    means = torch.randn(1, n, 3, device=device) * 0.6
+    means[..., 2] += 3.0
+    viewmats = torch.eye(4, device=device).reshape(1, 1, 4, 4)
+    viewmats[..., 0, 3] = offset
+    ks = torch.tensor([[50.0, 0.0, width / 2], [0.0, 50.0, height / 2], [0.0, 0.0, 1.0]], device=device).reshape(
+        1, 1, 3, 3
+    )
+    y, x = torch.meshgrid(
+        torch.arange(height, device=device) + 0.5,
+        torch.arange(width, device=device) + 0.5,
+        indexing="ij",
+    )
+    rays = torch.stack(
+        (
+            torch.full_like(x, -offset),
+            torch.zeros_like(x),
+            torch.zeros_like(x),
+            (x - width / 2) / 50,
+            (y - height / 2) / 50,
+            torch.ones_like(x),
+        ),
+        dim=-1,
+    )
+    return dict(
+        means=means,
+        quats=torch.randn(1, n, 4, device=device),
+        scales=torch.rand(1, n, 3, device=device) * 0.12 + 0.05,
+        opacities=torch.rand(1, n, device=device) * 0.8,
+        colors=torch.randn(n, 16, 3, device=device, dtype=torch.float16) * 0.1,
+        viewmats=viewmats,
+        Ks=ks,
+        width=width,
+        height=height,
+        near_plane=0.1,
+        far_plane=100.0,
+        radius_clip=0.0,
+        eps2d=0.09,
+        sh_degree=3,
+        tile_size=8,
+        render_mode="RGB-d",
+        rasterize_mode="classic",
+        camera_model="pinhole",
+        global_z_order=False,
+        ut_params=gsplat.rendering.UnscentedTransformParameters(),
+        rolling_shutter=gsplat.RollingShutterType.GLOBAL,
+        viewmats_rs=None,
+        with_ut=True,
+        with_eval3d=True,
+        return_normals=False,
+        packed=False,
+        sparse_grad=False,
+        absgrad=False,
+        extra_signals=None,
+        extra_signals_sh_degree=None,
+        renderer_config=(gsplat.RendererConfig_ParallelBatch() if parallel else gsplat.RendererConfig_MixedBatch()),
+        masks=None,
+        rays=rays,
+    )
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 0),
+    reason="GSplat requires CUDA CC >= 8.0",
+)
+@pytest.mark.parametrize("parallel", [False, True])
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "sh",
+        "sh_generic",
+        "ftheta_rs",
+        "fourier",
+        "fourier_generic",
+        "fourier_shared",
+        "fourier_shared_generic",
+        "fourier_window",
+        "fourier_window_generic",
+        "direct_extra",
+        "extra_sh",
+    ],
+)
+def test_camera_batch_matches_independent_rasterizations_bitwise(parallel: bool, variant: str, monkeypatch) -> None:
+    """Keep per-pixel draw order, fp16 SH arithmetic and per-camera calibration exact."""
+    import gsplat
+
+    torch.manual_seed(42)
+    with torch.inference_mode():
+        # Different row counts exercise padding and the flattened Gaussian-id remap.
+        requests = [
+            _make_camera_batch_request(120, 0.0, parallel=parallel),
+            _make_camera_batch_request(120 if "shared" in variant else 143, 0.15, parallel=parallel),
+        ]
+        for index, request in enumerate(requests):
+            n = request["means"].shape[-2]
+            if variant in ("sh_generic", "fourier_generic", "fourier_shared_generic", "fourier_window_generic"):
+                request["colors"] = request["colors"][:, :9].contiguous()
+                request["sh_degree"] = 2
+            if variant == "ftheta_rs" or variant.startswith("fourier"):
+                focal = 50.0 + 10.0 * index
+                request["camera_model"] = "ftheta"
+                request["ftheta_coeffs"] = gsplat.rendering.FThetaCameraDistortionParameters(
+                    reference_poly=(
+                        gsplat.rendering.FThetaPolynomialType.ANGLE_TO_PIXELDIST
+                        if index
+                        else gsplat.rendering.FThetaPolynomialType.PIXELDIST_TO_ANGLE
+                    ),
+                    pixeldist_to_angle_poly=(0.0, 1.0 / focal, 0.0, 0.0, 0.0, 0.0),
+                    angle_to_pixeldist_poly=(0.0, focal, 0.0, 0.0, 0.0, 0.0),
+                    max_angle=1.5,
+                    linear_cde=(1.0 + index * 0.05, index * 0.01, index * -0.02),
+                )
+                request["viewmats_rs"] = request["viewmats"].clone()
+                request["viewmats_rs"][..., 0, 3] += 0.03
+                request["rolling_shutter"] = gsplat.RollingShutterType.ROLLING_TOP_TO_BOTTOM
+                request["return_normals"] = True
+                request["masks"] = torch.rand(1, 1, 6, 8, device="cuda") > 0.3
+            if variant.startswith("fourier"):
+                # One scene-row window is shared by every state; rows outside it retain ordinary SH band zero.
+                start, end = (7, 114) if "window" in variant else (0, 120)
+                request["fourier_albedo"] = torch.randn(end - start, 4, 3, device="cuda") * 0.1
+                request["fourier_theta"] = 0.2 + index * 0.4
+                request["fourier_row_range"] = (start, end)
+            elif variant == "direct_extra":
+                request["render_mode"] = "RGB"
+                request["extra_signals"] = torch.rand(1, n, 1, device="cuda")
+            elif variant == "extra_sh":
+                request["render_mode"] = "d"
+                request["sh_degree"] = None
+                request["extra_signals"] = torch.rand(n, 16, 3, device="cuda", dtype=torch.float16)
+                request["extra_signals_sh_degree"] = 3
+
+        shared_rays = shared_albedo = None
+        if "shared" in variant:
+            # Match production: independent cameras reference one ray batch and
+            # one immutable Fourier parameter volume, with distinct phases.
+            shared_rays = torch.stack([request["rays"] for request in requests])
+            shared_albedo = torch.nn.Parameter(requests[0]["fourier_albedo"], requires_grad=True)
+            for index, request in enumerate(requests):
+                request["rays"] = shared_rays[index]
+                request["fourier_albedo"] = shared_albedo.view_as(shared_albedo)
+
+        independent = [gsplat.rasterization(**request) for request in requests]
+        # Verify this is one GPU launch API per preparation stage, not a loop
+        # that happens to return a batched output tensor.
+        import gsplat.cuda._wrapper as gsplat_cuda
+
+        original = gsplat_cuda._make_lazy_cuda_func
+        calls: list[str] = []
+        captured_inputs = {}
+        entered_ranges = []
+        exited_ranges = []
+
+        @contextmanager
+        def nvtx_range(name):
+            """Record range entry/exit to check stage boundaries without a profiler."""
+            entered_ranges.append(name)
+            try:
+                yield
+            finally:
+                exited_ranges.append(name)
+
+        # --nsight must expose GPU stages even when --enable-timing is false.
+        import nurec.models.gaussians.renderers as renderer_module
+
+        monkeypatch.setattr(renderer_module, "ScopedTimer", lambda *_args, **_kwargs: nullcontext())
+        monkeypatch.setattr(torch.cuda.nvtx, "range", nvtx_range)
+
+        def tracked(name):
+            """Wrap the native operation factory so kernel calls and arguments can be inspected."""
+            op = original(name)
+
+            def invoke(*args, **kwargs):
+                """Record native invocation arguments and then delegate to the real operation."""
+                calls.append(name)
+                if name == "projection_ut_3dgs_fused_with_packed_params":
+                    captured_inputs["projection_ftheta"] = kwargs["ftheta_coeffs"]
+                elif name == "spherical_harmonics_with_batched_coeffs_fwd":
+                    # The public GSplat Fourier wrapper forwards positional arguments.
+                    schema = torch.ops.gsplat.spherical_harmonics_with_batched_coeffs_fwd.default._schema
+                    arguments = dict(zip((arg.name for arg in schema.arguments), args, strict=False))
+                    arguments.update(kwargs)
+                    captured_inputs["albedo"] = arguments.get("fourier_albedo")
+                elif name == "rasterize_to_pixels_from_world_3dgs_with_packed_params":
+                    captured_inputs["rays"] = kwargs["rays"]
+                    captured_inputs["raster_ftheta"] = kwargs["ftheta_coeffs"]
+                return op(*args, **kwargs)
+
+            return invoke
+
+        monkeypatch.setattr(gsplat_cuda, "_make_lazy_cuda_func", tracked)
+        renderer = object.__new__(GSplatRenderer)
+        calibration = renderers_batch_prepare._camera_batch_ftheta_coeffs(renderer, requests)
+        if calibration is not None:
+            # Each field preserves request order independently of GSplat's device representation.
+            for name, dtype in (
+                ("reference_poly", torch.int32),
+                ("pixeldist_to_angle_poly", torch.float32),
+                ("angle_to_pixeldist_poly", torch.float32),
+                ("max_angle", torch.float32),
+                ("linear_cde", torch.float32),
+            ):
+                values = [getattr(item["ftheta_coeffs"], name) for item in requests]
+                if name == "reference_poly":
+                    values = [int(value) for value in values]
+                expected_field = torch.tensor(values, dtype=dtype, device="cuda")
+                torch.testing.assert_close(getattr(calibration, name), expected_field, rtol=0, atol=0)
+        phases = (
+            torch.tensor([request["fourier_theta"] for request in requests], device="cuda", dtype=torch.float64)
+            if variant.startswith("fourier")
+            else None
+        )
+        batched = renderers_batch_raster._rasterize_camera_batch(
+            requests, ftheta_coeffs=calibration, fourier_phases=phases
+        )
+        expected_ranges = [
+            f"GSplatRenderer/render_batch/{stage}(cameras=2)"
+            for stage in ("projection", "SH", "intersect_sort", "rasterization")
+        ]
+        assert entered_ranges == exited_ranges == expected_ranges
+        if shared_rays is not None:
+            assert captured_inputs["rays"].data_ptr() == shared_rays.data_ptr()
+            assert captured_inputs["rays"].shape == (2, 1, 48, 64, 6)
+            assert shared_albedo is not None
+            assert captured_inputs["albedo"].data_ptr() == shared_albedo.data_ptr()
+            assert captured_inputs["albedo"].ndim == 3
+        # Projection and rasterization retain the cache's exact owner, including explicit-ray calls.
+        assert captured_inputs["projection_ftheta"] is calibration
+        assert captured_inputs["raster_ftheta"] is calibration
+        assert calls.count("projection_ut_3dgs_fused_with_packed_params") == 1
+        assert calls.count("intersect_tile_with_offsets") == 1
+        assert calls.count("rasterize_to_pixels_from_world_3dgs_with_packed_params") == 1
+        assert (
+            calls.count("assemble_proj_features_unpacked_fwd")
+            + calls.count("spherical_harmonics_with_batched_coeffs_fwd")
+        ) == 1
+        # Check the shared completion path against raw singleton raster outputs.
+        # Clipping/activation must happen once over the batch, not once per view.
+        if variant not in ("direct_extra", "extra_sh"):
+            from nurec.models.gaussians.renderers_batch_types import _PreparedRender
+
+            renderer._clamp_rgb = False
+            output_flags = dict(
+                enable_features=True, enable_distance=True, enable_normals=requests[0]["return_normals"]
+            )
+            prepared = [_PreparedRender(request, output_flags, ([], [], [])) for request in requests]
+            finished = renderers_batch._finish_camera_batch(renderer, prepared, batched)
+            for request, raw, result in zip(requests, independent, finished, strict=True):
+                assert torch.equal(result.rgb, raw[0][0, 0, ..., :3].reshape(-1, 3))
+                assert torch.equal(result.opacity, raw[1][0, 0, ..., 0].reshape(-1))
+                assert torch.equal(result.distance, raw[0][0, 0, ..., 3].reshape(-1))
+                expected_visibility = raw[2]["radii"].amax(dim=-1).reshape(-1) > 0
+                if request.get("masks") is not None:
+                    assert torch.equal(result.frustum_visibility, expected_visibility.float())
+                    expected_visibility &= raw[2]["tiles_per_gauss"].reshape(-1) > 0
+                assert torch.equal(result.visibility, expected_visibility.float())
+        for expected, actual in zip(independent, batched, strict=True):
+            assert torch.equal(expected[0], actual[0])
+            assert torch.equal(expected[1], actual[1])
+            for name in ("radii", "tiles_per_gauss", "render_extra_signals", "normals"):
+                if name in expected[2]:
+                    assert torch.equal(expected[2][name], actual[2][name]), name
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Batch calibration requires CUDA")
+def test_ftheta_batch_parameters_validate_storage_and_preserve_scalar_serialization() -> None:
+    """Reject malformed calibration fields while retaining scalar pickle compatibility."""
+    import gsplat.cuda._wrapper as gsplat_cuda
+
+    scalar = gsplat_cuda.FThetaCameraDistortionParameters(max_angle=1.25)
+    assert pickle.loads(pickle.dumps(scalar)).max_angle == scalar.max_angle
+    requests = [_make_camera_batch_request(20, 0.0, parallel=False) for _ in range(2)]
+    for request in requests:
+        request["camera_model"] = "ftheta"
+        request["ftheta_coeffs"] = scalar
+    valid = gsplat_cuda._make_lazy_cuda_cls("FThetaCameraDistortionBatchedParams")
+    for invalid in (
+        torch.zeros(2, 6),
+        torch.zeros(2, 6, device="cuda", dtype=torch.float64),
+        torch.zeros(6, 2, device="cuda").T,
+        torch.zeros(2, 5, device="cuda"),
+    ):
+        with pytest.raises((RuntimeError, ValueError)):
+            native = valid(
+                torch.zeros(2, device="cuda", dtype=torch.int32),
+                invalid,
+                torch.zeros(2, 6, device="cuda"),
+                torch.ones(2, device="cuda"),
+                torch.zeros(2, 3, device="cuda"),
+            )
+            renderers_batch_raster._prepare_camera_batch(requests, ftheta_coeffs=native)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Batch calibration requires CUDA")
+def test_ftheta_batch_projection_rejects_mismatched_image_count() -> None:
+    """Reject calibration whose view count differs from the projected images."""
+    import gsplat
+
+    with torch.inference_mode():
+        requests = [_make_camera_batch_request(20, 0.0, parallel=False) for _ in range(2)]
+        for request in requests:
+            request["camera_model"] = "ftheta"
+            request["ftheta_coeffs"] = gsplat.rendering.FThetaCameraDistortionParameters()
+        with pytest.raises(RuntimeError, match="(views|rows|images|view count)"):
+            renderers_batch_raster._prepare_camera_batch(
+                requests,
+                ftheta_coeffs=gsplat.prepare_ftheta_parameters([requests[0]["ftheta_coeffs"]], device="cuda"),
+            )
+
+
+@pytest.mark.parametrize("failure_stage", ["prepare", "raster"])
+def test_camera_batch_restores_fold_after_preparation_or_raster_failure(monkeypatch, failure_stage) -> None:
+    """Explicit prepared requests retain per-item folds and restore renderer state on failure."""
+    import gsplat
+
+    from nurec.models.gaussians.renderers_batch_types import _PreparedRender
+
+    renderer = object.__new__(GSplatRenderer)
+    previous_fold = {"old": True}
+    renderer._fourier_fold_ref = previous_fold
+    observed_folds = []
+
+    def prepare(*args, **kwargs):
+        """Prepare the configured fake render inputs while recording state for later assertions."""
+        observed_folds.append(renderer._fourier_fold_ref)
+        if failure_stage == "prepare" and len(observed_folds) == 2:
+            raise RuntimeError("synthetic rasterization failure")
+        return _PreparedRender({"camera": len(observed_folds)}, {}, ([], [], []))
+
+    def fail(_requests, **_kwargs):
+        """Inject the failure used to verify cleanup and state restoration."""
+        raise RuntimeError("synthetic rasterization failure")
+
+    monkeypatch.setattr(renderers_batch_prepare, "_prepare_camera_render", prepare)
+    monkeypatch.setattr(renderers_batch_prepare, "_can_batch_view", lambda *_args: True)
+    monkeypatch.setattr(renderers_batch_prepare, "_build_camera_batch_viewmats", lambda _data: [None, None])
+    monkeypatch.setattr(renderers_batch, "_camera_batch_key", lambda _request: (("compatible",), None))
+    monkeypatch.setattr(renderers_batch_raster, "_rasterize_camera_batch", fail)
+    monkeypatch.setattr(gsplat, "rasterization", lambda **_kwargs: pytest.fail("Expected one batched rasterization"))
+    folds = [{"time": 1}, {"time": 2}]
+    with pytest.raises(RuntimeError, match="synthetic rasterization failure"):
+        renderer.render_batch([None, None], [{}, {}], 3, ([], [], []), [[], []], fourier_folds=folds)
+    assert observed_folds == folds
+    assert renderer._fourier_fold_ref is previous_fold
+    assert renderer.last_camera_batch_sizes == ([2] if failure_stage == "raster" else [])
+
+
+def test_camera_batch_calibration_cache_tracks_order_values_and_stream():
+    """Invalidate fixed-calibration cache entries when view order, coefficients or CUDA stream change."""
+    import gsplat
+
+    with torch.inference_mode():
+        renderer = object.__new__(GSplatRenderer)
+        requests = [_make_camera_batch_request(8, 0.0, parallel=True) for _ in range(2)]
+        for index, request in enumerate(requests):
+            request["camera_model"] = "ftheta"
+            request["ftheta_coeffs"] = gsplat.rendering.FThetaCameraDistortionParameters(max_angle=1.5 + index * 0.1)
+        first = renderers_batch_prepare._camera_batch_ftheta_coeffs(renderer, requests)
+        fields = ("reference_poly", "pixeldist_to_angle_poly", "angle_to_pixeldist_poly", "max_angle", "linear_cde")
+        repeated = renderers_batch_prepare._camera_batch_ftheta_coeffs(renderer, requests)
+        for name in fields:
+            torch.testing.assert_close(getattr(repeated, name), getattr(first, name), rtol=0, atol=0)
+        reordered = renderers_batch_prepare._camera_batch_ftheta_coeffs(renderer, requests[::-1])
+        for name in fields:
+            torch.testing.assert_close(getattr(reordered, name), getattr(first, name).flip(0), rtol=0, atol=0)
+        retained = {name: getattr(reordered, name).clone() for name in fields}
+        requests[0]["ftheta_coeffs"].max_angle = 1.8
+        changed = renderers_batch_prepare._camera_batch_ftheta_coeffs(renderer, requests[::-1])
+        assert changed is not reordered
+        for name in fields:
+            torch.testing.assert_close(getattr(reordered, name), retained[name], rtol=0, atol=0)
+        assert changed.max_angle.tolist() != reordered.max_angle.tolist()
+        stream = torch.cuda.Stream()
+        with torch.cuda.stream(stream):
+            other = renderers_batch_prepare._camera_batch_ftheta_coeffs(renderer, requests[::-1])
+        torch.cuda.current_stream().wait_stream(stream)
+        assert other is not changed
+        for name in fields:
+            torch.testing.assert_close(getattr(other, name), getattr(changed, name), rtol=0, atol=0)
+
+
+def test_camera_batch_keeps_rendered_outputs_after_reusing_geometry():
+    """Input scratch buffers may be overwritten; previously returned images may not."""
+    with torch.inference_mode():
+        requests = [_make_camera_batch_request(24, offset, parallel=True) for offset in (0.0, 0.2)]
+        first = renderers_batch_raster._rasterize_camera_batch(requests)
+        saved = [(colors.clone(), alpha.clone()) for colors, alpha, _ in first]
+        for request in requests:
+            request["means"].add_(0.7)
+            request["colors"].add_(0.1)
+        second = renderers_batch_raster._rasterize_camera_batch(requests)
+        assert any(not torch.equal(before[0], after[0]) for before, after in zip(first, second, strict=True))
+        for previous, snapshot in zip(first, saved, strict=True):
+            torch.testing.assert_close(previous[0], snapshot[0], rtol=0, atol=0)
+            torch.testing.assert_close(previous[1], snapshot[1], rtol=0, atol=0)
+
+
+def _make_windshield_batch_coeffs(*, backward: bool = False):
+    """Create nonidentity windshield coefficients that exercise distortion-aware projection."""
+    import gsplat
+
+    params = gsplat.rendering.BivariateWindshieldModelParameters()
+    params.reference_poly = (
+        gsplat.rendering.ExternalDistortionReferencePolynomial.BACKWARD
+        if backward
+        else gsplat.rendering.ExternalDistortionReferencePolynomial.FORWARD
+    )
+    # Nonidentity optics exercise distortion-aware projection, not just routing.
+    params.horizontal_poly = torch.tensor([0.002, 1.001, 0.0007], dtype=torch.float32)
+    params.vertical_poly = torch.tensor([-0.001, 0.0008, 1.002], dtype=torch.float32)
+    params.horizontal_poly_inverse = torch.tensor([-0.002, 0.999, -0.0007], dtype=torch.float32)
+    params.vertical_poly_inverse = torch.tensor([0.001, -0.0008, 0.998], dtype=torch.float32)
+    return params
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["horizontal_poly", "vertical_poly", "horizontal_poly_inverse", "vertical_poly_inverse", "reference_poly"],
+)
+def test_windshield_batch_key_keeps_distinct_calibrations_separate(field: str):
+    """Verify batch compatibility and per-view results through the extracted implementation."""
+    with torch.inference_mode():
+        first = _make_camera_batch_request(8, 0.0, parallel=True)
+        second = _make_camera_batch_request(8, 0.1, parallel=True)
+        first["external_distortion_coeffs"] = _make_windshield_batch_coeffs()
+        second["external_distortion_coeffs"] = _make_windshield_batch_coeffs()
+        first_key, first_reason = renderers_batch._camera_batch_key(first)
+        second_key, second_reason = renderers_batch._camera_batch_key(second)
+        assert first_reason is second_reason is None
+        assert first_key == second_key  # Equal values, independently allocated objects.
+        if field == "reference_poly":
+            second["external_distortion_coeffs"] = _make_windshield_batch_coeffs(backward=True)
+        else:
+            polynomial = getattr(second["external_distortion_coeffs"], field).clone()
+            polynomial[0] += 0.001
+            setattr(second["external_distortion_coeffs"], field, polynomial)
+        assert renderers_batch._camera_batch_key(second)[0] != first_key
+        second["external_distortion_coeffs"] = None
+        assert renderers_batch._camera_batch_key(second)[0] != first_key
+
+
+def test_windshield_batch_key_falls_back_without_host_calibration():
+    """Verify batch compatibility and per-view results through the extracted implementation."""
+    from types import SimpleNamespace
+
+    with torch.inference_mode():
+        request = _make_camera_batch_request(8, 0.0, parallel=True)
+        request["external_distortion_coeffs"] = SimpleNamespace()
+        assert renderers_batch._camera_batch_key(request)[1] is not None
+        params = _make_windshield_batch_coeffs()
+        request["external_distortion_coeffs"] = SimpleNamespace(
+            reference_poly=params.reference_poly,
+            horizontal_poly=params.horizontal_poly.cuda(),
+            vertical_poly=params.vertical_poly,
+            horizontal_poly_inverse=params.horizontal_poly_inverse,
+            vertical_poly_inverse=params.vertical_poly_inverse,
+        )
+        assert renderers_batch._camera_batch_key(request)[1] == "windshield batching requires host calibration vectors"
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+@pytest.mark.parametrize("backward", [False, True])
+@pytest.mark.parametrize("frame_count", [6, 10])
+def test_windshield_frames_match_scalar_rasterizations_bitwise(
+    parallel: bool, backward: bool, frame_count: int, monkeypatch
+):
+    """Compare six- and ten-frame rolling-shutter batches with bitwise-identical scalar rasterizations."""
+    import gsplat
+    import gsplat.cuda._wrapper as gsplat_cuda
+
+    torch.manual_seed(71)
+    with torch.inference_mode():
+        requests = [
+            _make_camera_batch_request(120 + 3 * frame, 0.04 * frame, parallel=parallel) for frame in range(frame_count)
+        ]
+        for request in requests:
+            request["camera_model"] = "ftheta"
+            request["ftheta_coeffs"] = gsplat.rendering.FThetaCameraDistortionParameters(
+                reference_poly=gsplat.rendering.FThetaPolynomialType.PIXELDIST_TO_ANGLE,
+                pixeldist_to_angle_poly=(0.0, 0.02, 0.0, 0.0, 0.0, 0.0),
+                angle_to_pixeldist_poly=(0.0, 50.0, 0.0, 0.0, 0.0, 0.0),
+                max_angle=1.5,
+                linear_cde=(1.0, 0.0, 0.0),
+            )
+            request["external_distortion_coeffs"] = _make_windshield_batch_coeffs(backward=backward)
+            request["viewmats_rs"] = request["viewmats"].clone()
+            request["viewmats_rs"][..., 0, 3] += 0.03
+            request["rolling_shutter"] = gsplat.RollingShutterType.ROLLING_TOP_TO_BOTTOM
+            request["return_normals"] = True
+        keys = [renderers_batch._camera_batch_key(request) for request in requests]
+        assert all(reason is None and key == keys[0][0] for key, reason in keys)
+        independent = [gsplat.rasterization(**request) for request in requests]
+        assert all(output[1].count_nonzero() > 0 for output in independent)
+        original = gsplat_cuda._make_lazy_cuda_func
+        calls = []
+
+        def tracked(name):
+            """Wrap the native operation factory so kernel calls and arguments can be inspected."""
+            op = original(name)
+
+            def invoke(*args, **kwargs):
+                """Record native invocation arguments and then delegate to the real operation."""
+                calls.append(name)
+                return op(*args, **kwargs)
+
+            return invoke
+
+        monkeypatch.setattr(gsplat_cuda, "_make_lazy_cuda_func", tracked)
+        batched = renderers_batch_raster._rasterize_camera_batch(requests)
+        assert calls.count("projection_ut_3dgs_fused_with_packed_params") == 1
+        assert calls.count("rasterize_to_pixels_from_world_3dgs_with_packed_params") == 1
+        assert len(batched) == frame_count
+        for expected, actual in zip(independent, batched, strict=True):
+            assert torch.equal(expected[0], actual[0])
+            assert torch.equal(expected[1], actual[1])
+            for name in ("radii", "tiles_per_gauss", "normals"):
+                assert torch.equal(expected[2][name], actual[2][name]), name
+
+
+def _make_independent_batch_renderer(variant: str, parallel: bool, use_rays: bool = True) -> GSplatRenderer:
+    """Create a real renderer with explicit output gates and a minimal serialized model config."""
+    from types import SimpleNamespace
+
+    has_extra = variant in ("extra", "extra_sh", "fallback_channels")
+    has_rgb = variant not in ("extra", "extra_sh", "depth_only")
+    particle = dict(
+        camera_extra_signal_dim=3 if has_extra else 0, camera_extra_signal_sph_degree=3 if variant == "extra_sh" else 0
+    )
+    model = SimpleNamespace(
+        serialize_to_json_dict=lambda **_kwargs: {
+            "nurec_data": {"config": {"saturate_radiance": True, "particle": particle}}
+        }
+    )
+    config = GSplatRendererConfig.model_validate(
+        dict(
+            name="3dgut-gsplat",
+            use_rays=use_rays,
+            packed=False,
+            sparse_grad=False,
+            absgrad=False,
+            renderer_config="parallel_batch" if parallel else "mixed_batch",
+            outputs=dict(
+                camera=dict(
+                    enable_features=has_rgb,
+                    enable_distance=variant != "rgb_only",
+                    enable_normals=True,
+                    enable_extended_features=False,
+                    enable_sensor_features=has_extra,
+                )
+            ),
+            active_tile_mask=dict(enabled=variant == "masked"),
+            tiling=dict(strategy="custom", camera=dict(tile_width=8, tile_height=8)),
+        )
+    )
+    # This test double supplies the serialized configuration consumed by renderer initialization.
+    return GSplatRenderer(config, cast(BaseModel, model))
+
+
+def _independent_camera_calibration(index: int, variant: str):
+    """Build per-view pinhole/FTheta calibration, optionally including a shared windshield model."""
+    from ncore.data import (
+        BivariateWindshieldModelParameters,
+        FThetaCameraModelParameters,
+        OpenCVFisheyeCameraModelParameters,
+        OpenCVPinholeCameraModelParameters,
+        ReferencePolynomial,
+        ShutterType,
+    )
+
+    resolution = np.array([64, 48], dtype=np.uint64)
+    principal_point = np.array([32.0 + index * 0.1, 24.0], dtype=np.float32)
+    shutter_type = (
+        ShutterType.ROLLING_TOP_TO_BOTTOM if variant in ("rolling", "ftheta", "windshield") else ShutterType.GLOBAL
+    )
+    if variant == "distorted_fisheye":
+        return OpenCVFisheyeCameraModelParameters(
+            resolution=resolution,
+            principal_point=principal_point,
+            shutter_type=shutter_type,
+            focal_length=np.array([50.0, 50.0], dtype=np.float32),
+            radial_coeffs=np.array([0.1 + index * 0.01, -0.02, 0.003, -0.0004], dtype=np.float32),
+            max_angle=1.5,
+        )
+    if variant not in ("ftheta", "windshield"):
+        distorted = variant == "distorted_pinhole"
+        return OpenCVPinholeCameraModelParameters(
+            resolution=resolution,
+            principal_point=principal_point,
+            shutter_type=shutter_type,
+            focal_length=np.array([50.0, 50.0], dtype=np.float32),
+            radial_coeffs=np.array(
+                [0.1 + index * 0.01, -0.02, 0.003, 0.0, 0.0, 0.0] if distorted else [0.0] * 6, dtype=np.float32
+            ),
+            tangential_coeffs=np.array([0.005, -0.003] if distorted else [0.0, 0.0], dtype=np.float32),
+            thin_prism_coeffs=np.zeros(4, dtype=np.float32),
+        )
+    focal = 50.0 + index * 5.0
+    camera = FThetaCameraModelParameters(
+        resolution=resolution,
+        principal_point=principal_point,
+        shutter_type=shutter_type,
+        reference_poly=FThetaCameraModelParameters.PolynomialType.PIXELDIST_TO_ANGLE,
+        pixeldist_to_angle_poly=np.array([0, 1 / focal, 0, 0, 0, 0], dtype=np.float32),
+        angle_to_pixeldist_poly=np.array([0, focal, 0, 0, 0, 0], dtype=np.float32),
+        linear_cde=np.array([1.0, 0.0, 0.0], dtype=np.float32),
+        max_angle=1.5,
+    )
+    if variant == "windshield":
+        camera.external_distortion_parameters = BivariateWindshieldModelParameters(
+            reference_poly=ReferencePolynomial.FORWARD,
+            horizontal_poly=np.array([0.002, 1.001, 0.0007], dtype=np.float32),
+            vertical_poly=np.array([-0.001, 0.0008, 1.002], dtype=np.float32),
+            horizontal_poly_inverse=np.array([-0.002, 0.999, -0.0007], dtype=np.float32),
+            vertical_poly_inverse=np.array([0.001, -0.0008, 0.998], dtype=np.float32),
+        )
+    return camera
+
+
+def _independent_camera_view(index: int, variant: str):
+    """Create one real ray bundle and collected Gaussian state with distinct pose/time/frame identity."""
+    from nurec.libs.vren.interface import generate_world_rays_shutter_pose_batch
+
+    parameters = _independent_camera_calibration(index, variant)
+    start = torch.tensor([-index * 0.15, 0, 0, 0, 0, 0, 1], device="cuda", dtype=torch.float32)
+    end = start.clone()
+    if variant in ("rolling", "ftheta", "windshield"):
+        end[0] += 0.03
+    poses = torch.stack((start, end)).unsqueeze(0)
+    timestamps = torch.tensor([[1_000_000 + index * 111, 1_010_000 + index * 87]], device="cuda", dtype=torch.int64)
+    rays, times = generate_world_rays_shutter_pose_batch([parameters], poses, timestamps)
+    data = RenderingData(
+        rays=rays.reshape(1, 48, 64, 6),
+        sensor_model_parameters=[parameters],
+        poses_tquat_startend=poses,
+        timestamps_startend_us=timestamps,
+        timestamps_startend_us_cpu=timestamps.cpu(),
+        rays_timestamps_us=times.reshape(1, 48, 64, 1),
+    )
+    if variant == "masked":
+        # Nontrivial masks exercise output visibility narrowing as well as actual raster suppression.
+        data.active_tile_mask = (torch.arange(48, device="cuda").reshape(1, 6, 8) + index) % 3 != 0
+    request = _make_camera_batch_request(120 + index * 7, 0.0, parallel=True)
+    n = request["means"].shape[-2]
+    features = request["colors"].reshape(n, -1)
+    if variant in ("extra", "extra_sh", "depth_only"):
+        features = request["colors"][:, 0, :].float()
+    extra_width = 48 if variant == "extra_sh" else (3 if variant in ("extra", "fallback_channels") else 0)
+    gaussians = dict(
+        positions=request["means"][0],
+        rotations=request["quats"][0],
+        scales=request["scales"][0],
+        densities=request["opacities"][0],
+        features=features,
+        extra_signal=torch.empty(n, 0, device="cuda"),
+        camera_extra_signal=torch.randn(n, extra_width, device="cuda"),
+        lidar_extra_signal=torch.empty(n, 0, device="cuda"),
+    )
+    return data, gaussians
+
+
+def _independent_fourier_snapshots(gaussians):
+    """Give each view its own phase and Fourier volume, including different Gaussian row counts."""
+    snapshots = []
+    for index, parameters in enumerate(gaussians):
+        count = parameters["positions"].shape[0]
+        snapshots.append(
+            dict(
+                albedo=torch.randn(count, 4, 3, device="cuda") * 0.1,
+                start=0,
+                size=count,
+                frame_timestamp_us=200 + index * 400,
+                timestamps_us_min=0,
+                timestamps_us_max=1000,
+                remap_min=0.0,
+                remap_max=1.0,
+            )
+        )
+    return snapshots
+
+
+def _assert_independent_renderer_outputs_equal(actual, expected):
+    """Require bitwise equality for all image channels, visibility and activated extra signals."""
+    for name in ("rgb", "opacity", "distance", "normal", "visibility", "frustum_visibility"):
+        left, right = getattr(actual, name), getattr(expected, name)
+        assert (left is None) == (right is None), name
+        if right is not None:
+            assert torch.equal(left, right), name
+    assert (actual.extra_ray_signals is None) == (expected.extra_ray_signals is None)
+    if expected.extra_ray_signals is not None:
+        for left, right in zip(actual.extra_ray_signals.to_tuple(), expected.extra_ray_signals.to_tuple(), strict=True):
+            assert (left is None) == (right is None)
+            if right is not None:
+                assert torch.equal(left, right)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 0),
+    reason="GSplat requires CUDA CC >= 8.0",
+)
+@pytest.mark.parametrize("parallel", [False, True])
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "global",
+        "rolling",
+        "distorted_pinhole",
+        "distorted_fisheye",
+        "ftheta",
+        "windshield",
+        "masked",
+        "fourier",
+        "extra",
+        "extra_sh",
+        "rgb_only",
+        "depth_only",
+        "fallback_channels",
+        "mixed_windshield",
+        "mixed_fourier",
+    ],
+)
+@pytest.mark.parametrize("count", [1, 2])
+@pytest.mark.parametrize("use_rays", [True, False])
+@pytest.mark.parametrize("distance_mode", ["accumulated", "expected"])
+def test_camera_batch_matches_unchanged_renderer_bitwise(
+    variant, parallel, count, use_rays, distance_mode, monkeypatch
+):
+    """Compare the complete public batch API with independent calls to the scalar renderer."""
+    torch.manual_seed(173)
+    with torch.inference_mode():
+        renderer = _make_independent_batch_renderer(variant, parallel, use_rays)
+        renderer.config.distance_mode_camera = distance_mode
+        assert renderer.use_rays is use_rays
+        # A third windshield view must render separately while the first two FTheta views share one launch.
+        view_variants = (
+            (["ftheta", "ftheta", "windshield"] if count == 2 else ["ftheta"])
+            if variant.startswith("mixed")
+            else [variant] * count
+        )
+        views = [_independent_camera_view(index, kind) for index, kind in enumerate(view_variants)]
+        data, gaussians = map(list, zip(*views, strict=True))
+        metadata = [
+            [FrameMeta(unique_sensor_idx=index, unique_frame_idx=index + 11, training_frame_idx=index)]
+            for index in range(len(views))
+        ]
+        folds = _independent_fourier_snapshots(gaussians) if variant in ("fourier", "mixed_fourier") else None
+        signals = (
+            (["velocity"], [3], [torch.sigmoid])
+            if variant in ("extra", "extra_sh", "fallback_channels")
+            else ([], [], [])
+        )
+        expected = []
+        for index in range(len(views)):
+            renderer._fourier_fold_ref = folds[index] if folds is not None else None
+            expected.append(renderer.render(data[index], gaussians[index], 3, signals, frame_meta=metadata[index]))
+        retained_fold = renderer._fourier_fold_ref
+        original_render = renderer.render
+        scalar_calls = []
+
+        def scalar(*args, **kwargs):
+            """Track actual fallback calls while executing the scalar renderer."""
+            scalar_calls.append(args[0])
+            return original_render(*args, **kwargs)
+
+        monkeypatch.setattr(renderer, "render", scalar)
+        actual = renderer.render_batch(data, gaussians, 3, signals, metadata, fourier_folds=folds)
+        assert renderer._fourier_fold_ref is retained_fold
+        expected_groups = (
+            [2, 1]
+            if variant.startswith("mixed") and count == 2
+            else ([1] * count if variant == "fallback_channels" else [len(views)])
+        )
+        assert renderer.last_camera_batch_sizes == expected_groups
+        assert len(scalar_calls) == (count if variant == "fallback_channels" else 0)
+        assert all(result.opacity.count_nonzero() > 0 for result in expected)
+        for result, reference in zip(actual, expected, strict=True):
+            _assert_independent_renderer_outputs_equal(result, reference)
+
+
+@pytest.mark.parametrize("count", [1, 2])
+@pytest.mark.parametrize("fails", [False, True])
+def test_original_renderer_fallback_retains_view_and_fourier_identity(count, fails):
+    """Singleton/unsupported requests use scalar rendering and restore the saved Fourier state on failure."""
+    from types import SimpleNamespace
+
+    data, gaussians, metadata = [object() for _ in range(count)], [{} for _ in range(count)], [[] for _ in range(count)]
+    previous = {"retained": True}
+    folds = [{"view": index} for index in range(count)]
+    calls = []
+    renderer = SimpleNamespace(_use_3dgut=False, use_rays=True, _fourier_fold_ref=previous)
+
+    def scalar(view, parameters, degree, signals, *, frame_meta):
+        """Observe original scalar inputs and fail optionally without requiring GPU rendering."""
+        index = len(calls)
+        assert view is data[index] and parameters is gaussians[index] and frame_meta is metadata[index]
+        assert renderer._fourier_fold_ref is folds[index]
+        calls.append(index)
+        if fails:
+            raise RuntimeError("scalar render failure")
+        return view
+
+    renderer.render = scalar
+    with torch.no_grad():
+        if fails:
+            with pytest.raises(RuntimeError, match="scalar render failure"):
+                renderers_batch.render_batch(renderer, data, gaussians, 3, ([], [], []), metadata, folds)
+        else:
+            assert renderers_batch.render_batch(renderer, data, gaussians, 3, ([], [], []), metadata, folds) == data
+            assert renderer.last_camera_batch_sizes == [1] * count
+    assert renderer._fourier_fold_ref is previous
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_ftheta_prepared_snapshot_preserves_scalar_api(device):
+    """Round-trip scalar calibration and retain ordered snapshots after source edits/deletion."""
+    import gsplat
+
+    first = gsplat.rendering.FThetaCameraDistortionParameters(max_angle=1.5)
+    second = gsplat.rendering.FThetaCameraDistortionParameters(max_angle=2.0)
+    prepared = gsplat.prepare_ftheta_parameters([first, second, first], device=device)
+    native = prepared
+    assert native.reference_poly.shape == (3,) and native.reference_poly.dtype == torch.int32
+    assert native.pixeldist_to_angle_poly.shape == (3, 6)
+    assert native.max_angle.dtype == torch.float32
+    assert native.max_angle.tolist() == [1.5, 2.0, 1.5]
+    first.max_angle = 1.0
+    restored = pickle.loads(pickle.dumps(first))
+    assert restored.max_angle == 1.0
+    del first, second
+    assert prepared.max_angle.data_ptr() == native.max_angle.data_ptr()
+    assert native.max_angle.tolist() == [1.5, 2.0, 1.5]
+    viewmats = torch.eye(4, device=device).repeat(3, 1, 1)
+    _validate_ftheta_parameters(prepared, device=prepared.device, camera_model="ftheta", viewmats=viewmats)
+    with pytest.raises(ValueError, match="view count"):
+        _validate_ftheta_parameters(prepared, device=prepared.device, camera_model="ftheta", viewmats=viewmats[:2])
+    with pytest.raises(ValueError, match="device"):
+        _validate_ftheta_parameters(prepared, device=torch.device("meta"), camera_model="ftheta", viewmats=viewmats)
+    with pytest.raises(ValueError, match="at least one"):
+        gsplat.prepare_ftheta_parameters([], device=device)
+
+
+def test_ftheta_prepared_renderer_cache_separates_cuda_streams():
+    """Reuse registered calibration tables within each CUDA stream and retain both entries."""
+    import gsplat
+
+    with torch.inference_mode():
+        renderer = object.__new__(GSplatRenderer)
+        requests = [_make_camera_batch_request(8, 0.0, parallel=True) for _ in range(2)]
+        renderer._prepared_ftheta_adapters = {}
+        for index, request in enumerate(requests):
+            request["camera_model"] = "ftheta"
+            request["ftheta_coeffs"] = gsplat.rendering.FThetaCameraDistortionParameters(max_angle=1.5 + index * 0.5)
+            calibration = object()
+            renderer._prepared_ftheta_adapters[(id(calibration), request["means"].device)] = (
+                calibration,
+                {"ftheta_coeffs": request["ftheta_coeffs"]},
+            )
+
+        first = renderers_batch_prepare._camera_batch_ftheta_coeffs(renderer, requests)
+        assert renderers_batch_prepare._camera_batch_ftheta_coeffs(renderer, requests) is first
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            other = renderers_batch_prepare._camera_batch_ftheta_coeffs(renderer, requests)
+            assert renderers_batch_prepare._camera_batch_ftheta_coeffs(renderer, requests) is other
+        torch.cuda.current_stream().wait_stream(stream)
+
+        assert other is not first
+        assert renderers_batch_prepare._camera_batch_ftheta_coeffs(renderer, requests) is first
+        fields = ("reference_poly", "pixeldist_to_angle_poly", "angle_to_pixeldist_poly", "max_angle", "linear_cde")
+        for name in fields:
+            torch.testing.assert_close(getattr(other, name), getattr(first, name), rtol=0, atol=0)
+        assert first.max_angle.tolist() == [1.5, 2.0]
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+def test_public_rasterization_accepts_prepared_ftheta(parallel):
+    """The public calibration argument selects scalar or prepared projection with identical pixels."""
+    import gsplat
+
+    with torch.inference_mode():
+        request = _make_camera_batch_request(120, 0.0, parallel=parallel)
+        request["camera_model"] = "ftheta"
+        parameters = gsplat.rendering.FThetaCameraDistortionParameters(
+            pixeldist_to_angle_poly=(0.0, 0.02, 0.0, 0.0, 0.0, 0.0),
+            angle_to_pixeldist_poly=(0.0, 50.0, 0.0, 0.0, 0.0, 0.0),
+            max_angle=1.5,
+            linear_cde=(1.0, 0.0, 0.0),
+        )
+        scalar = gsplat.rasterization(**request, ftheta_coeffs=parameters)
+        prepared = gsplat.prepare_ftheta_parameters([parameters], device="cuda")
+        pointer = prepared.max_angle.data_ptr()
+        for _ in range(2):
+            actual = gsplat.rasterization(**request, ftheta_coeffs=prepared)
+            assert torch.equal(actual[0], scalar[0])
+            assert torch.equal(actual[1], scalar[1])
+            assert prepared.max_angle.data_ptr() == pointer
+        request["rays"] = None
+        scalar = gsplat.rasterization(**request, ftheta_coeffs=parameters)
+        actual = gsplat.rasterization(**request, ftheta_coeffs=prepared)
+        assert torch.equal(actual[0], scalar[0])
+        assert torch.equal(actual[1], scalar[1])
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+def test_public_prepared_ftheta_preserves_per_view_calibration(parallel):
+    """Two distinct lens calibrations must match their scalar renders in the original view order."""
+    import gsplat
+
+    torch.manual_seed(91)
+    with torch.inference_mode():
+        request = _make_camera_batch_request(120, 0.0, parallel=parallel)
+        request["camera_model"] = "ftheta"
+        parameters = [
+            gsplat.rendering.FThetaCameraDistortionParameters(
+                pixeldist_to_angle_poly=(0.0, 1.0 / focal, 0.0, 0.0, 0.0, 0.0),
+                angle_to_pixeldist_poly=(0.0, focal, 0.0, 0.0, 0.0, 0.0),
+                max_angle=1.5,
+                linear_cde=(1.0, 0.0, 0.0),
+            )
+            for focal in (45.0, 60.0)
+        ]
+        expected = [gsplat.rasterization(**request, ftheta_coeffs=p) for p in parameters]
+        request["viewmats"] = request["viewmats"].repeat(1, 2, 1, 1)
+        request["Ks"] = request["Ks"].repeat(1, 2, 1, 1)
+        request["rays"] = request["rays"].reshape(1, 1, request["height"], request["width"], 6).repeat(1, 2, 1, 1, 1)
+        prepared = gsplat.prepare_ftheta_parameters(parameters, device="cuda")
+        actual = gsplat.rasterization(**request, ftheta_coeffs=prepared)
+        for camera, reference in enumerate(expected):
+            assert torch.equal(actual[0][:, camera : camera + 1], reference[0])
+            assert torch.equal(actual[1][:, camera : camera + 1], reference[1])
+
+
+def test_ftheta_prepared_renderer_cache_reuses_alternating_groups():
+    """Retain multiple immutable calibration arrangements without packing again when groups alternate."""
+    import gsplat
+
+    renderer = object.__new__(GSplatRenderer)
+    requests = [_make_camera_batch_request(8, 0.0, parallel=True) for _ in range(2)]
+    renderer._prepared_ftheta_adapters = {}
+    for index, request in enumerate(requests):
+        request["camera_model"] = "ftheta"
+        request["ftheta_coeffs"] = gsplat.rendering.FThetaCameraDistortionParameters(max_angle=1.5 + index)
+        calibration = object()
+        renderer._prepared_ftheta_adapters[(id(calibration), request["means"].device)] = (
+            calibration,
+            {"ftheta_coeffs": request["ftheta_coeffs"]},
+        )
+    forward = renderers_batch_prepare._camera_batch_ftheta_coeffs(renderer, requests)
+    reverse = renderers_batch_prepare._camera_batch_ftheta_coeffs(renderer, requests[::-1])
+    assert renderers_batch_prepare._camera_batch_ftheta_coeffs(renderer, requests) is forward
+    assert renderers_batch_prepare._camera_batch_ftheta_coeffs(renderer, requests[::-1]) is reverse
+    assert torch.equal(forward.max_angle.flip(0), reverse.max_angle)
+
+
+@pytest.mark.parametrize("destination", ["meta", "cuda"])
+@pytest.mark.parametrize("prewarm_destination", [False, True])
+@torch.no_grad()
+def test_prepared_ftheta_adapters_follow_render_device(destination, prewarm_destination, monkeypatch):
+    """Reusing or repreparing the same camera on another device must never return old-device intrinsics."""
+    from types import SimpleNamespace
+
+    from nurec.models.gaussians.renderers import SensorModelParametersAdapter
+
+    renderer = _make_independent_batch_renderer("ftheta", parallel=True, use_rays=False)
+    calibration = _independent_camera_calibration(0, "ftheta")
+    cameras = [SimpleNamespace(intrinsics=calibration)]
+    cpu = torch.device("cpu")
+    device = torch.device("cuda", torch.cuda.current_device()) if destination == "cuda" else torch.device("meta")
+    factory = SensorModelParametersAdapter.factory
+    factory_devices = []
+
+    def make_adapter(parameters, target, pool, *, cache_intrinsics=True):
+        """Prepared and transient batch intrinsics must both stay outside the session-constant pool."""
+        assert not cache_intrinsics
+        factory_devices.append(torch.device(target))
+        return factory(parameters, target, pool, cache_intrinsics=cache_intrinsics)
+
+    def prepare_table(parameters, target):
+        """Isolate native CUDA-only calibration packing from device-aware adapter selection."""
+        return SimpleNamespace(parameters=tuple(parameters), native=object())
+
+    def project(target):
+        """Exercise production projection preparation without launching a raster kernel."""
+        matrix = torch.eye(4, device=target)
+        return renderers_batch_prepare._prepare_camera_projection(
+            renderer, SimpleNamespace(w=64, h=48), calibration, target, (matrix, matrix)
+        )
+
+    monkeypatch.setattr(SensorModelParametersAdapter, "factory", staticmethod(make_adapter))
+    monkeypatch.setattr(renderers_batch_prepare, "_prepare_ftheta_table", prepare_table)
+    renderers_batch_prepare.prepare_static_ftheta(renderer, cameras, cpu)
+    original = project(cpu).sensor_kwargs["Ks"]
+    assert original.device == cpu
+    assert factory_devices == [cpu]
+
+    # An unindexed CUDA device must share the same prepared entry as its resolved index.
+    preparation_device = torch.device(destination)
+    if prewarm_destination:
+        renderers_batch_prepare.prepare_static_ftheta(renderer, cameras, preparation_device)
+    assert project(device).sensor_kwargs["Ks"].device == device
+    assert factory_devices == [cpu, device]
+    if not prewarm_destination:
+        renderers_batch_prepare.prepare_static_ftheta(renderer, cameras, preparation_device)
+    prepared = project(device).sensor_kwargs["Ks"]
+    calls_before_reuse = list(factory_devices)
+    for target in (cpu, device, cpu, device):
+        renderers_batch_prepare.prepare_static_ftheta(renderer, cameras, target)
+        intrinsics = project(target).sensor_kwargs["Ks"]
+        assert intrinsics.device == target
+        assert intrinsics is (original if target == cpu else prepared)
+    assert factory_devices == calls_before_reuse
+    assert set(renderer._prepared_ftheta_adapters) == {(id(calibration), cpu), (id(calibration), device)}
+    assert len(renderer._prepared_ftheta_tables) == 2
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+def test_prepared_ftheta_cache_bounds_calibrations_without_invalidating_handles(parallel):
+    """Public preparation releases unused snapshots while caller-owned evicted inputs still render exactly."""
+    import gc
+    import weakref
+
+    from nurec.render.render import RenderableModel
+
+    torch.manual_seed(153)
+    with torch.inference_mode():
+        renderer = _make_independent_batch_renderer("ftheta", parallel)
+        model = torch.nn.Module()
+        model.register_parameter("device_anchor", torch.nn.Parameter(torch.empty(0, device="cuda")))
+        model._camera_renderer = renderer
+        renderable = RenderableModel(model)
+        data, gaussians = _independent_camera_view(0, "ftheta")
+        calibration = data.sensor_model_parameters[0]
+        retained = renderable.prepare_camera_inputs([(calibration, (64, 48))])[0]
+        data.sensor_model_parameters = [retained.intrinsics]
+        expected = renderer.render_batch([data], [gaussians], 3, ([], [], []), [[]])[0]
+        assert expected.opacity.count_nonzero() > 0
+
+        capacity = renderers_batch_prepare._PREPARED_FTHETA_CACHE_CAPACITY
+        unused = []
+        for index in range(1, capacity + 9):
+            prepared = renderable.prepare_camera_inputs([(_independent_camera_calibration(index, "ftheta"), (64, 48))])[
+                0
+            ]
+            unused.append(weakref.ref(prepared.intrinsics))
+            assert len(renderer._prepared_ftheta_adapters) <= capacity
+            assert len(renderer._prepared_ftheta_tables) <= capacity
+        del prepared
+        gc.collect()
+        assert all(reference() is None for reference in unused[:8])
+        assert len(renderable._static_camera_inputs.prepared_cameras) == capacity
+        assert (id(retained.intrinsics), renderable.device) not in renderer._prepared_ftheta_adapters
+
+        # Eviction drops reusable cache ownership; the request still owns its immutable calibration snapshot.
+        actual = renderer.render_batch([data], [gaussians], 3, ([], [], []), [[]])[0]
+        _assert_independent_renderer_outputs_equal(actual, expected)
+        renderers_batch_prepare.prepare_static_ftheta(renderer, [retained], renderable.device)
+        assert (id(retained.intrinsics), renderable.device) in renderer._prepared_ftheta_adapters
+        actual = renderer.render_batch([data], [gaussians], 3, ([], [], []), [[]])[0]
+        _assert_independent_renderer_outputs_equal(actual, expected)
+
+        # Re-preparation after upstream eviction creates an equal snapshot with an independent lifetime.
+        replacement = renderable.prepare_camera_inputs([(calibration, (64, 48))])[0]
+        assert replacement is not retained
+        data.sensor_model_parameters = [replacement.intrinsics]
+        actual = renderer.render_batch([data], [gaussians], 3, ([], [], []), [[]])[0]
+        _assert_independent_renderer_outputs_equal(actual, expected)
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+def test_prepared_ftheta_cache_bounds_ordered_groups_and_preserves_borrowed_tensors(parallel):
+    """Cache eviction preserves caller-owned native calibration and exact pixels."""
+    import gc
+    import weakref
+
+    from itertools import islice, permutations
+    from types import SimpleNamespace
+
+    from nurec.models.gaussians.renderers import SensorModelParametersAdapter
+
+    torch.manual_seed(157)
+    with torch.inference_mode():
+        renderer = _make_independent_batch_renderer("ftheta", parallel)
+        cameras = [SimpleNamespace(intrinsics=_independent_camera_calibration(index, "ftheta")) for index in range(5)]
+        renderers_batch_prepare.prepare_static_ftheta(
+            renderer, cameras, torch.device("cuda", torch.cuda.current_device())
+        )
+        requests = [_make_camera_batch_request(24 + index, 0.02 * index, parallel=parallel) for index in range(5)]
+        for camera, request in zip(cameras, requests, strict=True):
+            request.update(renderer._prepared_ftheta_adapters[(id(camera.intrinsics), request["means"].device)][1])
+            request["camera_model"] = "ftheta"
+        borrowed = renderers_batch_prepare._camera_batch_ftheta_coeffs(renderer, requests)
+        fields = ("reference_poly", "pixeldist_to_angle_poly", "angle_to_pixeldist_poly", "max_angle", "linear_cde")
+        snapshot = {name: getattr(borrowed, name).clone() for name in fields}
+        original_key = renderers_batch_prepare._ftheta_table_key(
+            [request["ftheta_coeffs"] for request in requests], borrowed.max_angle.device
+        )
+        handle_ref = weakref.ref(renderer._prepared_ftheta_tables[original_key].native)
+        assert renderers_batch_prepare._camera_batch_ftheta_coeffs(renderer, requests) is borrowed
+        expected = renderers_batch_raster._rasterize_camera_batch(requests, ftheta_coeffs=borrowed)
+        assert any(alpha.count_nonzero() > 0 for _, alpha, _ in expected)
+
+        capacity = renderers_batch_prepare._PREPARED_FTHETA_CACHE_CAPACITY
+        # Five ordered cameras permit 120 unique arrangements, exceeding the independent table bound.
+        orders = list(islice(permutations(range(5)), capacity + 9))
+        recent_key = None
+        for index, order in enumerate(orders[1:]):
+            ordered = [requests[position] for position in order]
+            renderers_batch_prepare._camera_batch_ftheta_coeffs(renderer, ordered)
+            if index == 0:
+                recent_key = renderers_batch_prepare._ftheta_table_key(
+                    [request["ftheta_coeffs"] for request in ordered], borrowed.max_angle.device
+                )
+            if index == capacity - 2:
+                recent_order = [requests[position] for position in orders[1]]
+                renderers_batch_prepare._camera_batch_ftheta_coeffs(renderer, recent_order)
+            assert len(renderer._prepared_ftheta_tables) <= capacity
+        gc.collect()
+        assert len(renderer._prepared_ftheta_adapters) == 5
+        assert original_key not in renderer._prepared_ftheta_tables
+        assert recent_key in renderer._prepared_ftheta_tables
+        assert handle_ref() is borrowed
+        assert all(torch.equal(getattr(borrowed, name), snapshot[name]) for name in fields)
+
+        rebuilt = renderers_batch_prepare._camera_batch_ftheta_coeffs(renderer, requests)
+        assert rebuilt is not borrowed
+        assert all(torch.equal(getattr(rebuilt, name), getattr(borrowed, name)) for name in fields)
+        actual = renderers_batch_raster._rasterize_camera_batch(requests, ftheta_coeffs=rebuilt)
+        for result, reference in zip(actual, expected, strict=True):
+            assert torch.equal(result[0], reference[0])
+            assert torch.equal(result[1], reference[1])
+
+        # Cached identity keys must own the scalar objects even after the adapter store releases them.
+        identities = tuple(id(request["ftheta_coeffs"]) for request in requests)
+        renderer._prepared_ftheta_adapters.clear()
+        for request in requests:
+            del request["ftheta_coeffs"]
+        del ordered, recent_order
+        gc.collect()
+        entry = renderer._prepared_ftheta_tables[original_key]
+        assert tuple(id(parameter) for parameter in entry.parameters) == identities
+        for camera, parameter in zip(cameras, entry.parameters, strict=True):
+            adapter = SensorModelParametersAdapter.factory(
+                camera.intrinsics, borrowed.max_angle.device, renderer._camera_sensor_tensors
+            )
+            reference = renderers_batch_prepare._prepare_ftheta_table(
+                [adapter.get_gsplat_sensor_params()["ftheta_coeffs"]], borrowed.max_angle.device
+            )
+            row = renderers_batch_prepare._prepare_ftheta_table([parameter], borrowed.max_angle.device)
+            assert all(torch.equal(getattr(row.native, name), getattr(reference.native, name)) for name in fields)
+        # The evicted native owner is released after its final caller gives it up.
+        del borrowed
+        gc.collect()
+        assert handle_ref() is None
+
+
+@pytest.mark.parametrize("clamp_rgb", [False, True])
+def test_camera_batch_honors_owner_rgb_clamp(monkeypatch, clamp_rgb) -> None:
+    """Keep HDR radiance for post-processing when the composite disables renderer clipping."""
+    from types import SimpleNamespace
+
+    from nurec.models.gaussians.renderers_batch_types import _PreparedRender
+
+    renderer = SimpleNamespace(_clamp_rgb=clamp_rgb)
+    request = {"width": 1, "height": 1, "packed": False}
+    prepared = _PreparedRender(
+        request, dict(enable_features=True, enable_distance=False, enable_normals=False), ([], [], [])
+    )
+    colors = torch.tensor([[[1.5, -0.5, 0.25]]])
+    monkeypatch.setattr(renderers_batch, "_render_visibility", lambda *_args: (None, None))
+    result = renderers_batch._finish_render_buffers(renderer, prepared, colors, torch.ones(1, 1, 1), {})
+    expected = colors.clamp(0, 1) if clamp_rgb else colors
+    assert torch.equal(result.rgb, expected)
+
+
+@pytest.mark.parametrize(
+    ("tiling_mode", "camera_local", "eligible"),
+    [("plain", False, True), ("macro-auto", False, False), ("macro-8", False, False), ("plain", True, False)],
+)
+def test_camera_batch_keeps_macro_and_camera_local_requests_on_scalar_path(
+    monkeypatch, tiling_mode, camera_local, eligible
+) -> None:
+    """Reserve dense world-ray batching for supported views; retain main's other renderer paths."""
+    from types import SimpleNamespace
+
+    renderer = SimpleNamespace(_use_3dgut=True, config=SimpleNamespace(camera_tiling_mode=tiling_mode))
+    rendering = SimpleNamespace(sensor_model_parameters=[object()], rays_in_camera_space=camera_local)
+    monkeypatch.setattr(renderers_batch_prepare, "get_union_types", lambda _union: (object,))
+    with torch.no_grad():
+        assert renderers_batch_prepare._can_batch_view(renderer, rendering) is eligible

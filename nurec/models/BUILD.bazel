@@ -154,6 +154,7 @@ py_library(
         "//nurec/utils:pylib",
         "//nurec/utils:pylib_initialization",
         "//nurec/utils:pylib_optim",
+        "//nurec/utils:pylib_ppisp_temporal_filter",
         "//nurec/utils:pylib_prober",
         "//nurec/utils:pylib_tcnn_allocator",
         "//nurec/utils:pylib_types",
@@ -216,6 +217,7 @@ pytest_test(
         "//nurec/utils:pylib_types",
         pip_requirement("torch"),
         pip_requirement("omegaconf"),
+        pip_requirement("pydantic"),
     ],
 )
 
@@ -233,6 +235,30 @@ pytest_test(
         "//nurec/datasets:pylib",
         "//nurec/utils:pylib_tests",
         "@rules_python//python/runfiles",
+        pip_requirement("nvidia-ncore"),
+    ],
+)
+
+# The pose-LM ray stash on the real camera view geometry and the PoseLM binding of FreePoseCalib. NEEDS A GPU (the
+# sensor ray kernels are CUDA only); skips itself without one.
+pytest_test(
+    name = "pose_lm_calib_test",
+    srcs = ["pose_lm_calib_test.py"],
+    data = [
+        "testdata/apps/test_app_config.yaml",
+        "@test_data_ncore_v4//:ncore_clipgt_1sec",
+    ],
+    tags = ["gpu"],
+    deps = [
+        ":pylib",
+        "//nurec/config:pylib",
+        "//nurec/config:pylib_parse",
+        "//nurec/datasets:pylib",
+        "//nurec/utils:pylib_optim",
+        "//nurec/utils:pylib_pose_lm",
+        "//nurec/utils:pylib_types",
+        "@rules_python//python/runfiles",
+        pip_requirement("torch"),
     ],
 )
 

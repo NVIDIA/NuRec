@@ -19,6 +19,8 @@ import torch
 from einops import rearrange
 from torch import nn
 
+from nurec.utils.checkpoint_transfer import stage_checkpoint_module
+
 # Import create_model_registry as a module-level name so patch("nurec.harmonizer.model.create_model_registry") works.
 from nurec.utils.model_registry import create_model_registry
 
@@ -304,7 +306,7 @@ class BaseHarmonizerModelTraced(BaseHarmonizerModel):
             logger.info(f"has rmsnorm_fwd_inf_ts: {hasattr(torch.ops.tex_ts, 'rmsnorm_fwd_inf_ts')}")
 
         model = torch.jit.load(cached_checkpoint)
-        model = model.cuda()
+        stage_checkpoint_module(model, "cuda")
         # logger.info('------ model', logger.info(model.inlined_graph))
         logger.info(f"model {cached_checkpoint} loaded successfully")
         return model

@@ -1,0 +1,101 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Fused CUDA reductions of the pose-LM step (nurec/utils/pose_lm.py). Hand-written CUDA
+# like //nurec/libs/sensors:pose_calib_cuda_cc (warp shuffles, shared memory and a float64 cross-block pass), built
+# WITHOUT --use_fast_math: the per-pixel float32 arithmetic must follow torch's IEEE kernels.
+
+load("@nurec_pip_deps//:requirements.bzl", pip_requirement = "requirement")
+load("@rules_cc//cc:defs.bzl", "cc_binary")
+load("@rules_cuda//cuda:defs.bzl", "cuda_library")
+load("@rules_python//python:defs.bzl", "py_library")
+load("//bazel/pytest:defs.bzl", "pytest_test")
+
+package(default_visibility = ["//:core_package_group"])
+
+cuda_library(
+    name = "pose_lm_cuda_cuda",
+    srcs = ["pose_lm_cuda.cu"],
+    hdrs = ["pose_lm_cuda.h"],
+    copts = [
+        "-D__CUDA_NO_HALF_OPERATORS__",
+        "-D__CUDA_NO_HALF_CONVERSIONS__",
+        "-D__CUDA_NO_BFLOAT16_CONVERSIONS__",
+        "-D__CUDA_NO_HALF2_OPERATORS__",
+    ],
+    deps = [
+        "//deps/torch:torch_headers",
+        "@rules_python//python/cc:current_py_cc_headers",
+    ],
+)
+
+cc_binary(
+    name = "pose_lm_cuda_cc",
+    srcs = ["pose_lm_cuda_binding.cpp"],
+    copts = [
+        "-DTORCH_API_INCLUDE_EXTENSION_H",
+        "-DTORCH_EXTENSION_NAME=libpose_lm_cuda_cc",
+    ],
+    linkopts = [
+        "-Wl,--no-undefined",
+        "-Wl,--as-needed",
+    ],
+    linkshared = True,
+    deps = [
+        ":pose_lm_cuda_cuda",
+        "//deps/torch:torch_headers",
+        "@nurec_pip_deps//torch:libc10",
+        "@nurec_pip_deps//torch:libc10_cuda",
+        "@nurec_pip_deps//torch:libtorch_cpu",
+        "@nurec_pip_deps//torch:libtorch_python",
+        "@rules_python//python/cc:current_py_cc_libs",
+    ],
+)
+
+py_library(
+    name = "pylib",
+    srcs = [
+        "__init__.py",
+        "bindings.py",
+    ],
+    data = [":pose_lm_cuda_cc"],
+    deps = [pip_requirement("torch")],
+)
+
+# NEEDS A GPU: the fused reductions and the kernel tail against the torch path of nurec/utils/pose_lm.py;
+# skips itself without one.
+pytest_test(
+    name = "pose_lm_kernels_test",
+    srcs = ["pose_lm_kernels_test.py"],
+    tags = ["gpu"],
+    deps = [
+        ":pylib",
+        ":pylib_tail_cases",
+        "//nurec/utils:pylib_pose_lm",
+        pip_requirement("torch"),
+    ],
+)
+
+# The step's tail on the CPU (the kernel's host build) against the torch tail; shared cases.
+py_library(
+    name = "pylib_tail_cases",
+    testonly = True,
+    srcs = ["tail_cases.py"],
+    deps = [
+        ":pylib",
+        "//nurec/utils:pylib_geometry",
+        "//nurec/utils:pylib_pose_lm",
+        pip_requirement("torch"),
+    ],
+)
+
+pytest_test(
+    name = "pose_lm_tail_test",
+    srcs = ["pose_lm_tail_test.py"],
+    deps = [
+        ":pylib",
+        ":pylib_tail_cases",
+        "//nurec/utils:pylib_pose_lm",
+        pip_requirement("torch"),
+    ],
+)

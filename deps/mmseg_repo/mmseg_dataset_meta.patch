@@ -1,0 +1,28 @@
+--- a/mmseg/apis/inference.py
++++ b/mmseg/apis/inference.py
+@@ -34,6 +34,7 @@
+     cfg_options: Optional[dict] = None,
+     resolution: Optional[tuple] = None,
+     trt_checkpoint: Optional[str] = None,
++    on_dataset_meta=None,
+ ):
+     """Initialize a segmentor from config file.
+ 
+@@ -50,6 +51,8 @@
+         trt_checkpoint (str, optional): Path to the serialized TensorRT engine.
+             If set, the model will be loaded as a TensorRT model.
+             Default is None.
++        on_dataset_meta (callable, optional): Receives dataset metadata before
++            TensorRT engine initialization. Exceptions propagate to the caller.
+     Returns:
+         nn.Module: The constructed segmentor.
+     """
+@@ -94,6 +97,8 @@
+             if checkpoint is not None
+             else None
+         )
++        if on_dataset_meta is not None and dataset_meta is not None:
++            on_dataset_meta(dataset_meta)
+         trt_model = Mask2formerInferencer(
+             engine_path=trt_checkpoint,
+             input_shape=(config.trt_settings.batch_size,

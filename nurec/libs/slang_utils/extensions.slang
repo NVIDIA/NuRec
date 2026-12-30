@@ -193,8 +193,28 @@ extension DiffTensorView<T, A>
         if (WaveActiveAllEqual(x)) {
             __loadUniform_backward(x, dOut);
         } else {
-            // If the values are not all the same, we need to load the backward gradient for each index
-            diff.load_backward<T, N>(x, reinterpret<T, T.Differential>(dOut));
+            // Mixed indices: reduce each group of lanes sharing an index, then one lane per
+            // group adds the sum. After four groups, the remaining nonzero lanes add directly.
+            static const int kMaxGroups = 4;
+            const T grad = reinterpret<T, T.Differential>(dOut);
+            bool pending = grad != T(0);
+            for (int group = 0; WaveActiveAnyTrue(pending); group++) {
+                if (group == kMaxGroups) {
+                    if (pending) {
+                        diff.load_backward<T, N>(x, grad);
+                    }
+                    break;
+                }
+                if (pending) {
+                    if (all(x == WaveReadLaneFirst(x))) {
+                        T reducedGrad = WaveActiveSum(grad);
+                        if (WaveIsFirstLane()) {
+                            diff.load_backward<T, N>(x, reducedGrad);
+                        }
+                        pending = false;
+                    }
+                }
+            }
         }
     }
 
@@ -285,11 +305,36 @@ extension DiffTensorView<T, A>
         if (WaveActiveAllEqual(x)) {
             __loadVecUniform_backward<M, R, N>(x, dOut);
         } else {
-            // If the values are not all the same, we need to load the backward gradient for each index
-            [ForceUnroll]
-            for (int j = 0; j < M; j++) {
-                diff.load_backward<T, N>(x, dOut[j]);
-                x[R] += 1;
+            // Mixed indices: reduce each group of lanes sharing an index, then one lane per
+            // group adds the sum. Zero gradients (e.g. masked-out rows) are skipped. After
+            // kMaxGroups groups, the remaining lanes add their own gradient, so a warp with
+            // many distinct indices costs at most kMaxGroups reductions plus one atomic each.
+            static const int kMaxGroups = 4;
+            bool pending = any(dOut != vector<T, M>.Differential(0));
+            for (int group = 0; WaveActiveAnyTrue(pending); group++) {
+                if (group == kMaxGroups) {
+                    if (pending) {
+                        [ForceUnroll]
+                        for (int j = 0; j < M; j++) {
+                            diff.load_backward<T, N>(x, dOut[j]);
+                            x[R] += 1;
+                        }
+                    }
+                    break;
+                }
+                if (pending) {
+                    if (all(x == WaveReadLaneFirst(x))) {
+                        vector<T, M>.Differential reducedGrad = WaveActiveSum(dOut);
+                        if (WaveIsFirstLane()) {
+                            [ForceUnroll]
+                            for (int j = 0; j < M; j++) {
+                                diff.load_backward<T, N>(x, reducedGrad[j]);
+                                x[R] += 1;
+                            }
+                        }
+                        pending = false;
+                    }
+                }
             }
         }
     }

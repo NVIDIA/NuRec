@@ -28,7 +28,7 @@ DEFAULT_FFMPEG_DOWNLOAD_VERSION = "0.6.0"
 DEFAULT_FFMPEG_DOWNLOAD_URL: str | None = None
 FFMPEG_DOWNLOAD_NOTICE = """--allow-ffmpeg-download was provided.
 
-This container includes an LGPL-compatible limited-codec build of FFmpeg 9.0.1.
+This container includes an LGPL-compatible limited-codec build of FFmpeg 9.1.
 The application will now download the full Linux FFmpeg 7.0.2 binary distributed with
 upstream imageio-ffmpeg==0.6.0 from ImageIO's imageio-binaries repository, available at https://github.com/imageio/imageio-binaries/tree/master/ffmpeg.
 

@@ -1,0 +1,211 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: reconstruction_benchmark
+vars:
+  OBJ_MIN_BBOX: "50"
+  OBJ_CROP_PADDING: "0.0"
+  OBJ_BATCH_SIZE: "32"
+  DET_SAMPLE_EVERY: "10"
+  DET_CONFIDENCE: "0.5"
+  DET_IOU: "0.5"
+  DET_MODEL: ""  # Detector checkpoint, supplied by the user; empty writes an absent reason.
+  DET_MODEL_REVISION: ""
+  # An absolute checkpoint path overrides the Hub model ID, commit SHA, and repo-relative filename.
+  QUALITY_CLASSIFIER_CHECKPOINT: ""
+  QUALITY_CLASSIFIER_MODEL: ""
+  QUALITY_CLASSIFIER_MODEL_REVISION: ""
+  POLICY_TRAJECTORIES: ""  # Bound only after a successful policy run.
+  POLICY_PROBE: ""  # A stored policy_openloop.py --degrade output, passed with --set.
+
+tasks:
+  # Below here: measurement, not reconstruction, so no phase.
+  - name: benchmark_gt
+    binary: nurec
+    args:
+      - export-ncore-benchmark-gt
+      - --dataset-path=$DATASET_PATH
+      - --output-dir=$WORK/metrics_gt
+      - --frame-step-camera=1  # every frame; the fixture is short
+      - --frame-name-width=20  # match render's stems so metrics pair by filename
+    produces:
+      METRICS_GT_DIR: $WORK/metrics_gt
+
+  # image-scale=1.0 keeps render and GT one resolution, so metrics need no conform pass.
+  - name: render
+    binary: nurec
+    args:
+      - render
+      - --artifact-path=$ARTIFACT
+      - --output-dir=$WORK/renders
+      - --renderer=default
+      - --image-format=png
+      - --camera-id=$RENDER_CAMERA
+      - --image-scale=1.0
+      - --replicate-training-views
+      - --calib-source=training-sensor-poses-calib
+      - --frame-step=1
+      - --frame-naming=frame-end-timestamp
+      - --output-type=color
+      # Object-level image quality reads a video rather than an image sequence. This writes
+      # one per camera beside the frames, where eval-rendering-metrics looks for it.
+      - --export-video
+    produces:
+      RENDER_DIR: $WORK/renders/color
+      RENDER_METRICS: $WORK/renders/metrics.yaml
+
+  # Dedicated RGB path; validate scores RGB too, but is the only LiDAR path.
+  # Whole-frame quality (metrics/rgb) and per-instance crops of tracked actors (metrics/objects).
+  - name: render_metrics
+    binary: nurec
+    args:
+      - eval-rendering-metrics
+      - --render-dir=$RENDER_DIR
+      - --gt-dir=$METRICS_GT_DIR
+      - --output-dir=$WORK/metrics/rgb
+      - --rendered-image-extension=png
+      - --metrics=psnr
+      - --metrics=ssim
+      - --metrics=lpips
+      - --lpips-net-type=alex
+      - --visualize
+      - --visualization-multiplier=5
+      - --save-yaml
+      - --save-csv
+      - --save-parquet
+      - --object-level-metrics
+      - --dataset-path=$DATASET_PATH
+      - --object-output-dir=$WORK/metrics/objects
+      - --object-min-bbox-size=$OBJ_MIN_BBOX
+      - --object-crop-padding=$OBJ_CROP_PADDING
+      - --object-feature-batch-size=$OBJ_BATCH_SIZE
+    optional_args:
+      render_quality_classifier:
+        - --metrics=lpas
+        - --lpas-checkpoint=$QUALITY_CLASSIFIER_CHECKPOINT
+        - --lpas-model=$QUALITY_CLASSIFIER_MODEL
+        - --lpas-revision=$QUALITY_CLASSIFIER_MODEL_REVISION
+        - --clip-id=$CLIP_ID
+    produces:
+      RGB_METRICS_YAML: $WORK/metrics/rgb/rendering_metrics.yaml
+      RGB_METRICS_CSV: $WORK/metrics/rgb/rendering_metrics.csv
+      RGB_METRICS_PARQUET: $WORK/metrics/rgb/rendering_metrics.parquet
+      OBJECT_METRICS_DIR: $WORK/metrics/objects
+
+  - name: gaussian_stats
+    binary: nurec
+    args:
+      - gaussian-statistics
+      - --config-name=$CONFIG
+      - --checkpoint-name=$CHECKPOINT  # full path; a bare name fails to resolve on the image
+      - --output-file=$WORK/metrics/gaussian_statistics.yaml
+      - dataset.path=$DATASET_PATH
+    produces:
+      GAUSSIAN_STATISTICS: $WORK/metrics/gaussian_statistics.yaml
+
+  # mode=val: test_step reads self.test_out_types, never assigned, so mode=test raises.
+  # resume is explicit; `auto` trains from scratch on a missing checkpoint and would pass.
+  - name: validate
+    binary: nurec
+    args:
+      - main
+      - --config-name=$CONFIG
+      - dataset.path=$DATASET_PATH
+      - out_dir=$WORK/validation
+      - mode=val
+      - logger.name=dummy
+      - logger.run_id=benchmark
+      - resume=$CHECKPOINT
+      - dataset.val_camera_frame_start=0
+      - dataset.val_lidar_frame_start=0
+      - dataset.camera_ids=$CAMERAS
+      - dataset.train_camera_ids=$CAMERAS
+      - dataset.val_camera_ids=$CAMERAS
+    produces:
+      VALIDATION_METRICS: $WORK/validation/benchmark/val/metrics.yaml
+
+  # The ego hood the recorded frames show, composited onto the policy's NuRec frames.
+  - name: ego_hood
+    optional: true
+    binary: nurec
+    args:
+      - export-ego-mask
+      - --dataset-path=$DATASET_PATH
+      - --output-dir=$WORK/policy
+    produces:
+      HOOD_DIR: $WORK/policy/ego-hoods
+
+  # Every recorded frame of the policy's cameras, named by timestamp so the runner pairs them with the clip.
+  - name: render_policy
+    optional: true
+    binary: nurec
+    args:
+      - render
+      - --artifact-path=$ARTIFACT
+      - --output-dir=$WORK/policy/renders
+      - --renderer=default
+      - --image-format=png
+      - --camera-id=camera_cross_left_120fov
+      - --camera-id=camera_front_wide_120fov
+      - --camera-id=camera_cross_right_120fov
+      - --camera-id=camera_rear_left_70fov
+      - --camera-id=camera_rear_right_70fov
+      - --camera-id=camera_front_tele_30fov
+      - --image-scale=1.0
+      - --replicate-training-views
+      - --calib-source=training-sensor-poses-calib
+      - --frame-step=1
+      - --frame-naming=frame-end-timestamp
+      - --output-type=color
+    produces:
+      POLICY_RENDER_DIR: $WORK/policy/renders/color
+
+  # The caller provides a policy environment and a producer for its original sensor histories.
+  - name: policy_openloop
+    optional: true
+    binary: policy_openloop
+    args:
+      - --work-dir=$WORK
+      - --clip-id=$CLIP_ID
+      - --output=$WORK/metrics/policy_trajectories.json
+    produces:
+      POLICY_TRAJECTORIES: $WORK/metrics/policy_trajectories.json
+
+  # Detector agreement between the render and recorded frames of the render camera (Tier 2.5).
+  # A failure is written into the output as an absent reason rather than stopping the chain.
+  - name: detection_consistency
+    binary: nurec
+    args:
+      - eval-detection-consistency
+      - --render-dir=$RENDER_DIR
+      - --gt-dir=$METRICS_GT_DIR
+      - --camera-id=$RENDER_CAMERA
+      - --sample-every=$DET_SAMPLE_EVERY
+      - --confidence=$DET_CONFIDENCE
+      - --iou=$DET_IOU
+      - --model=$DET_MODEL
+      - --model-revision=$DET_MODEL_REVISION
+      - --output-file=$WORK/metrics/detection_consistency.json
+    produces:
+      DETECTION_CONSISTENCY: $WORK/metrics/detection_consistency.json
+
+  # The published row. The chain writes four metric files in four shapes; which key feeds which
+  # published metric changes the numbers, so the mapping is pinned here rather than in whatever
+  # assembles the package. The runner updates the manifest after every task, so this task can
+  # consume reconstruction phase timings without owning a second timing map.
+  - name: benchmark_row
+    binary: nurec_tools
+    args:
+      - benchmark-row
+      - --clip-id=$CLIP_ID
+      - --validate-metrics=$WORK/validation/benchmark/val/metrics.yaml
+      - --rgb-metrics=$WORK/metrics/rgb/rendering_metrics.yaml
+      - --render-metrics=$WORK/renders/metrics.yaml
+      - --object-metrics=$WORK/metrics/objects/$RENDER_CAMERA/metrics.yaml
+      - --detection-consistency=$WORK/metrics/detection_consistency.json
+      - --cameras=$CAMERAS
+      - --policy-trajectories=$POLICY_TRAJECTORIES
+      - --policy-probe=$POLICY_PROBE
+      - --output-file=$WORK/metrics/benchmark_row.json
+    produces:
+      BENCHMARK_ROW: $WORK/metrics/benchmark_row.json

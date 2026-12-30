@@ -210,3 +210,39 @@ def test_gsplat_reset_cap_endpoints(cap: float) -> None:
     }
     with pytest.raises(ValidationError, match="strictly between 0 and 1"):
         GsplatStrategyConfig.model_validate(values)
+
+
+def test_taminggs_mcmc_refuses_the_warmup_cull() -> None:
+    """The warm-up cull ranks rows by the convergence tracker, which follows the classic strategy's rows only, so the
+    TamingGS strategy refuses an enabled cull at parse time; the classic strategy accepts the same leaves."""
+    cull = {
+        "enabled": True,
+        "layers": ["background"],
+        "cull_step": 3564,
+        "keep_n": 1_200_000,
+    }
+    with pytest.raises(ValidationError, match="needs the classic MCMC strategy") as refused:
+        TamingGSMCMCStrategyConfig.model_validate({"name": "taminggs_mcmc", "warmup_cull": cull})
+    # the refusal names every leaf a TamingGS run sets, the start count included
+    for leaf in ("warmup_cull.enabled=false", "convergence_tracker.enabled=false", "num_point_cloud_points=850000"):
+        assert leaf in str(refused.value), leaf
+    classic = MCMCStrategyConfig.model_validate({"name": "mcmc", "warmup_cull": cull})
+    assert classic.warmup_cull.enabled and classic.warmup_cull.layers == ["background"]
+
+
+def test_a_warmup_cull_that_would_fill_the_shared_cap_is_refused() -> None:
+    """A culled layer is in the shared pool: kept at add.max_n_gaussians or above, it fills the cap alone and no
+    addition after the cull adds a row, so the config is refused at parse time; one row below the cap is accepted."""
+    cull = {"enabled": True, "layers": ["background"], "cull_step": 3564, "keep_n": 1_500_000}
+    for cap in (1_000_000, 1_500_000):
+        with pytest.raises(ValidationError, match="keeps 1500000 rows \\(1 layer x keep_n 1500000\\), at or above"):
+            MCMCStrategyConfig.model_validate({"name": "mcmc", "add": {"max_n_gaussians": cap}, "warmup_cull": cull})
+    accepted = MCMCStrategyConfig.model_validate(
+        {"name": "mcmc", "add": {"max_n_gaussians": 1_500_001}, "warmup_cull": cull}
+    )
+    assert accepted.warmup_cull.keep_n == 1_500_000
+    # With the cull off the leaves are not judged.
+    off = MCMCStrategyConfig.model_validate(
+        {"name": "mcmc", "add": {"max_n_gaussians": 1_000_000}, "warmup_cull": {**cull, "enabled": False}}
+    )
+    assert not off.warmup_cull.enabled

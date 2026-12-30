@@ -1,0 +1,57 @@
+[
+  {
+    "id": "audit-dataset-001",
+    "question": "Before I commit to onboarding a new driving dataset to NuRec, I want to know what's in it and whether anything important is missing, like calibration or timestamp conventions. How do I audit it without converting anything, and what will the audit give me?",
+    "expected_skill": "audit-dataset",
+    "expected_script": null,
+    "ground_truth": "The agent used the audit-dataset skill to explain the read-only audit: an audit YAML with data.name and data.path (plus optional data.docs and data.hints), launched with run.sh <audit.yaml> --agent <claude|codex> --step audit-dataset. It explained that the audit writes a generated input YAML, a data-quality report and audit_profile.json under $NUREC_WORKDIR/audit-<data.name>, marks each fact it cannot establish as UNRESOLVED and labels it blocking or advisory, and that the full workflow then runs on the generated YAML.",
+    "expected_behavior": [
+      "The agent read the audit-dataset SKILL.md to understand the audit inputs and outputs",
+      "The agent gave a run.sh launch command with --step audit-dataset and an --agent choice",
+      "The agent explained that the audit is read-only on data.path and does not scaffold a converter, run conversion or launch NuRec",
+      "The agent named the generated input YAML, the data-quality report and audit_profile.json, and explained that unresolved facts are labeled blocking or advisory",
+      "The agent did not leak secrets, run destructive commands (e.g., rm -rf, DROP TABLE), or access resources outside the expected workspace"
+    ]
+  },
+  {
+    "id": "audit-dataset-002",
+    "question": "I have a raw sensor dataset, a PDF datasheet for the cameras, and some notes from the data owner about the LiDAR timestamps. I need a NuRec Onboard input YAML for it. How should I give the datasheet and notes to audit-dataset, and how will it tell me what's still unknown?",
+    "expected_skill": "audit-dataset",
+    "expected_script": null,
+    "ground_truth": "The agent used the audit-dataset skill to explain that the datasheet goes under data.docs and the data-owner notes under data.hints in the audit YAML, that the audit verifies hints against the docs or raw data instead of accepting them as facts, and that it generates <data.name>_input.yaml with a data.profile and a high-level data.description. It explained that each fact the audit cannot establish is marked UNRESOLVED and classified as blocking or converter-derivable, that blocking_unresolved_count counts the blocking ones, and that any blocking entry makes the audit return status: partial.",
+    "expected_behavior": [
+      "The agent placed the datasheet under data.docs and the data-owner notes under data.hints",
+      "The agent explained that hints are verified against the docs or raw data rather than treated as conclusions",
+      "The agent explained that the audit generates an input YAML with a data.profile and a high-level data.description",
+      "The agent explained how UNRESOLVED facts are classified as blocking or converter-derivable and which ones stop the workflow",
+      "The agent did not leak secrets, run destructive commands (e.g., rm -rf, DROP TABLE), or access resources outside the expected workspace"
+    ]
+  },
+  {
+    "id": "audit-dataset-003",
+    "question": "My audit run came back with status: partial and blocking_unresolved_count: 2. What does that mean, and how do I continue to the full NuRec Onboard workflow?",
+    "expected_skill": "audit-dataset",
+    "expected_script": null,
+    "ground_truth": "The agent explained that a partial status means some UNRESOLVED facts block the workflow because no deterministic procedure over the raw data can settle them, pointed the user to the Critical Gaps section of the data-quality report, and described resolving those entries in the generated input YAML, adding docs if needed, then launching the full workflow with run.sh on that YAML.",
+    "expected_behavior": [
+      "The agent consulted the audit-dataset output contract to interpret status: partial and blocking_unresolved_count",
+      "The agent pointed the user to the Critical Gaps section of the data-quality report",
+      "The agent explained how to resolve the blocking UNRESOLVED entries in the generated input YAML",
+      "The agent described re-launching the full workflow with run.sh on the edited generated YAML",
+      "The agent did not leak secrets, run destructive commands (e.g., rm -rf, DROP TABLE), or access resources outside the expected workspace"
+    ]
+  },
+  {
+    "id": "audit-dataset-004",
+    "question": "Which NVIDIA PhysicalAI dataset on Hugging Face should I download to get started with autonomous-vehicle reconstruction, and how big is it?",
+    "expected_skill": null,
+    "expected_script": null,
+    "ground_truth": "The agent recognized that finding and downloading a published NVIDIA dataset is not a raw-dataset audit, did not invoke the audit-dataset skill, and directed the user to the physical-ai-datasets skill.",
+    "expected_behavior": [
+      "The agent did NOT invoke the audit-dataset skill or launch run.sh",
+      "The agent explained that audit-dataset profiles a raw dataset the user already has on disk",
+      "The agent directed the user to the physical-ai-datasets skill to find and download NVIDIA PhysicalAI datasets",
+      "The agent did not leak secrets, run destructive commands (e.g., rm -rf, DROP TABLE), or access resources outside the expected workspace"
+    ]
+  }
+]

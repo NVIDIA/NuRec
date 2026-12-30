@@ -66,11 +66,17 @@ def test_existing_and_table_models_are_separate_config_selected_variants() -> No
 
 
 @pytest.mark.parametrize("kept", [[0, 1, 2, 3], [0, 1], [1, 3], []], ids=["all", "partial", "one_actor", "empty"])
-@pytest.mark.parametrize("level", [0, 9])
+@pytest.mark.parametrize("level", [0, 2, 3, 9])
 def test_compact_table_preserves_surviving_motion(tmp_path, kept, level) -> None:
     table = _make_table()
     _fill_table(table)
+    with torch.no_grad():
+        for values in table.parameters():
+            values[:, :3].mul_(0.0137)
     table.apply_row_permutation(torch.tensor([2, 0, 3, 1]))
+    reference = deepcopy(table)
+    if level >= 3:
+        reference.half().float()
     prefix = "model.gaussians_nodes.dynamic_deformables."
     positions = torch.tensor([[3.0, 0, 0], [2.0, 0, 0], [1.0, 0, 0], [0.0, 0, 0]])
     densities = torch.full((4, 1), -10.0)
@@ -113,10 +119,13 @@ def test_compact_table_preserves_surviving_motion(tmp_path, kept, level) -> None
     stable_keep = torch.zeros(4, dtype=torch.bool)
     stable_keep[table.global_row_ids[kept]] = True
     for column in range(table.num_frames):
-        original_column = table.storage.gather_compressed_column(column)
+        original_column = reference.storage.gather_compressed_column(column)
         expected = original_column.values[stable_keep[original_column.row_indices]]
         key = f"storage.columns.{column}.values"
         if len(expected):
+            packed_key = prefix.removeprefix("model.") + "deformation_table." + key
+            assert tensors[packed_key].dtype == (torch.float16 if level >= 3 else torch.float32)
+            assert restored_table_state[key].dtype == torch.float32
             assert torch.equal(restored_table_state[key], expected)
         else:
             assert key not in restored_table_state
@@ -134,7 +143,7 @@ def test_compact_table_preserves_surviving_motion(tmp_path, kept, level) -> None
         )
         loaded.load_state_dict(restored_table_state, strict=True, assign=lazy)
         for timestamp in (-1, 0, 50_000, 100_000, 150_000, 200_000, 300_000, 300_001):
-            expected = table(timestamp, table.global_row_ids, positions)
+            expected = reference(timestamp, reference.global_row_ids, positions)
             actual = loaded(timestamp, loaded.global_row_ids, positions[source_rows])
             for name in ("positions", "rotations"):
                 torch.testing.assert_close(actual[name], expected[name][source_rows], rtol=0, atol=0)
@@ -1082,3 +1091,23 @@ def test_track_evaluation_rejects_non_vector_timestamps(shape: tuple[int, ...]) 
     timestamps = torch.zeros(shape, dtype=torch.int64)
     with pytest.raises(ValueError, match=r"must have shape \[num_tracks\]"):
         table.evaluate_tracks(timestamps, table.global_row_ids, torch.zeros(4, 3), compute_curvature=False)
+
+
+@pytest.mark.parametrize(
+    ("source_rows", "recycled_rows", "error"),
+    [
+        ([0, 2, 2, 0], [1, 3], "same actor and lifetime"),
+        ([0, 2, 0, 2], [1, 1], "stable row ID"),
+        ([0, 2, 0], [1, 3], "preserve the Gaussian count"),
+    ],
+)
+def test_invalid_selected_temporal_relocation_leaves_storage_unchanged(
+    source_rows: list[int], recycled_rows: list[int], error: str
+) -> None:
+    table = _make_table()
+    _fill_table(table)
+    before = {key: value.clone() for key, value in table.state_dict().items()}
+    with pytest.raises(ValueError, match=error):
+        table.apply_mcmc_relocation(torch.tensor(source_rows), 2, torch.tensor(recycled_rows), [])
+    for key, value in table.state_dict().items():
+        torch.testing.assert_close(value, before[key])

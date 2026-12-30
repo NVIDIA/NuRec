@@ -11,24 +11,15 @@ load("//bazel/pytest:defs.bzl", "pytest_test")
 
 # ----------------------------------------------------------------------------------
 
-# Mask2Former TensorRT engines, one http_file per engine (see MODULE.bazel). Grouped
-# here so consumers reference a single target; each lands in runfiles at
-# trt_engine_<key>/file/<engine> (searched by find_network_file_path in estimators.py).
-# TensorRT plans are CPU-architecture-specific; package only the target CPU's plans.
+# Ship the matching CPU archive and provider, never the expanded source engines.
 filegroup(
     name = "mask2former_trt_engines",
-    srcs = select({
-        "@platforms//cpu:aarch64": [
-            "@trt_engine_ampereplus_aarch64//file",
-            "@trt_engine_sm103_aarch64//file",
-        ],
-        "@platforms//cpu:x86_64": [
-            "@trt_engine_ampereplus_x86_64//file",
-            "@trt_engine_sm80_x86_64//file",
-            "@trt_engine_sm86_x86_64//file",
-            "@trt_engine_sm89_x86_64//file",
-            "@trt_engine_sm90_x86_64//file",
-        ],
+    srcs = [
+        "//apps/av/aux_gen/mask2former:fa3_notices",
+        "//apps/av/aux_gen/mask2former:libm2f_fa3.so",
+    ] + select({
+        "@platforms//cpu:aarch64": ["@trt_engine_pack_aarch64//file"],
+        "@platforms//cpu:x86_64": ["@trt_engine_pack_x86_64//file"],
         "//conditions:default": [],
     }),
     visibility = ["//visibility:public"],
@@ -39,6 +30,8 @@ filegroup(
 ################################################################
 
 NCORE_AUX_DATA_DEPS = [
+    "//nurec/utils:pylib_profiling",
+    ":pylib_profiling",
     ":pylib_depth_estimator",
     pip_requirement("torch"),
     pip_requirement("nvidia-ncore"),
@@ -79,6 +72,12 @@ NCORE_AUX_DATA_DATA = [
 py_library(
     name = "pylib_trt_engine_selection",
     srcs = ["trt_engine_selection.py"],
+    data = ["trt_pack_manifest.jsonc"],
+    visibility = [
+        "//:core_package_group",
+        "//apps/av/aux_gen/mask2former:__pkg__",
+    ],
+    deps = ["@rules_python//python/runfiles"],
 )
 
 py_library(
@@ -106,6 +105,8 @@ py_library(
     visibility = [],
     deps = [
         ":pylib_device_frame",
+        ":pylib_profiling",
+        "//nurec/utils:pylib_cleanup",
         pip_requirement("torch"),
     ],
 )
@@ -131,11 +132,15 @@ py_library(
     ],
     deps = [
         ":pylib_device_frame",
+        ":pylib_profiling",
         ":pylib_segmentation_device_pipeline",
         ":pylib_segmentation_presentation",
         ":pylib_trt_engine_selection",
         ":pylib_utils_aux",
         "//apps/av/aux_gen/mask2former:pylib",
+        "//nurec/libs/trt_engine_pack:pylib",
+        "//nurec/utils:pylib_checkpoint_transfer",
+        pip_requirement("mmengine"),
         pip_requirement("nvidia-ncore"),
         pip_requirement("numpy"),
         pip_requirement("pillow"),
@@ -147,6 +152,7 @@ py_library(
         "//nurec/libs/vren:pylib",
         "//nurec/utils:pylib_geometry",
         "//nurec/utils:pylib_ncore_utils",
+        "//nurec/utils:pylib_tf32",
         "@mmseg_repo//:pylib_aux",
         "@rules_python//python/runfiles",
     ],
@@ -157,6 +163,7 @@ py_library(
     srcs = ["device_frame_service.py"],
     deps = [
         ":pylib_device_frame",
+        ":pylib_profiling",
         pip_requirement("numpy"),
         pip_requirement("torch"),
     ],
@@ -169,8 +176,10 @@ py_library(
     deps = [
         ":pylib_device_frame",
         ":pylib_device_frame_service",
+        ":pylib_profiling",
         ":pylib_segmentation_device_pipeline",
         ":pylib_segmentation_presentation",
+        "//nurec/utils:pylib_pixel_mask_rle",
         pip_requirement("numpy"),
         pip_requirement("pillow"),
     ],
@@ -230,6 +239,7 @@ pytest_test(
         ":pylib_trt_engine_selection",
         ":segmentation_test_support",
         "//nurec/utils:pylib_ncore_utils",
+        "//nurec/utils:pylib_pixel_mask_rle",
         pip_requirement("click"),
         pip_requirement("numpy"),
         pip_requirement("pillow"),
@@ -245,7 +255,13 @@ py_library(
     testonly = True,
     srcs = ["worker_spawn_test_support.py"],
     visibility = [],
-    deps = [":pylib"],
+    deps = [
+        ":pylib",
+        ":pylib_device_frame",
+        ":pylib_device_frame_service",
+        pip_requirement("numpy"),
+        pip_requirement("torch"),
+    ],
 )
 
 py_test(
@@ -313,6 +329,21 @@ pytest_test(
 )
 
 pytest_test(
+    name = "trt_pack_manifest_test",
+    srcs = ["trt_pack_manifest_test.py"],
+    data = [
+        "@trt_engine_pack_aarch64//file",
+        "@trt_engine_pack_x86_64//file",
+    ],
+    mypy = False,
+    deps = [
+        ":pylib_trt_engine_selection",
+        "//nurec/libs/trt_engine_pack:pack_engines_lib",
+        "@rules_python//python/runfiles",
+    ],
+)
+
+pytest_test(
     name = "trt_engine_selection_test",
     srcs = ["trt_engine_selection_test.py"],
     deps = [":pylib_trt_engine_selection"],
@@ -326,6 +357,8 @@ pytest_test(
         pip_requirement("tensorrt-cu12"),
         pip_requirement("tensorrt-cu12-bindings"),
         pip_requirement("tensorrt-cu12-libs"),
+        pip_requirement("torch"),
+        "//nurec/utils:pylib_checkpoint_transfer",
         "@mmseg_repo//:pylib_aux",
     ],
 )
@@ -350,5 +383,52 @@ pytest_test(
         pip_requirement("numpy"),
         pip_requirement("pytest-grpc"),
         "@rules_python//python/runfiles",
+    ],
+)
+
+pytest_test(
+    name = "trt_packed_loading_test",
+    size = "medium",
+    srcs = ["trt_packed_loading_test.py"],
+    data = [
+        ":mask2former_trt_engines",
+        "//apps/av/aux_gen/mask2former:libm2f_fa3.so",
+    ],
+    tags = ["gpu"],
+    deps = [
+        ":pylib_trt_engine_selection",
+        "//nurec/libs/trt_engine_pack:pack_engines_lib",
+        "//nurec/libs/trt_engine_pack:pylib",
+        "@mmseg_repo//:pylib_aux",
+        "@rules_python//python/runfiles",
+        pip_requirement("numpy"),
+        pip_requirement("torch"),
+        pip_requirement("tensorrt-cu12"),
+        pip_requirement("tensorrt-cu12-bindings"),
+        pip_requirement("tensorrt-cu12-libs"),
+    ],
+)
+
+py_library(
+    name = "pylib_profiling",
+    srcs = ["profiling.py"],
+    visibility = [
+        "//apps/av/aux_gen:__pkg__",
+    ],
+    deps = [
+        "//nurec/config:pylib_scopedtimer",
+        "//nurec/utils:pylib_profiling",
+    ],
+)
+
+pytest_test(
+    name = "profiling_test",
+    size = "medium",
+    srcs = ["profiling_test.py"],
+    deps = [
+        ":pylib_profiling",
+        "//nurec/config:pylib_scopedtimer",
+        "//nurec/utils:pylib_profiling",
+        pip_requirement("torch"),
     ],
 )

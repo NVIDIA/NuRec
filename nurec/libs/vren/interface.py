@@ -1,9 +1,9 @@
-# SPDX-FileCopyrightText: Copyright (c) 2023-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2023-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import importlib
 
-from typing import Any, TypeAlias
+from typing import Any, Sequence, TypeAlias
 
 # import torch for tensor operations
 import torch
@@ -230,6 +230,7 @@ def world_points_to_image_points_shutter_pose(
 
     return CameraModel.WorldPointsToImagePointsReturn(
         image_points=image_points if return_all_projections else image_points[valid_indices, :],
+        valid_flag=valid_flag,
         valid_indices=valid_indices,
         timestamps_us=point_timestamps_us[valid_indices],
         T_world_sensors=T_world_sensors[valid_indices],
@@ -263,6 +264,66 @@ def image_points_to_world_rays_shutter_pose(
 
     return CameraModel.WorldRaysReturn(
         world_rays=world_rays,
+        # (the vren kernel doesn't report ray validity)
+        valid_flag=torch.ones(world_rays.shape[0], dtype=torch.bool, device=world_rays.device),
         timestamps_us=timestamps_us_out,
         T_sensor_worlds=T_sensor_worlds_out,
     )
+
+
+def generate_world_rays_shutter_pose_batch(
+    camera_model_parameters: Sequence[CameraModelParametersUnion],
+    T_sensor_worlds: torch.Tensor,
+    timestamps_us: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Generate full camera grids together using independent lens/shutter parameters.
+
+    A group uses one lens model type and image resolution; numerical calibration,
+    shutter directions, poses and exposure timestamps may differ per camera.
+    Returns rays (B, H*W, 6) and timestamps (B, H*W). The native kernel uses the
+    same pixel centers and unprojection arithmetic as the single-camera path.
+    """
+    batch_size = len(camera_model_parameters)
+    if batch_size == 0:
+        raise ValueError("Camera ray batches cannot be empty")
+    if T_sensor_worlds.shape != (batch_size, 2, 7):
+        raise ValueError("Camera batch poses must have shape (B, 2, 7)")
+    if timestamps_us.shape != (batch_size, 2):
+        raise ValueError("Camera batch timestamps must have shape (B, 2)")
+    return vren.generate_world_rays_shutter_pose_batch(
+        [to_vren(parameters) for parameters in camera_model_parameters],
+        T_sensor_worlds.contiguous(),
+        timestamps_us.contiguous(),
+    )
+
+
+# Native handles keep the device buffer and validated lens/resolution metadata
+# together. The read-only storage attribute supports stream lifetime tracking.
+CameraModelBatch: TypeAlias = vren.CameraModelBatch
+
+
+def prepare_camera_models(
+    camera_model_parameters: Sequence[CameraModelParametersUnion],
+    reference: torch.Tensor,
+) -> CameraModelBatch:
+    """Upload immutable camera objects once for one lens/resolution pool.
+
+    The reference supplies the CUDA device; its contents are not read. Device
+    storage contains only compact calibration parameters, never pixel grids.
+    """
+    return vren.prepare_camera_models([to_vren(parameters) for parameters in camera_model_parameters], reference)
+
+
+def generate_world_rays_from_camera_models(
+    models: CameraModelBatch,
+    model_indices: torch.Tensor,
+    T_sensor_worlds: torch.Tensor,
+    timestamps_us: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Generate fresh world rays with original lens/shutter math and no transfers.
+
+    Indices are resident int64 rows in the pool. All input tensors must already
+    be dense and on the same CUDA device. Preparation and consumption must use
+    the same stream, or the caller must synchronize and record storage usage.
+    """
+    return vren.generate_world_rays_from_camera_models(models, model_indices, T_sensor_worlds, timestamps_us)

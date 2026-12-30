@@ -30,7 +30,7 @@ NUREC_TOOLS_DEPS = [
     "//nurec:pylib",
     "//nurec/utils:pylib_ffmpeg_config",
     "@ncore_pai_converter//:pai_converter",
-    "//workflows/av_benchmark:row_lib",
+    "//apps/av/benchmark:row_lib",
     "//workflows/av_benchmark:reference_map_lib",
 ] + select({
     "//bazel/conditions:all_tools": [
@@ -186,6 +186,7 @@ py_binary(
     visibility = [
         # Add visibility for the AV Benchmark workflow
         "//workflows/av_benchmark:__pkg__",
+        "//apps/av/benchmark:__pkg__",
     ],
     deps = NUREC_TOOLS_DEPS,
 )

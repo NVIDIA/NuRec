@@ -204,26 +204,23 @@ class TestNonTemporalHarmonizerModelTraced(unittest.TestCase):
         mock_move.assert_not_called()
         self.assertEqual(result, checkpoint_path)
 
+    @patch("nurec.harmonizer.model.stage_checkpoint_module")
     @patch("torch.jit.load")
     @patch.object(BaseHarmonizerModel, "_download_checkpoint")
-    def test_load_pretrained_model(self, mock_download_checkpoint, mock_torch_load):
-        """Test the _load_pretrained_model method"""
-        # Set up mocks
-        mock_model = MagicMock()
-        mock_torch_load.return_value = mock_model
+    def test_load_pretrained_model(self, mock_download_checkpoint, mock_jit_load, mock_stage_checkpoint):
+        """Load the traced checkpoint and move it through the shared transfer helper."""
         checkpoint_path = os.path.join(self.cache_dir, self.ckpt_name)
         mock_download_checkpoint.return_value = checkpoint_path
-
-        # Create instance and call method
         harmonizer_model = NonTemporalHarmonizerModelTraced(
             self.model_url, self.cache_dir, self.ckpt_name, self.model_resolution
         )
+
         result = harmonizer_model._load_pretrained_model()
 
-        # Checks
         mock_download_checkpoint.assert_called_once_with(self.model_url, self.cache_dir, self.ckpt_name)
-        mock_torch_load.assert_called_once_with(checkpoint_path)
-        self.assertEqual(result, mock_model.cuda.return_value)
+        mock_jit_load.assert_called_once_with(checkpoint_path)
+        mock_stage_checkpoint.assert_called_once_with(mock_jit_load.return_value, "cuda")
+        self.assertIs(result, mock_jit_load.return_value)
 
     def _make_cpu_dummy(self):
         """Create a CPU dummy tensor matching model_resolution, bypassing CUDA requirement."""

@@ -12,11 +12,54 @@ copying image data through CPU memory or protobuf.
 The server owns the buffers. The client maps them once per session and treats them
 as read-only.
 
+## Buffer layouts
+
+A session is a pool of identical buffers. Its fit policy, chosen when the session
+opens, decides which frames a buffer takes:
+
+- `FIT_EXACT` is the default. A frame must be exactly the session's width and height.
+- `FIT_WITHIN` takes any frame whose packed planes fit a buffer. The planes are packed
+  for the frame's own size from offset 0 (plane `c` starts at `c * width * height`),
+  so a smaller frame is not a sub-rectangle of a session-sized image. Read the frame
+  size from the reply. Bytes past the frame are unspecified.
+
+Check the accepted `fit_policy` in the session response. Older servers ignore the
+requested policy.
+
+A client that renders cameras of different sizes can therefore choose either layout:
+
+- one `FIT_EXACT` session per output size, and name the matching session on each
+  request; or
+- one `FIT_WITHIN` session sized for its largest frame, shared by every camera.
+
+A render keeps the camera's aspect ratio, so on one axis it can be larger than the
+requested size. Size a `FIT_WITHIN` session for the rendered frame, not the request.
+
+`render_camera` and `batch_render_camera` report the frame size in
+`CameraRenderOutput.image_height` and `image_width`. `render_rgb` and
+`batch_render_rgb` do not report it, so their frame must also equal the requested
+resolution.
+
+A frame that does not fit its session is rejected with `INVALID_ARGUMENT`.
+
 ## Camera batches and completion
 
-`batch_render_camera` accepts 1–8 IPC requests for one scene and session. Each item
-must set `use_cuda_ipc=true` and request only color output, using `RGB_UINT8_PLANAR`
-at the session dimensions, without bounding-box overlays.
+`batch_render_camera` accepts 1–8 IPC requests for one scene. Each item must set
+`use_cuda_ipc=true` and request only color output, using `RGB_UINT8_PLANAR`, without
+bounding-box overlays. Each item names its own session, so one batch can deliver into
+sessions of different sizes. `batch_render_rgb` accepts one session per item too.
+
+All the buffers a batch needs are reserved before any item renders. If one of its
+sessions has too few free buffers the batch is rejected, and every `released_buffer_id`
+it carried is still applied. A batch rejected as invalid (a bad field, an out-of-range
+`released_buffer_id`, or in `batch_render_camera` a requested size that does not fit its
+session) changes nothing, so its releases are not applied. In `batch_render_rgb` the size
+is checked after the render, so a frame that does not fit fails only its own item and the
+batch's releases stay applied.
+
+In `batch_render_camera`, a render one row or one column larger than the requested
+size is cropped only when the full frame does not fit the item's session, and the
+server logs one warning per camera and size when it crops.
 
 On temporal-Harmonizer servers, IPC camera batches must leave `apply_harmonizer`
 false or unset and omit `harmonizer_session_id`. Multiprocess serving is not supported.
@@ -51,6 +94,7 @@ event handles, and unmap all buffers with `cudaIpcCloseMemHandle`. Then call
 | Component     | Role                                                                                                    |
 | ------------- | ------------------------------------------------------------------------------------------------------- |
 | `IpcManager`  | Own sessions, buffers, and ready events; reserve buffers, pack images, and reclaim unpublished buffers. |
+| `IpcBatch`    | Reserve one batch's buffers across its sessions, give them back on failure, and pack frames by session. |
 | `render_pack` | Convert float HWC images directly into planar uint8 IPC buffers on the supplied CUDA stream.            |
 | `serve.py`    | Validate requests, render images, and return buffer IDs through the existing RPCs.                      |
 
@@ -91,8 +135,8 @@ runtime used by the rest of the server.
 - `NRE_CUDA_IPC_DEVICE` may pin which CUDA device index the server opens; defaults
   to device 0.
 - Buffers are fixed-size for the life of a session (sized from
-  `OpenIpcSessionRequest.requested_width/height` at open time) — a client that wants
-  to change render resolution must close and reopen the session.
+  `OpenIpcSessionRequest.requested_width/height` at open time) — a client that needs
+  larger buffers must close and reopen the session.
 - **No authentication beyond "same node, reaches the gRPC endpoint":** any co-located
   process that can call `open_ipc_session` gets `cudaIpcMemHandle_t`s mapping GPU
   memory it can then read/write directly — a broader capability than the encoded-bytes
@@ -118,6 +162,9 @@ bazel test //nurec/grpc/protos:ipc_proto_test
 
 # buffer-pool lifecycle + cross-process IPC handle roundtrip (needs a GPU)
 bazel test //nurec/libs/cuda_ipc_transport:cuda_ipc_transport_test
+
+# batch reservation and packing across sessions (no hardware)
+bazel test //nurec/libs/cuda_ipc_transport:batch_test
 ```
 
 Full end-to-end verification against the real `nurec-directdisplay` client is a

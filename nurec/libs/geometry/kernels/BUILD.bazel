@@ -30,30 +30,10 @@ slangtorch_library(
     ],
 )
 
-# Compile the Pose Slang module into a SlangTorch C++ CUDA extension
-slangtorch_library(
-    name = "pose_kernels_slang_cc",
-    srcs = ["pose_kernels.slang"],
-    extra_cmd_args = (
-        "-I$$(dirname $$(dirname $$(dirname $(location pose.slang)))) " +
-        "-I$$(dirname $$(dirname $(location //nurec/libs/slang_utils:extensions_slang))) " +
-        "-I$$(dirname $$(dirname $(location //nurec/libs/slang_utils:constants_slang)))"
-    ),
-    deps = [
-        "pose.slang",
-        "quaternion.slang",
-        "transform.slang",
-        "//nurec/libs/geometry/kernels:slang_files",
-        "//nurec/libs/slang_utils:constants_slang",
-        "//nurec/libs/slang_utils:extensions_slang",
-    ],
-)
-
 py_library(
     name = "interface",
     srcs = ["interface.py"],
     deps = [
-        ":pose_kernels_slang_cc",
         ":quaternion_slang_cc",
         pip_requirement("torch"),
     ],
@@ -70,23 +50,12 @@ py_library(
 )
 
 py_library(
-    name = "pose_utils",
-    srcs = ["pose.py"],
-    deps = [
-        ":interface",
-        pip_requirement("torch"),
-    ],
-)
-
-py_library(
     name = "pylib",
     srcs = [
         "__init__.py",
     ],
     deps = [
         ":interface",
-        ":pose_kernels_slang_cc",
-        ":pose_utils",
         ":quaternion_slang_cc",
         ":quaternion_utils",
         "//nurec/libs/slang_utils:pylib_utils",
@@ -100,15 +69,6 @@ pytest_test(
     deps = [
         ":pylib",
         ":quaternion_utils",
-    ],
-)
-
-pytest_test(
-    name = "pose_test",
-    srcs = ["pose_test.py"],
-    deps = [
-        ":pose_utils",
-        ":pylib",
     ],
 )
 

@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from collections.abc import Callable
 from typing import cast
 from unittest.mock import MagicMock
 
@@ -58,7 +59,7 @@ def _rotation_z(angle: float) -> np.ndarray:
     )
 
 
-def _trainer_config() -> TrainerConfig:
+def _trainer_config(views_per_step: float = 1.0) -> TrainerConfig:
     return TrainerConfig(
         max_epochs=1,
         check_val_every_n_epoch=1,
@@ -66,6 +67,7 @@ def _trainer_config() -> TrainerConfig:
         enable_progress_bar=False,
         num_sanity_val_steps=0,
         precision=32,
+        views_per_step=views_per_step,
     )
 
 
@@ -633,7 +635,7 @@ def test_unicycle_tracks_calib_update_step_toggles_training_and_visualizes(
 ) -> None:
     tracks = _tracks_for_unicycle_calib()
     tracks_calib = _unicycle_tracks_calib(tracks, fix_first_pose=False, fix_last_pose=False)
-    tracks_calib.config.start_global_step = 2
+    tracks_calib.start_global_step = 2
 
     tracks_calib.update_step_train_batch_start(epoch=0, global_step=1, system=None)
     assert all(not parameter.requires_grad for parameter in tracks_calib.parameters())
@@ -1028,7 +1030,7 @@ def test_unicycle_update_step_clears_the_step_cache(monkeypatch: pytest.MonkeyPa
     calib = _unicycle_tracks_calib(tracks, fix_first_pose=False, fix_last_pose=False)
     # Keep the hook's requires_grad toggle a no-op so the token stays put and only the
     # step-boundary clear can invalidate the entry.
-    calib.config.start_global_step = 0
+    calib.start_global_step = 0
     monkeypatch.setattr(calib, "_watched_tensors", lambda: (calib.xy,))
     value = calib.xy * 2.0
     calib._cache_store("probe", value, (value,))
@@ -1037,3 +1039,120 @@ def test_unicycle_update_step_clears_the_step_cache(monkeypatch: pytest.MonkeyPa
     calib.update_step_train_batch_start(epoch=0, global_step=1, system=None)
 
     assert calib._cache_lookup("probe") is None
+
+
+def _scheduled_flags(calib: BaseTracksCalib) -> list[bool]:
+    return [parameter.requires_grad for parameter in calib.parameters()]
+
+
+def _direct_start_calib(start_global_step: int) -> BaseTracksCalib:
+    calib = _direct_tracks_calib(_tracks_for_direct_calib())
+    calib.start_global_step = start_global_step
+    return calib
+
+
+def _unicycle_start_calib(start_global_step: int) -> BaseTracksCalib:
+    calib = _unicycle_tracks_calib(_tracks_for_unicycle_calib(), fix_first_pose=False, fix_last_pose=False)
+    calib.start_global_step = start_global_step
+    return calib
+
+
+_start_calib_factories = pytest.mark.parametrize(
+    "make_calib", [_direct_start_calib, _unicycle_start_calib], ids=["direct", "unicycle"]
+)
+
+
+def test_tracks_calib_reads_start_global_step_from_the_world_size_adjusted_config() -> None:
+    """With two views per step the configured step 500 becomes 250, and the hook unfreezes there."""
+    calib = DirectTracksCalib(
+        config=OmegaConf.create(
+            {"visualize": False, "start_global_step": 500, "fix_first_pose": False, "fix_last_pose": False}
+        ),
+        trainer_config=_trainer_config(views_per_step=2.0),
+        cuboid_tracks=_tracks_for_direct_calib(),
+    )
+
+    assert calib.start_global_step == calib.config.start_global_step == 250
+    for step in (249, 250):
+        calib.update_step_train_batch_start(epoch=0, global_step=step, system=MagicMock(logger_enabled=False))
+        flags = _scheduled_flags(calib)
+        assert flags and all(flag == (step >= 250) for flag in flags)
+
+
+@_start_calib_factories
+@pytest.mark.parametrize(
+    "steps",
+    [[0, 1, 2, 3, 4, 5], [3, 4, 5], [0, 4, 1, 5]],
+    ids=["from_scratch", "resume_after_start", "step_goes_back"],
+)
+def test_tracks_calib_unfreezes_exactly_at_start_global_step(
+    make_calib: Callable[[int], BaseTracksCalib], steps: list[int]
+) -> None:
+    """The parameters train from start_global_step on, whatever order the steps come in."""
+    start_global_step = 3
+    calib = make_calib(start_global_step)
+
+    for step in steps:
+        calib.update_step_train_batch_start(epoch=0, global_step=step, system=MagicMock(logger_enabled=False))
+        flags = _scheduled_flags(calib)
+        assert flags and all(flag == (step >= start_global_step) for flag in flags)
+
+
+@_start_calib_factories
+def test_tracks_calib_sets_requires_grad_only_when_the_state_changes(
+    make_calib: Callable[[int], BaseTracksCalib], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calib = make_calib(3)
+    walk = MagicMock(wraps=calib.parameters)
+    monkeypatch.setattr(calib, "parameters", walk)
+
+    for step in range(6):
+        calib.update_step_train_batch_start(epoch=0, global_step=step, system=MagicMock(logger_enabled=False))
+
+    # Once at the first step, once at start_global_step.
+    assert walk.call_count == 2
+
+
+def test_unicycle_tracks_calib_without_a_start_step_never_trains() -> None:
+    calib = _unicycle_tracks_calib(_tracks_for_unicycle_calib(), fix_first_pose=False, fix_last_pose=False)
+    assert calib.start_global_step == -1
+
+    for step in (0, 1, 1000):
+        calib.update_step_train_batch_start(epoch=0, global_step=step, system=None)
+        assert not any(_scheduled_flags(calib))
+
+
+@_start_calib_factories
+@pytest.mark.parametrize("resume_step", [1, 3, 5])
+def test_tracks_calib_requires_grad_is_right_after_a_resume(
+    make_calib: Callable[[int], BaseTracksCalib], resume_step: int
+) -> None:
+    """A resumed run builds fresh modules and loads the checkpoint, so its first step has to set the state."""
+    start_global_step = 3
+    trained = make_calib(start_global_step)
+    for step in range(resume_step):
+        trained.update_step_train_batch_start(epoch=0, global_step=step, system=MagicMock(logger_enabled=False))
+
+    resumed = make_calib(start_global_step)
+    # A fresh parameter requires grad, so a resume before start_global_step has to freeze it.
+    assert all(_scheduled_flags(resumed))
+    resumed.load_state_dict(trained.state_dict(), assign=True)
+    for step in range(resume_step, resume_step + 3):
+        resumed.update_step_train_batch_start(epoch=0, global_step=step, system=MagicMock(logger_enabled=False))
+        flags = _scheduled_flags(resumed)
+        assert flags and all(flag == (step >= start_global_step) for flag in flags)
+
+
+def test_tracks_calib_state_survives_a_state_dict_load_mid_run() -> None:
+    """Loading with assign=True replaces the parameters but keeps their requires_grad, which the state follows."""
+    start_global_step = 3
+    calib, source = _direct_start_calib(start_global_step), _direct_start_calib(start_global_step)
+    for step in range(start_global_step - 1):
+        calib.update_step_train_batch_start(epoch=0, global_step=step, system=MagicMock(logger_enabled=False))
+    # The source parameters still require grad, the loaded ones keep the frozen flag.
+    calib.load_state_dict(source.state_dict(), assign=True)
+
+    for step in (start_global_step - 1, start_global_step):
+        calib.update_step_train_batch_start(epoch=0, global_step=step, system=MagicMock(logger_enabled=False))
+        flags = _scheduled_flags(calib)
+        assert flags and all(flag == (step >= start_global_step) for flag in flags)

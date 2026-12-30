@@ -482,3 +482,29 @@ diff --git a/python/private/venv_runfiles.bzl b/python/private/venv_runfiles.bzl
  
  def _get_file_venv_path(ctx, f, site_packages_root):
      """Computes a file's venv_path if it's under the site_packages_root.
+diff --git a/python/private/pypi/simpleapi_download.bzl b/python/private/pypi/simpleapi_download.bzl
+--- a/python/private/pypi/simpleapi_download.bzl
++++ b/python/private/pypi/simpleapi_download.bzl
+@@ -137,7 +137,7 @@
+         index_urls.append(default_index)
+ 
+     index_url_overrides = index_url_overrides or {}
+-    if index_url_overrides or len(index_urls) == 1:
++    if len(index_urls) == 1 or (index_url_overrides and all([pkg in index_url_overrides for pkg in sources])):
+         # Let's not call the index at all and just assume that all of the overrides have been
+         # specified or there is only a single index and there is no need to download anything
+         return {
+@@ -169,7 +169,12 @@
+     for index_url, download in downloads.items():
+         results[index_url] = download.wait()
+ 
+-    found_on_index = {}
++    # Keep normal index discovery for packages without an explicit override.
++    found_on_index = {
++        pkg: _normalize_url("{}/{}/".format(index_url_overrides[pkg], pkg.replace("_", "-")))
++        for pkg in sources
++        if pkg in index_url_overrides
++    }
+     for index_url, result in results.items():
+         for pkg in sources:
+             if pkg in found_on_index:

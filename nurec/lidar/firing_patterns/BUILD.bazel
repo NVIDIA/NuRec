@@ -23,11 +23,24 @@ py_library(
 )
 
 py_library(
+    name = "matching",
+    srcs = ["matching.py"],
+    deps = [
+        ":templates",
+        pip_requirement("numpy"),
+        pip_requirement("scipy"),
+    ],
+)
+
+py_library(
     name = "recovery",
     srcs = ["recovery.py"],
     deps = [
+        ":matching",
+        ":templates",
         "//nurec/lidar:pylib",
         pip_requirement("numpy"),
+        pip_requirement("scipy"),
     ],
 )
 
@@ -67,12 +80,26 @@ pytest_test(
 )
 
 pytest_test(
+    name = "matching_test",
+    size = "small",
+    srcs = ["matching_test.py"],
+    deps = [
+        ":matching",
+        pip_requirement("numpy"),
+    ],
+)
+
+pytest_test(
     name = "recovery_test",
     size = "small",
     srcs = ["recovery_test.py"],
+    shard_count = 3,
     deps = [
+        ":matching",
         ":recovery",
+        ":templates",
         pip_requirement("numpy"),
+        pip_requirement("scipy"),
     ],
 )
 

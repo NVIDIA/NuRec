@@ -1,0 +1,114 @@
+# @package _global_
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# instant_nurec_position_lr_5.06e-5_albedo_lr_2.5e-4 with two changes, both for the shortened run (car2sim_15k, 15k
+# optimizer steps): a late anneal of the density and scale rates, and the scale rate doubled
+# (optimizers.2.params.scales.args.lr 0.005 -> 0.01). The positions and the colour groups are unchanged.
+#
+# The late anneal: both groups train at their full rate until config step 20,000 and then decay exponentially to a
+# tenth of it at config step 30,000 (the last third of the run). Why: in the shortened run the remaining loss against
+# the 30k reference sits in the smooth, bright tiles (road, sidewalk, sky, walls above 35 dB), where the opacity and
+# scale jitter of a constant-rate Adam shows. Annealing only the last third keeps the full rate for the rows the warm-up
+# cull regrows (an anneal over the whole run costs 0.25 dB there) and removes the end-of-run jitter: +0.17 / +0.10 /
+# +0.08 dB frame PSNR and +0.23 / +0.17 / +0.21 dB tile-mean PSNR on three held-out clips, a seed pair agreeing, no
+# training-time cost (measured with the scale rate at 0.005).
+#
+# The doubled scale rate. Why: in the shortened run the background splats end about twice the 30k reference's size and
+# fainter at an equal row count. Penalising the scales shrank them and lost quality, and resting the population changed
+# nothing; a doubled scale rate lets the scales travel as far as they do in the 30k run. Measured on six clips against
+# the same recipe with the 0.005 rate (and the late anneal): +0.03 to +0.11 dB frame PSNR on every clip (six-clip mean
+# +0.057), tile-mean PSNR -0.06 to +0.12, at -5 to +12 s per run; the dynamic tiles of three clips lose 0.1 to 0.2 dB.
+# Four times the rate (0.02) overshoots and loses the brightest tiles.
+#
+# Step units: the milestone and the decay length are config steps (written on the 30k-step scale; the trainer divides
+# them by training_step_scaling_factor with the rest of the schedule, so in car2sim_15k the anneal runs over trainer
+# steps 10,000 to 15,000).
+#
+# The full optimizer list is one atomic option because OmegaConf replaces
+# optimizer lists instead of merging individual parameter entries.
+
+model:
+  layers:
+    background:
+      optimizers:
+        - name: ${model.gaussian_optimizer_name}
+          args:
+            lr: 0.01
+            eps: 1.e-15
+            betas: [0.9, 0.99]
+          params:
+            positions:
+              args:
+                lr: 5.06e-5
+          scheduler:
+            name: ExponentialLR
+            interval: step
+            args:
+              gamma: ${calc_exp_lr_decay_rate:0.01,${mul:${trainer.max_epochs},${dataset.n_samples_per_epoch}}}
+        - name: ${model.gaussian_density_optimizer_name}
+          args:
+            lr: 0.01
+            eps: 1.e-15
+            betas: [0.9, 0.99]
+          params:
+            densities:
+              args:
+                lr: 0.05
+          scheduler:
+            name: SequentialLR
+            interval: step
+            milestones: [20000]
+            schedulers:
+              - name: ConstantLR
+                args:
+                  factor: 1.0
+                  total_iters: 20000
+              - name: ExponentialLR
+                args:
+                  gamma: ${calc_exp_lr_decay_rate:0.1,10000}
+        - name: ${model.gaussian_scale_optimizer_name}
+          args:
+            lr: 0.01
+            eps: 1.e-15
+            betas: [0.9, 0.99]
+          params:
+            scales:
+              args:
+                lr: 0.01 # twice the 0.005 the late anneal was first measured with
+          scheduler:
+            name: SequentialLR
+            interval: step
+            milestones: [20000]
+            schedulers:
+              - name: ConstantLR
+                args:
+                  factor: 1.0
+                  total_iters: 20000
+              - name: ExponentialLR
+                args:
+                  gamma: ${calc_exp_lr_decay_rate:0.1,10000}
+        - name: ${model.gaussian_optimizer_name}
+          args:
+            lr: 0.01
+            eps: 1.e-15
+            betas: [0.9, 0.99]
+          params:
+            features_albedo:
+              args:
+                lr: 0.00025
+            features_specular:
+              args:
+                lr: ${div:0.0025,20}
+            rotations:
+              args:
+                lr: 0.001
+            extra_signal:
+              args:
+                lr: 0.01
+            camera_extra_signal:
+              args:
+                lr: 0.01
+            lidar_extra_signal:
+              args:
+                lr: 0.01

@@ -745,6 +745,31 @@ class ExportGaussianUsdAssetPPISPOrchestrationTest(unittest.TestCase):
                             self.assertTrue(all(len(index) <= 2 for index in indices))
                             torch.testing.assert_close(torch.cat(indices).sort().values, torch.arange(6))
 
+    def test_lidar_only_layers_are_not_exported(self) -> None:
+        # Simuli split: `background_depth` is rendered only for LiDAR, so the camera-facing stage omits it.
+        camera_node, lidar_node = object(), object()
+        system = _FakeGaussiansSystem()
+        system.model.config.lidar_layers = ["background_depth"]
+        cast(Any, system.model).gaussians_nodes = {"background": camera_node, "background_depth": lidar_node}
+        attributes = SimpleNamespace(positions=np.zeros((2, 3), dtype=np.float32))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with (
+                patch.object(gaussian_usd_asset_module, "GaussianExportAccessor") as accessor_cls,
+                patch.object(gaussian_usd_asset_module, "export_gaussians_as_usd_asset", return_value=[]),
+                patch.object(gaussian_usd_asset_module, "run_sh_match_optimization"),
+            ):
+                accessor_cls.return_value.get_capabilities.return_value = SimpleNamespace(
+                    has_rigid_tracks=False,
+                    has_deformation=False,
+                    has_temporal_appearance=False,
+                )
+                accessor_cls.return_value.get_attributes_at_timestamp.return_value = (attributes, None, None)
+                self._invoke_export(
+                    tmpdir=tmpdir, datasource=_FakeDatasource(), scene_radiance_scale=1.0, system=system
+                )
+        exported_nodes = [call.args[0] for call in accessor_cls.call_args_list]
+        self.assertEqual(exported_nodes, [camera_node])
+
     def test_usdz_size_estimate_includes_synthesized_arrays(self) -> None:
         n = 4
         attributes = SimpleNamespace(

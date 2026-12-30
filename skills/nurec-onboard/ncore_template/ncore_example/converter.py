@@ -62,6 +62,7 @@ from ncore.data import (
 )
 from ncore.data.v4 import (
     CameraSensorComponent,
+    ComponentGroupAssignments,
     CuboidsComponent,
     IntrinsicsComponent,
     LidarSensorComponent,
@@ -72,13 +73,12 @@ from ncore.data.v4 import (
     SequenceComponentGroupsWriter,
 )
 from ncore.data_converter import FileBasedDataConverter, FileBasedDataConverterConfig
-from ncore.impl.common.transformations import (  # noqa: F401 -- re-exported for real converters
+from ncore.geometry import (  # noqa: F401 -- re-exported for real converters
     HalfClosedInterval,
     PoseInterpolator,
     se3_inverse,
     time_bounds,
-)  # internal API; no public equivalent yet
-from ncore.impl.data.v4.types import ComponentGroupAssignments  # internal API; no public equivalent yet
+)
 
 from ncore_example.utils import (  # noqa: F401 -- re-exported for real converters
     bin_per_ray_to_columns,
@@ -86,7 +86,6 @@ from ncore_example.utils import (  # noqa: F401 -- re-exported for real converte
     build_pinhole_model_from_opencv_K_D,
     check_cuboid_track_timestamps,
     cuboid_track_sample_timestamps,
-    sanitize_sequence_id,
     solve_static_extrinsic_mean,
     verify_camera_model_projection,
 )
@@ -233,8 +232,8 @@ class ExampleConverter(FileBasedDataConverter):
         """
         # --- FILL IN: Return the list of sequence IDs your dataset exposes. ---
         # Real converters scan config.root_dir (subdirectories, manifest, dataset
-        # index, ...), pass each source name through sanitize_sequence_id(), and
-        # return the sanitized IDs. Each returned ID is passed to convert_sequence().
+        # index, ...) and return IDs free of path separators and whitespace. Each
+        # returned ID is passed to convert_sequence().
         return ["example_sequence_001"]
 
     @staticmethod
@@ -252,8 +251,8 @@ class ExampleConverter(FileBasedDataConverter):
         # (e.g. load calibration, open a dataset index) that all sequences will use.
         #
         # TIP: NCore provides shared utilities for real converters in
-        # ncore.impl.common.transformations: se3_inverse, transform_point_cloud,
-        # transform_bbox, PoseInterpolator, MotionCompensator, time_bounds.
+        # ncore.geometry: se3_inverse, transform_point_cloud, transform_bbox,
+        # PoseInterpolator, PoseGraphInterpolator, MotionCompensator, time_bounds.
         return ExampleConverter(config)
 
     def convert_sequence(self, sequence_id: str) -> None:
@@ -310,6 +309,7 @@ class ExampleConverter(FileBasedDataConverter):
             sequence_id=sequence_id,
             sequence_timestamp_interval_us=sequence_timestamp_interval_us,
             store_type=self.store_type,
+            zarr_format=self.zarr_format,
             generic_meta_data={"source": "ncore_example"},  # FILL IN: update source tag
         )
 
@@ -353,7 +353,7 @@ class ExampleConverter(FileBasedDataConverter):
 
         FILL IN: collect ``(modality_min, modality_max)`` from every
         required modality, then intersect.  Optionally apply ``--seek-sec``
-        / ``--duration-sec`` via ``ncore.impl.common.transformations.time_bounds``.
+        / ``--duration-sec`` via ``ncore.geometry.time_bounds``.
         """
         t_start_us, t_end_us = 0, 100_000  # FILL IN: replace with real per-modality intersection logic
 
@@ -381,8 +381,8 @@ class ExampleConverter(FileBasedDataConverter):
 
         NCore expects rig->world as a *dynamic* pose (multiple 4x4 matrices
         with timestamps_us). The world->world_global *static* pose is optional
-        as of NuRec 26.04 (defaults to identity when absent) but recommended for
-        a global CRS; see inline comment below for details.
+        (NuRec defaults it to identity when absent) but recommended for a
+        global CRS; see inline comment below for details.
 
         Pose trajectory density:
             NuRec interpolates rig->world at every per-ray LiDAR timestamp during
@@ -404,7 +404,7 @@ class ExampleConverter(FileBasedDataConverter):
 
         Constraint: timestamps_us[0] must equal the sequence interval start
         and timestamps_us[-1] must equal the inclusive end (interval.stop - 1).
-        If these don't match, the writer raises an AssertionError.
+        If these don't match, the writer raises a ValueError.
 
         Args:
             store_writer: V4 sequence writer to register the PosesComponent on.
@@ -446,7 +446,7 @@ class ExampleConverter(FileBasedDataConverter):
         # Use the canonical re-referencing pattern (preserves absolute frame-0
         # pose in world->world_global):
         #
-        #   from ncore.impl.common.transformations import se3_inverse
+        #   from ncore.geometry import se3_inverse
         #   T_world_world_global = poses_f64[0].copy()   # float64, store below
         #   poses_f64 = se3_inverse(T_world_world_global)[None] @ poses_f64
         #   poses_f32 = poses_f64.astype(np.float32)
@@ -456,14 +456,10 @@ class ExampleConverter(FileBasedDataConverter):
         #   #     pose=T_world_world_global,   # float64
         #   # )
         #
-        # As of NuRec 26.04 the world->world_global edge is OPTIONAL: when
-        # absent NuRec defaults it to identity float64. Storing it is still
-        # recommended for datasets with a global CRS because NuRec reads it for
-        # scene extent, geo-location, and USDZ export. The simpler
-        # `T_ref_inv = inv(poses[0])` variant with world->world_global = identity
-        # re-references the dynamic trajectory identically but throws away the
-        # absolute frame-0 pose, which is lossy for datasets with a global CRS
-        # (ECEF/UTM/map-aligned).
+        # The simpler `T_ref_inv = inv(poses[0])` variant with
+        # world->world_global = identity re-references the dynamic trajectory
+        # identically but throws away the absolute frame-0 pose, which is lossy
+        # for datasets with a global CRS (ECEF/UTM/map-aligned).
         #
         # Without re-referencing at all, raw global coordinates (GPS/UTM/ENU at
         # 10+ km) lose precision in float32, causing motion-compensation
@@ -479,10 +475,10 @@ class ExampleConverter(FileBasedDataConverter):
             poses=T_rig_worlds,
             timestamps_us=timestamps_us,
         )
-        # Store world->world_global static pose. As of NuRec 26.04 this edge is
-        # OPTIONAL: when absent NuRec defaults it to identity float64. Storing it
-        # is still recommended for datasets with a global CRS because NuRec reads
-        # it for scene extent, geo-location, and USDZ export. Replace the identity
+        # OPTIONAL: Store the world->world_global static pose. When absent,
+        # NuRec defaults it to identity float64. Storing it is still
+        # recommended for datasets with a global CRS because NuRec reads it for
+        # scene extent, geo-location, and USDZ export. Replace the identity
         # below with the actual world->world_global transform (4x4 SE3) if your
         # dataset provides one (e.g. ECEF); omit this call entirely for plain
         # reconstruction with no global frame.
@@ -755,6 +751,13 @@ class ExampleConverter(FileBasedDataConverter):
             fisheye_probe_image_points,
         )
 
+        # FILL IN: Set linear_cde to [c, d, e] of the linear term
+        # [[c, d], [e, 1]] and tangential_coeffs to [t0, t1] (pixels) from the
+        # source calibration. The skeleton values are the defaults: [1, 0, 0]
+        # is the identity linear term and [0, 0] means no tangential
+        # distortion. Non-zero tangential_coeffs require max_angle < pi/2, and
+        # NCore readers older than 19.9 silently ignore them, so NuRec releases
+        # pinned to such NCore versions render without tangential distortion.
         ftheta_params = FThetaCameraModelParameters(
             resolution=np.array([1920, 1080], dtype=np.uint64),
             shutter_type=ShutterType.GLOBAL,
@@ -763,6 +766,8 @@ class ExampleConverter(FileBasedDataConverter):
             pixeldist_to_angle_poly=np.array([0.0, 1.0 / 500.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32),
             angle_to_pixeldist_poly=np.array([0.0, 500.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32),
             max_angle=np.pi / 2.0,
+            linear_cde=np.array([1.0, 0.0, 0.0], dtype=np.float32),
+            tangential_coeffs=np.array([0.0, 0.0], dtype=np.float32),
         )
         # FILL IN: Compute expected image points from the source FTheta
         # calibration. The skeleton uses a linear angle->pixel-distance
@@ -770,6 +775,9 @@ class ExampleConverter(FileBasedDataConverter):
         # stored principal_point by +0.5 internally, so its image points are
         # expressed about (principal_point + 0.5); the +0.5 here matches that.
         # Mirror it only when your source convention matches this skeleton.
+        # With a non-identity linear_cde or non-zero tangential_coeffs, the
+        # expected points must come from the source's full projection, not
+        # from the radial polynomial alone.
         ftheta_radius = 500.0 * theta
         ftheta_probe_image_points = np.column_stack(
             [
@@ -1309,6 +1317,13 @@ def _ctx_to_config(ctx: click.Context, **subcommand_kwargs) -> dict:
     help="Port for debugpy to listen on",
 )
 @click.option(
+    "--zarr-format",
+    type=click.Choice(["2", "3"]),
+    default="2",
+    callback=lambda _ctx, _param, value: int(value),
+    help="On-disk zarr format of written component stores (format 3 needs NCore >= 20 and zarr-python >= 3 to write and read)",
+)
+@click.option(
     "--seek-sec",
     default=None,
     type=click.FloatRange(min=0.0),
@@ -1372,8 +1387,8 @@ def cli(
 
     Use subcommands (e.g. example) to select the source format. Shared options
     include --root-dir, --output-dir, time restriction (--seek-sec, --duration-sec),
-    sensor selection (--no-cameras, --camera-id, etc.), and --verbose / --debug /
-    --debug-port.
+    sensor selection (--no-cameras, --camera-id, etc.), the output zarr format
+    (--zarr-format), and --verbose / --debug / --debug-port.
 
     Args:
         ctx: Click context; receives group options in ctx.obj.

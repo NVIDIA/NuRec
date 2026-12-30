@@ -214,7 +214,7 @@ class CodexConfigTest(unittest.TestCase):
                     self.assertNotIn("deny", value)
 
     def test_adds_docker_socket_only_when_required(self) -> None:
-        """Add the Docker socket allowlist only for Docker-backed manifests."""
+        """Add the Docker socket allowlist only for Docker-backed targets."""
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             repo = root / "repo"

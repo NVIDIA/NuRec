@@ -14,7 +14,7 @@ import torch
 
 from pytorch_lightning import LightningModule
 
-from nurec.systems.base import BaseSystem, BaseSystemSO
+from nurec.systems.base import _GLOBAL_RNG_STATES_KEY, BaseSystem, BaseSystemSO
 from nurec.utils.cuda_rng import get_cuda_generator
 from nurec.utils.training_rng import capture_global_rng_state, preserve_training_rng_state, restore_global_rng_state
 
@@ -146,7 +146,7 @@ def test_rank_selects_its_own_global_stream():
         system.trainer_config.world_size = 2
         BaseSystem.on_save_checkpoint(system, checkpoint)
         # Distributed gathering stores RNG records in global-rank order.
-        checkpoint["nre.rng.global_states"] = states
+        checkpoint[_GLOBAL_RNG_STATES_KEY] = states
         system.trainer_config.world_size = 3
         for rank in (0, 1):
             system.global_rank = rank
@@ -159,7 +159,7 @@ def test_rank_selects_its_own_global_stream():
         BaseSystem.on_load_checkpoint(system, checkpoint)
         _assert_same(_draw(device), expected_new_rank)
 
-        checkpoint["nre.rng.global_states"] = states[:1]
+        checkpoint[_GLOBAL_RNG_STATES_KEY] = states[:1]
         system.global_rank = 1
         with pytest.raises(ValueError, match="no global RNG state for rank 1"):
             BaseSystem.on_load_checkpoint(system, checkpoint)
@@ -175,6 +175,7 @@ def test_missing_or_weights_only_global_state_leaves_new_streams_unchanged(weigh
         BaseSystem.on_save_checkpoint(system, checkpoint)
         if not weights_only:
             del checkpoint["nre.rng.global_states"]
+            del checkpoint["nurec.rng.global_states"]
 
         # A weights-only load or absent RNG record retains streams initialized for the current run.
         _seed(777, device)
@@ -194,3 +195,68 @@ def test_cpu_capture_does_not_initialize_cuda(monkeypatch):
     assert state["torch_cuda"] is None
     with pytest.raises(ValueError, match="Unsupported global RNG checkpoint schema"):
         restore_global_rng_state({**state, "schema": -1}, torch.device("cpu"))
+
+
+def test_writer_emits_both_original_consumer_keys_from_one_capture(device, monkeypatch):
+    calls = []
+
+    def capture_once(selected_device):
+        calls.append(selected_device)
+        return capture_global_rng_state(selected_device)
+
+    monkeypatch.setattr("nurec.systems.base.capture_global_rng_state", capture_once)
+    _seed(42, device)
+    checkpoint = {"state_dict": {}}
+    BaseSystem.on_save_checkpoint(_system(device), checkpoint)
+    expected = _draw(device)
+    assert calls == [device]
+    assert checkpoint["nre.rng.global_states"] is checkpoint["nurec.rng.global_states"]
+    # Literal keys deliberately model the two original consumers; importing
+    # the writer constant here would hide another incompatible key rename.
+    for key in ("nre.rng.global_states", "nurec.rng.global_states"):
+        _seed(777, device)
+        restore_global_rng_state(checkpoint[key][0], device)
+        actual = _draw(device)
+        _assert_same(actual[:3], expected[:3])
+        if device.type == "cuda":
+            torch.testing.assert_close(actual[3], expected[3], atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("key", ["nre.rng.global_states", "nurec.rng.global_states"])
+def test_reader_accepts_each_original_literal_key(device, key):
+    _seed(42, device)
+    checkpoint = {"state_dict": {}}
+    BaseSystem.on_save_checkpoint(_system(device), checkpoint)
+    expected = _draw(device)
+    other = "nurec.rng.global_states" if key == "nre.rng.global_states" else "nre.rng.global_states"
+    del checkpoint[other]
+    _seed(777, device)
+    BaseSystem.on_load_checkpoint(_system(device), checkpoint)
+    _assert_same(_draw(device), expected)
+
+
+def test_main_key_wins_conflicting_alias_and_malformed_main_never_falls_back():
+    device = torch.device("cpu")
+    with preserve_training_rng_state(device):
+        _seed(42, device)
+        checkpoint = {"state_dict": {}}
+        BaseSystem.on_save_checkpoint(_system(device), checkpoint)
+        expected = _draw(device)
+        _seed(777, device)
+        checkpoint["nurec.rng.global_states"] = [capture_global_rng_state(device)]
+        BaseSystem.on_load_checkpoint(_system(device), checkpoint)
+        _assert_same(_draw(device), expected)
+        checkpoint["nre.rng.global_states"] = [{"schema": -1}]
+        with pytest.raises(ValueError, match="Unsupported global RNG checkpoint schema"):
+            BaseSystem.on_load_checkpoint(_system(device), checkpoint)
+
+
+@pytest.mark.parametrize("malformed", [None, {}, "not rank records"])
+def test_malformed_main_rng_envelope_is_not_replaced_by_valid_alias(malformed):
+    device = torch.device("cpu")
+    with preserve_training_rng_state(device):
+        checkpoint = {"state_dict": {}}
+        BaseSystem.on_save_checkpoint(_system(device), checkpoint)
+        checkpoint["nre.rng.global_states"] = malformed
+        with pytest.raises(ValueError, match="rank-indexed sequence"):
+            BaseSystem.on_load_checkpoint(_system(device), checkpoint)

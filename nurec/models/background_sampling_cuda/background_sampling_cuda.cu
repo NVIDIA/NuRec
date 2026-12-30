@@ -23,6 +23,76 @@ constexpr int64_t kThreadsPerBlock          = 256;
 // corner arithmetic to remain bit-exact.
 constexpr float kCubemapCornerScale = 1.0F / static_cast<float>(kCubemapCornerSourceCount);
 
+// Keep cubemap sampling aligned with gsplat/scene/kernels/cuda/csrc/env_map_sample.cu.
+// This path rotates a shared direction grid per view; the fused op accepts one rotation.
+__global__ void sample_camera_env_map_kernel(
+    float const* __restrict__ textures,
+    float const* __restrict__ directions,
+    float const* __restrict__ rotations,
+    float* __restrict__ output,
+    int64_t pixels, int64_t count, int64_t direction_stride,
+    int64_t height, int64_t width, bool cubemap, float face_scale) {
+    int64_t const i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) {
+        return;
+    }
+    float const* const d = directions + (i % pixels) * direction_stride;
+    float const* const q = rotations + (i / pixels) * 4;
+    float const ux       = q[1] * d[2] - q[2] * d[1];
+    float const uy       = q[2] * d[0] - q[0] * d[2];
+    float const uz       = q[0] * d[1] - q[1] * d[0];
+    float const wx       = d[0] + 2 * (q[3] * ux + q[1] * uz - q[2] * uy);
+    float const wy       = d[1] + 2 * (q[3] * uy + q[2] * ux - q[0] * uz);
+    float const wz       = d[2] + 2 * (q[3] * uz + q[0] * uy - q[1] * ux);
+    // NuRec world axes to the environment map's OpenGL axes.
+    float const x = -wy, y = wz, z = -wx;
+    int face = 0;
+    float tx, ty;
+    if (cubemap) {
+        float const ax = fabsf(x), ay = fabsf(y), az = fabsf(z);
+        float sc, tc, ma;
+        if (ax >= ay && ax >= az) {
+            face = x > 0 ? 0 : 1;
+            sc   = x > 0 ? -z : z;
+            tc   = -y;
+            ma   = ax;
+        } else if (ay >= az) {
+            face = y > 0 ? 2 : 3;
+            sc   = x;
+            tc   = y > 0 ? z : -z;
+            ma   = ay;
+        } else {
+            face = z > 0 ? 4 : 5;
+            sc   = z > 0 ? x : -x;
+            tc   = -y;
+            ma   = az;
+        }
+        ma = fmaxf(ma, 1.1920929e-7F);
+        tx = ((sc * face_scale / ma + 1) * width - 1) * .5F;
+        ty = ((tc * face_scale / ma + 1) * height - 1) * .5F;
+    } else {
+        float constexpr pi = 3.14159265358979323846F;
+        float const norm   = sqrtf(x * x + y * y + z * z);
+        float const u      = acosf(fminf(1.F, fmaxf(-1.F, z / norm))) / pi * 2 - 1;
+        float const v      = atan2f(x, y) / pi;
+        tx                 = (u - floorf(u)) * width - .5F;
+        ty                 = (v - floorf(v)) * height - .5F;
+    }
+    int64_t const x0 = static_cast<int64_t>(floorf(tx)), y0 = static_cast<int64_t>(floorf(ty));
+    float const fx = tx - x0, fy = ty - y0;
+    int64_t const xa = cubemap ? min(width - 1, max(int64_t{0}, x0)) : (x0 + width) % width;
+    int64_t const xb = cubemap ? min(width - 1, max(int64_t{0}, x0 + 1)) : (x0 + 1 + width) % width;
+    int64_t const ya = cubemap ? min(height - 1, max(int64_t{0}, y0)) : (y0 + height) % height;
+    int64_t const yb = cubemap ? min(height - 1, max(int64_t{0}, y0 + 1)) : (y0 + 1 + height) % height;
+    for (int channel = 0; channel < 3; ++channel) {
+        float const aa          = textures[((face * height + ya) * width + xa) * 3 + channel];
+        float const ab          = textures[((face * height + ya) * width + xb) * 3 + channel];
+        float const ba          = textures[((face * height + yb) * width + xa) * 3 + channel];
+        float const bb          = textures[((face * height + yb) * width + xb) * 3 + channel];
+        output[i * 3 + channel] = (1 - fy) * ((1 - fx) * aa + fx * ab) + fy * ((1 - fx) * ba + fx * bb);
+    }
+}
+
 __global__ void pad_cubemap_forward_kernel(
     float const* __restrict__ cubemap,
     int64_t const* __restrict__ border_source_indices,
@@ -163,6 +233,47 @@ void record_stream(torch::Tensor const& tensor, c10::cuda::CUDAStream const& str
 }
 
 } // namespace
+
+torch::Tensor sample_camera_env_map_cuda(
+    torch::Tensor const& textures,
+    torch::Tensor const& directions,
+    torch::Tensor const& rotations,
+    bool cubemap,
+    float face_scale) {
+    torch::TensorArg textures_arg{textures, "textures", 1};
+    torch::TensorArg directions_arg{directions, "directions", 2};
+    torch::TensorArg rotations_arg{rotations, "rotations", 3};
+    torch::checkDim(__func__, textures_arg, 4);
+    torch::checkDim(__func__, directions_arg, 2);
+    torch::checkDim(__func__, rotations_arg, 2);
+    check_cuda_float_tensor(__func__, textures_arg, textures);
+    check_cuda_float_tensor(__func__, rotations_arg, rotations);
+    torch::checkScalarType(__func__, directions_arg, torch::kFloat);
+    torch::checkDeviceType(__func__, {directions}, torch::kCUDA);
+    torch::checkAllSameGPU(__func__, {textures_arg, directions_arg, rotations_arg});
+    TORCH_CHECK(directions.size(1) == 3 && directions.stride(1) == 1, "directions must have shape [P, 3] with contiguous channels");
+    TORCH_CHECK(rotations.size(1) == 4, "rotations must have shape [B, 4]");
+    TORCH_CHECK(textures.size(0) == (cubemap ? 6 : 1) && textures.size(3) == 3,
+                "textures must have shape [6, H, W, 3] or [1, H, W, 3]");
+    TORCH_CHECK(textures.size(1) > 0 && textures.size(2) > 0, "texture dimensions must be positive");
+    int64_t const pixels = directions.size(0);
+    int64_t const count  = pixels * rotations.size(0);
+    c10::cuda::OptionalCUDAGuard const device_guard(torch::device_of(directions));
+    c10::cuda::CUDAStream const stream = c10::cuda::getCurrentCUDAStream(directions.get_device());
+    torch::Tensor output               = torch::empty({count, 3}, directions.options());
+    if (count > 0) {
+        record_stream(textures, stream);
+        record_stream(directions, stream);
+        record_stream(rotations, stream);
+        record_stream(output, stream);
+        sample_camera_env_map_kernel<<<blocks_for(count), kThreadsPerBlock, 0, stream>>>(
+            textures.data_ptr<float>(), directions.data_ptr<float>(), rotations.data_ptr<float>(),
+            output.data_ptr<float>(), pixels, count, directions.stride(0),
+            textures.size(1), textures.size(2), cubemap, face_scale);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+    return output;
+}
 
 torch::Tensor pad_cubemap_forward_cuda(
     torch::Tensor const& cubemap,

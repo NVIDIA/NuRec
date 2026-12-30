@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import json
-import shutil
 import subprocess
 import unittest
 
@@ -154,39 +153,33 @@ class ClaudeLauncherIntegrationTest(LauncherTestBase):
         self.assertIn("NUREC_WORKDIR must differ from data.path", result.stdout)
         self.assertFalse((self.workdir / "nurec-bazel").exists())
         self.input_path.write_text(f"data:\n  name: sample\n  path: {self.data}\n")
-        result = self._run("--agent", "claude", "--preflight-only", extra_env={"NUREC_WORKDIR": str(self.nre_root)})
+        result = self._run("--agent", "claude", "--preflight-only", extra_env={"NUREC_WORKDIR": str(self.nurec_root)})
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("NUREC_WORKDIR must differ from the source checkout", result.stdout)
 
-    def test_release_digest_is_preserved_and_invalid_pins_are_rejected(self) -> None:
-        """Never silently weaken a documented digest pin to a mutable tag."""
+    def test_override_digest_is_preserved_and_invalid_pins_are_rejected(self) -> None:
+        """Never silently weaken an explicit digest pin to a mutable tag."""
         repository = "ghcr.io/nvidia/nurec/nurec_dev_deps"
         digest = "sha256:" + "a" * 64
-        guide = self.software_guide
+        base_input = self.input_path.read_text()
         for pin in (f"{repository}:test-release@{digest}", f"{repository}@{digest}"):
             with self.subTest(pin=pin):
-                guide.write_text(pin)
+                self.input_path.write_text(base_input + f"nurec:\n  dev_deps_image: {pin}\n")
                 result = self._run("--agent", "claude", "--preflight-only")
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertIn(f"NuRec source/image pair: {self.nre_root} / {pin}", result.stdout)
+                self.assertIn(f"NuRec source/image pair: {self.nurec_root} / {pin}", result.stdout)
                 self.assertIn(f"NuRec dev dependencies image is pullable: {pin}", result.stdout)
-        for pin in (f"{repository}:latest@{digest}", f"{repository}:test-release@sha256:bad"):
+        for pin in (
+            f"{repository}:latest@{digest}",
+            f"{repository}:test-release@sha256:bad",
+            f"{repository}:latest",
+            repository,
+        ):
             with self.subTest(pin=pin):
-                guide.write_text(pin)
+                self.input_path.write_text(base_input + f"nurec:\n  dev_deps_image: {pin}\n")
                 result = self._run("--agent", "claude", "--preflight-only")
                 self.assertNotEqual(result.returncode, 0)
                 self.assertNotIn("Pulling NuRec dev dependencies image", result.stdout)
-
-    def test_legacy_sphinx_software_guide_still_resolves(self) -> None:
-        """Checkouts from before the Fern move pin the image in docs/basics/software.rst."""
-        pin = "ghcr.io/nvidia/nurec/nurec_dev_deps:legacy-release"
-        self.software_guide.unlink()
-        legacy = self.nre_root / "docs/basics/software.rst"
-        legacy.parent.mkdir(parents=True, exist_ok=True)
-        legacy.write_text(pin)
-        result = self._run("--agent", "claude", "--preflight-only")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn(f"NuRec source/image pair: {self.nre_root} / {pin}", result.stdout)
 
     def test_released_checkout_commands_use_the_built_image(self) -> None:
         """Later commands run the image built for this checkout."""
@@ -196,10 +189,8 @@ class ClaudeLauncherIntegrationTest(LauncherTestBase):
         self.assertIn("Development image: nurec_dev:onboard-", rendered)
 
     def test_public_checkout_reads_release_version(self) -> None:
-        """Select the checkout's release image without docs or GitLab CI."""
-        shutil.rmtree(self.nre_root / "docs")
-        version_file = self.nre_root / "bazel/version/VERSION_FILE"
-        version_file.parent.mkdir(parents=True)
+        """Select the checkout's release image without GitLab CI."""
+        version_file = self.version_file
         for version in ("91.03", "92.11"):
             with self.subTest(version=version):
                 major, minor = version.split(".")
@@ -207,18 +198,18 @@ class ClaudeLauncherIntegrationTest(LauncherTestBase):
                 result = self._run("--agent", "claude", "--preflight-only")
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn(
-                    f"NuRec source/image pair: {self.nre_root} / ghcr.io/nvidia/nurec/nurec_dev_deps:{version}",
+                    f"NuRec source/image pair: {self.nurec_root} / ghcr.io/nvidia/nurec/nurec_dev_deps:{version}",
                     result.stdout,
                 )
 
     def test_public_checkout_requires_release_version_or_override(self) -> None:
         """Fail clearly when a public checkout has no usable release version."""
-        shutil.rmtree(self.nre_root / "docs")
-        version_file = self.nre_root / "bazel/version/VERSION_FILE"
-        version_file.parent.mkdir(parents=True)
+        version_file = self.version_file
         for contents in (None, "VERSION_MAJOR=91\n", "VERSION_MAJOR=91\nVERSION_MINOR=invalid\n"):
             with self.subTest(contents=contents):
-                if contents is not None:
+                if contents is None:
+                    version_file.unlink(missing_ok=True)
+                else:
                     version_file.write_text(contents)
                 result = self._run("--agent", "claude", "--preflight-only")
                 self.assertNotEqual(result.returncode, 0)
@@ -228,7 +219,7 @@ class ClaudeLauncherIntegrationTest(LauncherTestBase):
     def test_development_checkout_uses_pinned_image_and_readonly_auth(self) -> None:
         """Build the actual development checkout, without switching to released source."""
         image = "registry.example.com/nurec:dev-test"
-        (self.nre_root / ".gitlab-ci.yml").write_text(
+        (self.nurec_root / ".gitlab-ci.yml").write_text(
             f"default:\n  image:\n    # Comment.\n    name: {image}\n  tags: []\n"
         )
         missing = self._run("--agent", "claude", "--preflight-only")
@@ -238,7 +229,7 @@ class ClaudeLauncherIntegrationTest(LauncherTestBase):
         result = self._run("--agent", "claude")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         rendered = (self.workdir / "nurec-runtime.md").read_text()
-        self.assertIn(f"Source: {self.nre_root}", rendered)
+        self.assertIn(f"Source: {self.nurec_root}", rendered)
         self.assertIn(f"Development image: {image}", rendered)
         self.assertIn(f"{self.home}/.netrc:{self.workdir}/nurec-bazel/build-home/.netrc:ro", rendered)
         self.assertNotIn("test fixture", rendered)

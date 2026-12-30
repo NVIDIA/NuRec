@@ -14,6 +14,7 @@ import torch
 import torch.utils.data
 
 from nurec.datasets.tracks import CuboidTracks
+from nurec.utils.body_data import BodyTrack
 from nurec.utils.types import (
     AABB3D,
     CameraFrustum,
@@ -90,6 +91,11 @@ class BaseDataSource(ABC):
 
     # Axis aligned bounding box in the NuRec coordinate system (true to scale, centered at 0)
     aabb: AABB3D
+
+    @abstractmethod
+    def get_body_tracks(self) -> dict[str, BodyTrack]:
+        """Returns optional body tracks in source-world coordinates."""
+        ...
 
     @abstractmethod
     def get_camera_sensor_ids(self, unique_sensors: bool = True) -> list[str]:

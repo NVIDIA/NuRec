@@ -1,0 +1,14 @@
+# @package _global_
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Four-camera ClipGT variant of the production SimULI recipe.
+# Keep architecture and optimization in prod; experiment-specific overrides live here.
+# This remains opt-in. Recipe quality/cost tradeoffs are documented in MR !4355.
+defaults:
+  - /apps/prod/Hyperion-8.1/car2sim_lidar_simuli
+  - _self_
+
+dataset:
+  camera_ids: [camera_front_wide_120fov, camera_front_tele_30fov, camera_cross_left_120fov, camera_cross_right_120fov]
+  val_camera_ids: [camera_front_wide_120fov, camera_front_tele_30fov, camera_cross_left_120fov, camera_cross_right_120fov]

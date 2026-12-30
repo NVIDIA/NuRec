@@ -1,0 +1,138 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+load("@nurec_pip_deps//:requirements.bzl", pip_requirement = "requirement")
+load("@rules_python//python:defs.bzl", "py_binary", "py_library")
+load("//bazel/pytest:defs.bzl", "pytest_test")
+
+# The published-row mapping. Kept separate from ':pylib' so nurec_tools does not pull in the
+# chain runner and its runfiles dependency.
+py_library(
+    name = "row_lib",
+    srcs = ["benchmark_row.py"],
+    visibility = [
+        "//:core_package_group",
+        "//workflows/av_benchmark:__pkg__",
+    ],
+    deps = [
+        ":policy_metrics_lib",
+        pip_requirement("click"),
+        pip_requirement("pyyaml"),
+    ],
+)
+
+pytest_test(
+    name = "benchmark_row_test",
+    srcs = ["benchmark_row_test.py"],
+    deps = [":row_lib"],
+)
+
+py_library(
+    name = "policy_metrics_lib",
+    srcs = ["policy_metrics.py"],
+    deps = [pip_requirement("numpy")],
+)
+
+pytest_test(
+    name = "policy_metrics_test",
+    srcs = ["policy_metrics_test.py"],
+    deps = [":policy_metrics_lib"],
+)
+
+py_library(
+    name = "runner_lib",
+    srcs = [
+        "__init__.py",
+        "runner.py",
+    ],
+    visibility = [
+        "//:core_package_group",
+        "//workflows/av_benchmark:__pkg__",
+    ],
+    deps = [
+        "//apps/av:pylib",
+        "@rules_python//python/runfiles",
+        pip_requirement("pyyaml"),
+    ],
+)
+
+py_library(
+    name = "pylib",
+    srcs = ["run.py"],
+    data = ["spec.yaml"],
+    visibility = [
+        "//:core_package_group",
+        "//workflows/av_benchmark:__pkg__",
+    ],
+    deps = [":runner_lib"],
+)
+
+py_binary(
+    name = "run",
+    srcs = ["run.py"],
+    data = [
+        "//:run",
+        "//apps:nurec_tools",
+    ],
+    main = "run.py",
+    tags = ["manual"],
+    deps = [":pylib"],
+)
+
+# Lightweight entrypoint for callers supplying the NuRec commands through --binary.
+py_binary(
+    name = "run_launcher",
+    srcs = ["run.py"],
+    main = "run.py",
+    visibility = [
+        "//:core_package_group",
+        "//workflows/av_benchmark:__pkg__",
+    ],
+    deps = [":pylib"],
+)
+
+pytest_test(
+    name = "run_test",
+    srcs = ["run_test.py"],
+    deps = [
+        ":pylib",
+        ":row_lib",
+    ],
+)
+
+py_library(
+    name = "compare_lib",
+    srcs = ["compare.py"],
+)
+
+py_binary(
+    name = "compare",
+    srcs = ["compare.py"],
+    main = "compare.py",
+    deps = [":compare_lib"],
+)
+
+pytest_test(
+    name = "compare_test",
+    srcs = ["compare_test.py"],
+    deps = [":compare_lib"],
+)
+
+py_library(
+    name = "rollup_lib",
+    srcs = ["rollup.py"],
+)
+
+py_binary(
+    name = "rollup",
+    srcs = ["rollup.py"],
+    main = "rollup.py",
+    deps = [":rollup_lib"],
+)
+
+pytest_test(
+    name = "rollup_test",
+    srcs = ["rollup_test.py"],
+    data = ["README.md"],
+    deps = [":rollup_lib"],
+)

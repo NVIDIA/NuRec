@@ -55,7 +55,7 @@ class FramePipelineTest(unittest.TestCase):
 
     def test_warmup_exclusion_keeps_preparation_and_consumption(self):
         """Exclude warm-up while retaining the measured work on both sides of it."""
-        with self.recorder.measure("left", 7, iteration=1) as timing:
+        with self.recorder.measure(["left"], [7], iteration=1) as timing:
             self.clock.advance(2)
             with timing.warmup():
                 self.clock.advance(100)
@@ -68,12 +68,29 @@ class FramePipelineTest(unittest.TestCase):
     def test_repetitions_keep_independent_values_and_iteration_numbers(self):
         """Preserve per-repetition variation without summing or averaging the frame's repetitions."""
         for iteration, cost in enumerate((13, 29, 7), 1):
-            with self.recorder.measure("left", 7, iteration=iteration):
+            with self.recorder.measure(["left"], [7], iteration=iteration):
                 self.clock.advance(cost)
         samples = [call.kwargs for call in self.collector.record_frame.call_args_list]
         self.assertEqual([row["frame_wall_ms"] for row in samples], [13, 29, 7])
         self.assertEqual([row["iteration"] for row in samples], [1, 2, 3])
         self.assertEqual([row["frame"] for row in samples], [7, 7, 7])
+
+    def test_camera_and_frame_batches_keep_whole_call_cost(self):
+        """Record a batch once per repetition using its group and first source-frame anchor."""
+        for ids, frames, group in [
+            (["left", "right"], [7, 7], "camera-batch-000"),
+            (["left", "left"], [7, 8], "frame-batch-000"),
+        ]:
+            with self.subTest(group=group):
+                self.collector.reset_mock()
+                for iteration, cost in enumerate((42, 18), 1):
+                    with self.recorder.measure(ids, frames, iteration=iteration, group_id=group):
+                        self.clock.advance(cost)
+                samples = [call.kwargs for call in self.collector.record_frame.call_args_list]
+                self.assertEqual([row["frame_wall_ms"] for row in samples], [42, 18])
+                self.assertEqual([row["sensor_id"] for row in samples], [group, group])
+                self.assertEqual([row["frame"] for row in samples], [7, 7])
+                self.assertEqual([row["iteration"] for row in samples], [1, 2])
 
     def test_lidar_sample_keeps_modality_and_repetition_identity(self):
         """Route LiDAR samples to the same frame and iteration as their render-call metrics."""
@@ -85,7 +102,7 @@ class FramePipelineTest(unittest.TestCase):
             sequence_id="sequence",
             is_lidar=True,
         )
-        with recorder.measure("lidar_front", 9, iteration=2):
+        with recorder.measure(["lidar_front"], [9], iteration=2):
             self.clock.advance(6)
         self.collector.record_frame.assert_called_once_with(
             sequence_id="sequence", sensor_id="lidar_front", frame=9, iteration=2, is_lidar=True, frame_wall_ms=6
@@ -93,10 +110,10 @@ class FramePipelineTest(unittest.TestCase):
 
     def test_failed_repetition_is_not_recorded(self):
         """Preserve earlier successful samples while unwinding a later failed repetition."""
-        with self.recorder.measure("left", 9, iteration=1):
+        with self.recorder.measure(["left"], [9], iteration=1):
             self.clock.advance(5)
         with self.assertRaisesRegex(RuntimeError, "render failed"):
-            with self.recorder.measure("left", 9, iteration=2):
+            with self.recorder.measure(["left"], [9], iteration=2):
                 self.clock.advance(50)
                 raise RuntimeError("render failed")
         self.assertEqual(self.collector.record_frame.call_count, 1)
@@ -105,7 +122,7 @@ class FramePipelineTest(unittest.TestCase):
     def test_warmup_failure_unwinds_ranges_without_a_sample(self):
         """Propagate warm-up failures and leave the annotation stack balanced."""
         with self.assertRaisesRegex(RuntimeError, "warmup failed"):
-            with self.recorder.measure("left", 0, iteration=1) as timing:
+            with self.recorder.measure(["left"], [0], iteration=1) as timing:
                 with timing.warmup():
                     self.clock.advance(20)
                     raise RuntimeError("warmup failed")
@@ -126,7 +143,7 @@ class FramePipelineTest(unittest.TestCase):
             collector=self.collector,
         )
         for iteration in (1, 2):
-            with recorder.measure("left", 0, iteration=iteration) as timing:
+            with recorder.measure(["left"], [0], iteration=iteration) as timing:
                 with timing.warmup():
                     self.clock.advance(50)
                 self.clock.advance(7)
@@ -144,19 +161,19 @@ class FramePipelineTest(unittest.TestCase):
 
         self.collector.record_frame.side_effect = record
         for iteration, cost in enumerate((23, 47), 1):
-            with self.recorder.measure("left", 0, iteration=iteration):
+            with self.recorder.measure(["left"], [0], iteration=iteration):
                 self.clock.advance(cost)
         samples = [call.kwargs for call in self.collector.record_frame.call_args_list]
         self.assertEqual([row["frame_wall_ms"] for row in samples], [23, 47])
         self.collector.set_metric_metadata.assert_not_called()
 
-    def test_invalid_iterations_and_nested_exclusion_are_rejected(self):
-        """Reject nonpositive repetition numbers and overlapping warm-up pauses."""
-        for iteration in (0, -1):
-            with self.assertRaisesRegex(ValueError, "iteration must be positive"):
-                with self.recorder.measure("left", 0, iteration=iteration):
+    def test_invalid_identity_and_nested_exclusion_are_rejected(self):
+        """Reject mismatched identities, invalid iterations and overlapping warm-up pauses."""
+        for ids, frames, iteration in [([], [], 1), (["left"], [0, 1], 1), (["left"], [0], 0)]:
+            with self.assertRaises(ValueError):
+                with self.recorder.measure(ids, frames, iteration=iteration):
                     pass
-        with self.recorder.measure("left", 0, iteration=1) as timing:
+        with self.recorder.measure(["left"], [0], iteration=1) as timing:
             with timing.warmup():
                 with self.assertRaises(RuntimeError):
                     with timing.warmup():

@@ -37,7 +37,10 @@ genrule(
             "$(location //deps/slang:slangc) $(location common/search_test.slang) -O3 -o $@"
         ),
     }),
-    tools = ["//deps/slang:slangc"],
+    tools = [
+        "//deps/slang:slangc",
+        "//deps/slang:slangc_runfiles",
+    ],
 )
 
 # Filegroup for common slang files to be reused by other packages
@@ -73,6 +76,7 @@ genrule(
     name = "collector_slang_module",
     srcs = COMMON_SLANG_FILES + TRACKS_CALIB_SLANG_FILES + [
         "collector/collector.slang",
+        "collector/camera_batch_motion.slang",
         "collector/timestamp_cache.slang",
         "//nurec/libs/geometry/kernels:quaternion.slang",
         "//nurec/libs/geometry/kernels:transform.slang",
@@ -91,7 +95,10 @@ genrule(
             COLLECTOR_INCLUDES + "-O3 -o $@"
         ),
     }),
-    tools = ["//deps/slang:slangc"],
+    tools = [
+        "//deps/slang:slangc",
+        "//deps/slang:slangc_runfiles",
+    ],
 )
 
 py_binary(
@@ -194,8 +201,7 @@ pytest_test(
     srcs = ["collector/collector_test.py"],
     deps = [
         ":pylib",
-        "//nurec/libs/sensors:camera_kernels",
-        "//nurec/libs/sensors:sensor_models",
+        "@gsplat//:pylib",
     ],
 )
 

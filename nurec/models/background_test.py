@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import os
+import subprocess
+import sys
 import tempfile
 
 from unittest.mock import patch
@@ -15,7 +17,7 @@ from nurec.config.model import ExtraSignalSkyMlpBackgroundConfig, SkyEnvMapBackg
 from nurec.config.trainer import TrainerConfig
 from nurec.models.background import ExtraSignalSkyMlpBackground, SkyEnvMapBackground
 from nurec.models.background_sampling import pad_cubemap_for_seamless_sampling, sample_cubemap_seamless
-from nurec.utils.geometry import cartesian_to_spherical
+from nurec.utils.geometry import cartesian_to_spherical, quat_to_so3_matrix
 from nurec.utils.misc import unpack_optional
 from nurec.utils.types import ExtraSignal, GaussiansCompositeReturn, GaussiansRenderReturn
 
@@ -118,6 +120,41 @@ def test_skyenvmapbackground_sky_texture_filter_defaults_to_disabled() -> None:
     config = _make_sky_env_map_config("equirectangular")
 
     assert config.filter_texture_updates_by_sky is False
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("envmap_type", ["cubemap", "equirectangular"])
+def test_camera_local_sky_matches_world_ray_compositing(envmap_type: str) -> None:
+    generator = torch.Generator(device="cuda").manual_seed(42)
+    background = SkyEnvMapBackground(_make_sky_env_map_config(envmap_type, size=32), MockTrainerConfig())
+    background.to("cuda").eval()
+    rays = torch.randn(256, 6, device="cuda", generator=generator)
+    directions = torch.nn.functional.normalize(rays[:, 3:], dim=-1)
+    rays[:, 3:] = directions
+    directions = rays[:, 3:]
+    rotations = torch.nn.functional.normalize(torch.randn(3, 4, device="cuda", generator=generator), dim=-1)
+    world_directions = torch.einsum("bij,pj->bpi", quat_to_so3_matrix(rotations, unbatch=False), directions)
+    count = world_directions.numel() // 3
+
+    stream = torch.cuda.Stream()
+    for update_texture in (True, False, True):
+        expected = _forward_results(count, 0.3, device="cuda")
+        actual = _forward_results(count, 0.3, device="cuda")
+        with torch.no_grad():
+            if update_texture:
+                background.textures.copy_(torch.rand(background.textures.shape, device="cuda", generator=generator))
+
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream), torch.no_grad():
+            background.forward_camera_rays(directions, rotations, actual)
+        torch.cuda.current_stream().wait_stream(stream)
+        with torch.no_grad():
+            background(world_directions.reshape(-1, 3), expected, is_training=False)
+        rgb = unpack_optional(unpack_optional(actual.rendered_cam).rgb)
+        assert rgb.shape == (count, 3)
+        torch.testing.assert_close(rgb, unpack_optional(expected.rendered_cam).rgb, rtol=1e-4, atol=5e-5)
+    with pytest.raises(ValueError, match="inference only"):
+        background.forward_camera_rays(directions, rotations, actual)
 
 
 def _forward_results(n_rays: int, opacity: float, *, device: str = "cpu") -> GaussiansCompositeReturn:
@@ -234,6 +271,23 @@ def test_skyenvmapbackground_disabled_tracking_does_not_update(mode: str, envmap
     assert torch.count_nonzero(bg.texture_grads) == 0
 
 
+def test_skyenvmapbackground_no_grad_skips_tracking_empty_cubemap_view() -> None:
+    bg = SkyEnvMapBackground(_make_sky_env_map_config("cubemap", size=2), MockTrainerConfig())
+    with (
+        torch.no_grad(),
+        patch.object(torch.distributed, "is_initialized", return_value=True),
+        patch.object(torch.distributed, "get_world_size", return_value=2),
+        patch.object(torch.distributed, "all_reduce") as all_reduce,
+    ):
+        # The empty cubemap sampler returns a view that retains the texture's requires_grad flag.
+        raw_rgb = bg.textures.reshape(-1, 3)[:0]
+        assert raw_rgb.requires_grad
+        bg._track_texture_grads(raw_rgb, torch.empty(0, 3), torch.empty(0), None, is_training=True)
+
+    all_reduce.assert_not_called()
+    assert bg.n_grad_updates == 1
+
+
 def test_skyenvmapbackground_tracks_raw_radiance_gradients() -> None:
     bg = SkyEnvMapBackground(
         _make_sky_env_map_config("equirectangular", saturate_radiance=True),
@@ -246,6 +300,130 @@ def test_skyenvmapbackground_tracks_raw_radiance_gradients() -> None:
     bg.forward(rays_d, _forward_results(256, 0.3), is_training=True)
 
     assert torch.count_nonzero(bg.texture_grads) > 0
+
+
+@pytest.mark.parametrize(
+    ("envmap_type", "size", "expected_texture_shape", "device"),
+    (
+        ("equirectangular", 8, (8, 8), "cpu"),
+        pytest.param(
+            "cubemap",
+            512,
+            (6, 512, 512),
+            "cuda",
+            marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="cubemap sampler is CUDA-only"),
+        ),
+    ),
+)
+def test_skyenvmapbackground_empty_participation_contributes_full_size_zeros(
+    envmap_type: str, size: int, expected_texture_shape: tuple[int, ...], device: str
+) -> None:
+    bg = SkyEnvMapBackground(_make_sky_env_map_config(envmap_type, size), MockTrainerConfig()).to(device)
+
+    with (
+        patch.object(torch.distributed, "is_available", return_value=True),
+        patch.object(torch.distributed, "is_initialized", return_value=True),
+        patch.object(torch.distributed, "get_world_size", return_value=4),
+        patch.object(torch.distributed, "all_reduce") as all_reduce,
+    ):
+        with patch.object(bg, "_sample_raw") as sample, torch.no_grad():
+            bg.participate_in_empty_training_gradient_tracking()
+        sample.assert_not_called()
+        all_reduce.assert_not_called()
+        assert bg.n_grad_updates == 1
+
+        bg.participate_in_empty_training_gradient_tracking()
+
+    all_reduce.assert_called_once()
+    reduced_gradient = all_reduce.call_args.args[0]
+    assert tuple(reduced_gradient.shape) == expected_texture_shape
+    assert reduced_gradient.shape == bg.texture_grads.shape
+    assert torch.count_nonzero(reduced_gradient) == 0
+    assert bg.n_grad_updates == 2
+
+
+@pytest.mark.parametrize("initialized", [False, True])
+def test_skyenvmapbackground_single_rank_lidar_skips_tracking(initialized: bool) -> None:
+    bg = SkyEnvMapBackground(_make_sky_env_map_config("equirectangular", size=2), MockTrainerConfig())
+    with (
+        patch.object(torch.distributed, "is_available", return_value=True),
+        patch.object(torch.distributed, "is_initialized", return_value=initialized),
+        patch.object(torch.distributed, "get_world_size", return_value=1) as world_size,
+    ):
+        with patch.object(bg, "_sample_raw") as sample:
+            bg.participate_in_empty_training_gradient_tracking()
+        sample.assert_not_called()
+        assert world_size.call_count == int(initialized)
+        assert bg.n_grad_updates == 1
+
+        bg.forward(torch.tensor([[1.0, 0.0, 0.0]]), _forward_results(1, opacity=0.0), is_training=True)
+        assert bg.n_grad_updates == 2
+        assert torch.count_nonzero(bg.texture_grads) > 0
+
+
+def _skyenvmapbackground_mixed_modality_gloo_worker(rank: int, init_file: str, output_dir: str) -> None:
+    torch.distributed.init_process_group(
+        "gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=2,
+    )
+    try:
+        bg = SkyEnvMapBackground(_make_sky_env_map_config("equirectangular", 8), MockTrainerConfig())
+        if rank == 0:
+            rays_d = torch.nn.functional.normalize(
+                torch.tensor(
+                    [
+                        [1.0, 0.0, 0.2],
+                        [0.0, 1.0, 0.3],
+                        [-1.0, 0.0, 0.4],
+                        [0.0, -1.0, 0.5],
+                    ]
+                ),
+                dim=-1,
+            )
+            bg.forward(rays_d, _forward_results(len(rays_d), opacity=0.0), is_training=True)
+        else:
+            bg.participate_in_empty_training_gradient_tracking()
+
+        torch.save(
+            {
+                "texture_grads": bg.texture_grads,
+                "n_grad_updates": bg.n_grad_updates,
+            },
+            os.path.join(output_dir, f"rank-{rank}.pt"),
+        )
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="Gloo is unavailable")
+def test_skyenvmapbackground_mixed_camera_lidar_ranks_track_identical_gradients() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        worker_code = """
+import sys
+from nurec.models.background_test import _skyenvmapbackground_mixed_modality_gloo_worker
+
+_skyenvmapbackground_mixed_modality_gloo_worker(int(sys.argv[1]), sys.argv[2], sys.argv[3])
+"""
+        init_file = os.path.join(tmpdir, "gloo-init")
+        processes = [
+            subprocess.Popen(
+                [sys.executable, "-c", worker_code, str(rank), init_file, tmpdir],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            for rank in range(2)
+        ]
+        for rank, process in enumerate(processes):
+            output, _ = process.communicate(timeout=60)
+            assert process.returncode == 0, f"rank {rank} failed:\n{output}"
+        rank_states = [torch.load(os.path.join(tmpdir, f"rank-{rank}.pt")) for rank in range(2)]
+
+    assert rank_states[0]["n_grad_updates"] == rank_states[1]["n_grad_updates"] == 2
+    assert torch.count_nonzero(rank_states[0]["texture_grads"]) > 0
+    torch.testing.assert_close(rank_states[0]["texture_grads"], rank_states[1]["texture_grads"])
 
 
 def test_skyenvmapbackground_blocks_non_sky_texture_gradients() -> None:

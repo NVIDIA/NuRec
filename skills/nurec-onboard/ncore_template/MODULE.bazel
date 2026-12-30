@@ -53,16 +53,6 @@ pip.parse(
     python_version = "3.13",
     requirements_lock = "//deps/pip:requirements_3_13.txt",
 )
-
-# Patch zarr 2.18.2 for compatibility with numcodecs>=0.16, which renamed two
-# functions that zarr imports (cbuffer_sizes and cbuffer_metainfo) to private names.
-pip.override(
-    file = "zarr-2.18.2-py3-none-any.whl",
-    patch_strip = 1,
-    patches = [
-        "deps/zarr/zarr.patch",
-    ],
-)
 use_repo(pip, "ncore_template_pip_deps")
 
 # Format (Ruff)

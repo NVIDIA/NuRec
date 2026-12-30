@@ -13,10 +13,11 @@ import subprocess
 import sys
 import threading
 
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, BinaryIO
 from unittest.mock import MagicMock, call, patch
 
 import mmseg.apis  # type: ignore[import-not-found]
@@ -31,11 +32,13 @@ from python.runfiles import runfiles
 from scipy.ndimage import binary_dilation, median_filter
 
 from apps.av.aux_gen.device_frame import (
+    CameraImageConditionRequests,
     DeviceFrameContext,
     DeviceFrameOutputSpec,
     DeviceFramePipeline,
     DeviceFrameProcessor,
     DeviceFrameProcessorMetadata,
+    SharedImageConditions,
     process_device_frame_from_host,
     processor_directory,
 )
@@ -48,11 +51,15 @@ from apps.av.aux_gen.device_frame_service import (
     SharedDeviceFrameClient,
 )
 from apps.av.aux_gen.estimators import (
+    CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
+    CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
     Mask2FormerSegmentationEstimator,
     PromptlessSAM2EgoMaskEstimator,
     find_network_file_path,
-    get_compute_capability,
+    get_physical_compute_capability,
+    temporary_torch_load_override,
 )
+from apps.av.aux_gen.mask2former.entropy import _native, mask2former_postprocess
 from apps.av.aux_gen.ncore_aux_data import (
     _HOST_WORKER_CANCEL_POLL_SECONDS,
     _HOST_WORKER_UNRELEASED_STOP_WAIT_SECONDS,
@@ -88,7 +95,9 @@ from apps.av.aux_gen.segmentation_device_pipeline import (
     SEMANTIC_LOGITS_OUTPUT,
     SEMANTIC_UNCERTAINTY_OUTPUT,
     SegmentationDeviceFramePipelineFactory,
+    _initialize_mask2former,
     _mask2former_output_specs,
+    _publish_semantic_classes,
     _sam2_output_specs,
 )
 from apps.av.aux_gen.segmentation_presentation import (
@@ -105,7 +114,10 @@ from apps.av.aux_gen.shared_segmentation import (
     SharedSegmentationFrameProcessor,
     save_auxiliary_mask,
 )
-from apps.av.aux_gen.trt_engine_selection import TRT_CHECKPOINTS, TRT_FALLBACK_CHECKPOINTS
+from apps.av.aux_gen.trt_engine_selection import TRT_PACKS, select_trt_pack
+from nurec.libs.trt_engine_pack import PackedEngine
+from nurec.utils.ncore_utils import AuxShardDataLoader
+from nurec.utils.pixel_mask_rle import PixelMaskFormat, read_pixel_mask_rle, rle_to_mask_image
 
 
 RUNFILES = runfiles.Create()
@@ -132,8 +144,7 @@ def test_imports():
     [
         "mask2former_dinov2_nv_private12k_backboneTTA_76000.pth",
         "sam2_hiera_l_avfinetuned_v1.pt",
-        *[engine for (_, arch), engine in TRT_CHECKPOINTS.items() if arch == platform.machine()],
-        *[engine for arch, engine in TRT_FALLBACK_CHECKPOINTS.items() if arch == platform.machine()],
+        TRT_PACKS[platform.machine()],
     ],
 )
 def test_pretrained_checkpoint_resolves_from_http_file_runfiles(checkpoint: str) -> None:
@@ -145,7 +156,8 @@ def test_pretrained_checkpoint_resolves_from_http_file_runfiles(checkpoint: str)
         assert np.asarray(metadata["palette"]).shape == (20, 3)
 
 
-def test_built_cli_forwards_configured_depth_generation() -> None:
+@pytest.mark.parametrize("backend", [None, "native", "fa3", "invalid"])
+def test_built_cli_forwards_configured_depth_generation(backend) -> None:
     depth_generation = DepthGenerationRequest(
         create_estimator=MagicMock(),
         store_as_png=False,
@@ -162,13 +174,86 @@ def test_built_cli_forwards_configured_depth_generation() -> None:
                 "--segmentation-backend=none",
                 "--no-ego-mask",
                 "--no-lidar-seg-camvis",
+                *(["--trt-attention-backend", backend] if backend else []),
             ],
         )
 
+    if backend == "invalid":
+        assert result.exit_code == 2 and "Invalid value for '--trt-attention-backend'" in result.output
+        configure_depth_generation.assert_not_called()
+        run_aux_data.assert_not_called()
+        return
     assert result.exit_code == 0, result.output
+    assert run_aux_data.call_args.args[0].trt_attention_backend == (backend or "auto")
     configure_depth_generation.assert_called_once()
     assert run_aux_data.call_args.args[2] is depth_generation
     assert run_aux_data.call_args.args[3] == {}
+
+
+@pytest.mark.parametrize(
+    "shared_backend, store, parallel",
+    [
+        (None, "itar", False),
+        (None, "directory", False),
+        ("none", "itar", False),
+        ("mask2former", "itar", False),
+        ("none", "itar", True),
+        (None, "itar", True),
+    ],
+)
+@patch("apps.av.aux_gen.ncore_aux_data._run_shared_segmentation", return_value=None)
+@patch("apps.av.aux_gen.ncore_aux_data.AuxDataWriter", wraps=AuxDataWriter)
+def test_cli_runs_body_once_over_whole_v4_sequence(
+    writer_factory: MagicMock,
+    shared_runner: MagicMock,
+    tmp_path: Path,
+    shared_backend: str | None,
+    store: str,
+    parallel: bool,
+) -> None:
+    calls = MagicMock()
+    body = calls.body
+    body.prepare_input.return_value.run.side_effect = lambda writer: writer.store_body_meta("gemx", "motion.ckpt")
+    conditions = None if shared_backend is None else MagicMock()
+    body.prepare_input.return_value.shared_image_conditions.return_value = conditions
+    calls.attach_mock(writer_factory, "writer")
+    command = build_ncore_aux_data_cli(configure_body_generation=lambda options: body)
+    manifest_path = Path(RUNFILES.Rlocation(f"test_data_ncore_v4/{SEQUENCE}.json"))
+    result = CliRunner().invoke(
+        command,
+        [
+            f"--dataset-path={manifest_path}",
+            "--camera-id=camera_front_wide_120fov",
+            f"--output-dir={tmp_path}",
+            f"--zarr-store-type={store}",
+            f"--segmentation-backend={shared_backend or 'none'}",
+            "--no-lidar-seg-camvis",
+            "--no-ego-mask",
+            *(["--parallel-mode"] if parallel else []),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert shared_runner.call_count == (shared_backend is not None)
+    if shared_backend is not None:
+        assert shared_runner.call_args.kwargs["image_conditions"] is conditions
+    body.preflight.assert_called_once_with()
+    body.prepare_input.assert_called_once()
+    assert body.prepare_input.call_args.kwargs["shared_device_frames"] == (store == "itar")
+    loader, ranges = body.prepare_input.call_args.args
+    body.prepare_input.return_value.run.assert_called_once()
+    (writer,) = body.prepare_input.return_value.run.call_args.args
+    assert [c[0] for c in calls.mock_calls[:4]] == [
+        "body.preflight",
+        "body.prepare_input",
+        "body.prepare_input().shared_image_conditions",
+        "writer",
+    ]
+    assert loader.sequence_id == SEQUENCE
+    assert list(ranges.camera_frame_ranges) == ["camera_front_wide_120fov"]
+    assert len(ranges.camera_frame_ranges["camera_front_wide_120fov"]) > 1
+    assert isinstance(writer, AuxDataWriter)
+    aux = AuxShardDataLoader(SEQUENCE, list(tmp_path.glob("*.aux.body.zarr*")))
+    assert aux.has_body() and aux.get_body_tracks() == {}
 
 
 def test_cli_processes_v4_manifest(tmp_path: Path) -> None:
@@ -395,7 +480,18 @@ def test_segmentation_pipeline_factory_is_picklable_and_reuses_processors(includ
         name = MASK2FORMER_PROCESSOR
         stuff_classes = ("road", "car")
 
-        def __init__(self, resolution, *, estimate_logits, enable_trt, output_uncertainty_mask) -> None:
+        def __init__(
+            self,
+            resolution,
+            *,
+            estimate_logits,
+            enable_trt,
+            output_uncertainty_mask,
+            trt_pack_manifests,
+            trt_attention_backend,
+        ) -> None:
+            assert trt_pack_manifests == ("internal.jsonc",)
+            assert trt_attention_backend == "native"
             self.resolution = resolution
             self.estimate_logits = estimate_logits
             self.enable_trt = enable_trt
@@ -410,14 +506,20 @@ def test_segmentation_pipeline_factory_is_picklable_and_reuses_processors(includ
         estimate_logits=True,
         enable_trt=False,
         include_sam2=True,
+        trt_pack_manifests=("internal.jsonc",),
+        trt_attention_backend="native",
     )
-    pickle.dumps(factory)
+    factory = pickle.loads(pickle.dumps(factory))
     auxiliary_factory = MagicMock()
     auxiliary_factory.return_value.name = "extension"
     auxiliary_spec = DeviceFrameOutputSpec("extension_mask", (3, 4), torch.uint8)
     auxiliary_factory.output_specs.return_value = (auxiliary_spec,)
     if include_auxiliary:
         factory.auxiliary_processor = auxiliary_factory
+    condition_factory = MagicMock(requires_semantic_class_names=False)
+    condition_factory.return_value.name = "conditions"
+    condition_factory.output_specs.return_value = ()
+    factory.condition_processors = (condition_factory,)
     with (
         patch("apps.av.aux_gen.estimators.Mask2FormerSegmentationEstimator", FakeMask2Former),
         patch(
@@ -427,19 +529,18 @@ def test_segmentation_pipeline_factory_is_picklable_and_reuses_processors(includ
     ):
         first_pipeline = factory((4, 3))
         second_pipeline = factory((8, 6))
+        reused_pipeline = factory((4, 3))
 
     assert [processor.resolution for processor in mask2former_processors] == [[4, 3], [8, 6]]
     assert all(not processor.output_uncertainty_mask for processor in mask2former_processors)
-    assert first_pipeline.processors == {
-        mask2former_processors[0].name: mask2former_processors[0],
-        sam2_processor.name: sam2_processor,
-        **({"extension": auxiliary_factory.return_value} if include_auxiliary else {}),
-    }
-    assert second_pipeline.processors == {
-        mask2former_processors[1].name: mask2former_processors[1],
-        sam2_processor.name: sam2_processor,
-        **({"extension": auxiliary_factory.return_value} if include_auxiliary else {}),
-    }
+    for pipeline, index in zip((first_pipeline, second_pipeline, reused_pipeline), (0, 1, 0), strict=True):
+        mask2former = mask2former_processors[index]
+        assert pipeline.processors == {
+            mask2former.name: mask2former,
+            sam2_processor.name: sam2_processor,
+            "conditions": condition_factory.return_value,
+            **({"extension": auxiliary_factory.return_value} if include_auxiliary else {}),
+        }
     output_specs = factory.output_specs((4, 3), num_classes=2)
     assert [spec.name for spec in output_specs] == [
         SEMANTIC_LABELS_OUTPUT,
@@ -453,7 +554,12 @@ def test_segmentation_pipeline_factory_is_picklable_and_reuses_processors(includ
         assert output_specs[-1] == auxiliary_spec
     else:
         auxiliary_factory.assert_not_called()
+    sam2_processor.metadata.assert_called_once_with()
+    if include_auxiliary:
+        auxiliary_factory.return_value.metadata.assert_called_once_with()
     create_sam2.assert_called_once_with()
+    condition_factory.assert_called_once_with(semantic_class_names=())
+    condition_factory.return_value.metadata.assert_called_once_with()
 
 
 def test_wait_for_segmentation_services_accepts_consistent_metadata() -> None:
@@ -627,6 +733,11 @@ def test_wait_for_segmentation_services_reports_startup_timeout() -> None:
         )
 
 
+def _thread_ipc_queue(maxsize=0):
+    """Use a thread queue with observable no-op multiprocessing cleanup."""
+    return MagicMock(wraps=queue.Queue(maxsize=maxsize), cancel_join_thread=MagicMock(), close=MagicMock())
+
+
 def test_segmentation_service_start_failure_cleans_up_started_services() -> None:
     processes = []
 
@@ -659,8 +770,7 @@ def test_segmentation_service_start_failure_cleans_up_started_services() -> None
         def __init__(self) -> None:
             self.stop_event = threading.Event()
 
-        def Queue(self, maxsize=0):
-            return queue.Queue(maxsize=maxsize)
+        Queue = staticmethod(_thread_ipc_queue)
 
         def Event(self):
             return self.stop_event
@@ -710,6 +820,7 @@ def test_segmentation_service_start_failure_cleans_up_started_services() -> None
     assert processes[0].started
     assert processes[0].joined
     assert not processes[1].started
+    processes[0].kwargs["request_queue"].close.assert_called_once_with()
     assert context.stop_event.is_set()
 
 
@@ -802,6 +913,7 @@ def test_shared_segmentation_extension_lifecycle_with_empty_camera(
         enable_trt=True,
         dataset_path="dataset.json",
         segmentation_backend="mask2former" if mask2former_enabled else "none",
+        trt_pack_manifests=("internal.jsonc",),
     )
     auxiliary_segmentation = MagicMock()
     output_handler = auxiliary_segmentation.prepare_output.return_value
@@ -898,10 +1010,13 @@ def test_shared_segmentation_extension_lifecycle_with_empty_camera(
     create_pipeline.assert_called_once_with(
         estimate_logits=False,
         enable_trt=True,
+        trt_pack_manifests=params.trt_pack_manifests,
+        trt_attention_backend=params.trt_attention_backend,
         include_sam2=True,
         include_mask2former=mask2former_enabled,
         output_uncertainty_mask=params.visualize,
         auxiliary_processor=auxiliary_segmentation.processor_factory.return_value,
+        condition_processors=(),
     )
     if startup_fails:
         output_handler.finalize.assert_not_called()
@@ -1041,21 +1156,59 @@ def test_sam2_estimator_rejects_cpu_device() -> None:
         PromptlessSAM2EgoMaskEstimator(device="cpu")
 
 
-@pytest.mark.parametrize("cuda_available", [False, True])
-def test_get_compute_capability_uses_current_cuda_device(cuda_available: bool) -> None:
-    with (
-        patch("apps.av.aux_gen.estimators.torch.cuda.is_available", return_value=cuda_available),
-        patch("apps.av.aux_gen.estimators.torch.cuda.current_device", return_value=3) as current_device,
-        patch("apps.av.aux_gen.estimators.torch.cuda.get_device_capability", return_value=(8, 9)) as get_capability,
-    ):
-        assert get_compute_capability() == ("8.9" if cuda_available else None)
+@pytest.mark.parametrize(
+    ("physical", "failure"),
+    [
+        (None, None),
+        ((8, 9), None),
+        ((10, 3), None),
+        ((12, 1), None),
+        ((10, 3), "device"),
+        ((10, 3), CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR),
+        ((10, 3), CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR),
+    ],
+)
+def test_get_physical_compute_capability_uses_physical_current_device(
+    physical: tuple[int, int] | None, failure: str | int | None
+) -> None:
+    driver = MagicMock()
 
-    if cuda_available:
-        current_device.assert_called_once_with()
-        get_capability.assert_called_once_with(3)
-    else:
-        current_device.assert_not_called()
-        get_capability.assert_not_called()
+    def get_device(output: Any, ordinal: int) -> int:
+        assert ordinal == 3
+        output._obj.value = 11  # Driver handles need not equal runtime ordinals.
+        return int(failure == "device")
+
+    def get_attribute(output: Any, attribute: int, device: int) -> int:
+        assert device == 11 and physical is not None
+        output._obj.value = {
+            CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: physical[0],
+            CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: physical[1],
+        }[attribute]
+        return int(failure == attribute)
+
+    driver.cuDeviceGet.side_effect = get_device
+    driver.cuDeviceGetAttribute.side_effect = get_attribute
+    with (
+        patch("apps.av.aux_gen.estimators.torch.cuda.is_available", return_value=physical is not None),
+        patch("apps.av.aux_gen.estimators.torch.cuda.current_device", return_value=3) as current,
+        patch("apps.av.aux_gen.estimators.torch.cuda.get_device_capability", return_value=(10, 0)) as capped,
+        patch("apps.av.aux_gen.estimators.ctypes.CDLL", return_value=driver) as library,
+    ):
+        if failure is not None:
+            with pytest.raises(RuntimeError, match="CUDA"):
+                get_physical_compute_capability()
+        else:
+            capability = get_physical_compute_capability()
+            assert capability == (None if physical is None else f"{physical[0]}.{physical[1]}")
+        if physical == (10, 3) and failure is None:
+            selected = select_trt_pack(capability, "aarch64", "NVIDIA GB300")
+            assert selected and ".sm10.3.samecc.aarch64." in selected[0]
+        capped.assert_not_called()
+        if physical is None:
+            current.assert_not_called()
+            library.assert_not_called()
+        else:
+            current.assert_called_once_with()
 
 
 def test_sam2_device_inference_rejects_stream_on_another_device() -> None:
@@ -1671,13 +1824,13 @@ def test_run_segmentation_camera_frames_queues_owned_auxiliary_mask(tmp_path: Pa
 
 
 def test_save_auxiliary_mask_does_not_publish_partial_png(tmp_path: Path) -> None:
-    """A failed PNG encode should never expose a partial final mask."""
+    """A failed PNG encode should never expose a partial final mask or leave its temporary file."""
     mask_path = tmp_path / "masks" / "000000.png"
     image = MagicMock()
 
-    def fail_after_partial_write(path: Path, *, format: str) -> None:
+    def fail_after_partial_write(stream: BinaryIO, *, format: str) -> None:
         assert format == "PNG"
-        path.write_bytes(b"partial")
+        stream.write(b"partial")
         raise OSError("disk full")
 
     image.save.side_effect = fail_after_partial_write
@@ -1688,6 +1841,74 @@ def test_save_auxiliary_mask_does_not_publish_partial_png(tmp_path: Path) -> Non
         save_auxiliary_mask(mask_path, np.zeros((2, 3), dtype=np.uint8))
 
     assert not mask_path.exists()
+    assert list(mask_path.parent.iterdir()) == []
+
+
+@pytest.mark.parametrize("name", ["000000.png", "000000.rle.npz"])
+def test_save_auxiliary_mask_refuses_to_clobber_either_format(tmp_path: Path, name: str) -> None:
+    """An existing mask raises FileExistsError, not the RuntimeError used for write failures."""
+    mask_path = tmp_path / "masks" / name
+    mask = np.array([[0, 255, 255], [7, 0, 255]], dtype=np.uint8)
+    save_auxiliary_mask(mask_path, mask)
+    before = mask_path.read_bytes()
+
+    with pytest.raises(FileExistsError, match=name):
+        save_auxiliary_mask(mask_path, np.zeros_like(mask))
+
+    assert mask_path.read_bytes() == before
+    assert [path.name for path in mask_path.parent.iterdir()] == [name]
+
+
+def test_save_auxiliary_mask_writes_rle_for_rle_paths(tmp_path: Path) -> None:
+    """An .rle.npz destination gets run-length encoded runs instead of a PNG."""
+    mask_path = tmp_path / "masks" / "000000.rle.npz"
+    mask = np.array([[0, 255, 255], [7, 0, 255]], dtype=np.uint8)
+
+    save_auxiliary_mask(mask_path, mask)
+
+    np.testing.assert_array_equal(rle_to_mask_image(read_pixel_mask_rle(mask_path)), mask)
+    assert [path.name for path in mask_path.parent.iterdir()] == ["000000.rle.npz"]
+    with pytest.raises(FileExistsError):
+        save_auxiliary_mask(mask_path, mask)
+
+
+@pytest.mark.parametrize(("mask_format", "suffix"), [("png", ".png"), ("rle", ".rle.npz")])
+def test_shared_segmentation_names_auxiliary_masks_by_format(mask_format: PixelMaskFormat, suffix: str) -> None:
+    mask = np.ones((1, 1), dtype=np.uint8)
+    client = MagicMock(worker_id=2)
+    client.resolve.return_value.outputs = {"extension_mask": mask}
+    pending = MagicMock()
+    pending.device_frame.request.request_id = 0
+    pending.vis_path = None
+    processor = SharedSegmentationFrameProcessor(
+        stuff_colors=np.zeros((1, 3), dtype=np.uint8),
+        processor_inputs=(),
+        client=client,
+        include_mask2former=False,
+        auxiliary_outputs=AuxiliarySegmentationOutputs(
+            processor_name="extension",
+            mask_output="extension_mask",
+            mask_root=Path("/output/extension"),
+            mask_format=mask_format,
+        ),
+        auxiliary_sample_indices=frozenset({0}),
+        camera_id="camera_front",
+        camera_frame_range_start=10,
+    )
+
+    result = processor.resolve(pending)
+
+    assert result.auxiliary_mask_path == Path(f"/output/extension/camera_front/000010{suffix}")
+
+
+def test_auxiliary_outputs_reject_unknown_mask_formats() -> None:
+    with pytest.raises(ValueError, match="mask_format must be one of"):
+        AuxiliarySegmentationOutputs(
+            processor_name="extension",
+            mask_output="extension_mask",
+            mask_root=Path("/output/extension"),
+            mask_format="jpeg",  # type: ignore[arg-type]
+        )
 
 
 @pytest.mark.parametrize(
@@ -1958,17 +2179,17 @@ def test_run_mask2former_segmentation_copies_reused_float16_logits_before_submit
 def test_store_semantic_logits_reuses_float16_input():
     """The real store method must not duplicate producer-owned float16 logits."""
     writer = AuxDataWriter.__new__(AuxDataWriter)
-    writer.zlib_compressor = MagicMock()
     base_group = MagicMock()
     logits = np.zeros((4, 4, 3), dtype=np.float16)
 
     with (
         patch.object(AuxDataWriter, "get_base_group", return_value=base_group),
-        patch("nurec.utils.ncore_utils.zarr.Group", MagicMock),
+        patch("nurec.utils.ncore_utils.nodes.Group", MagicMock),
+        patch.object(AuxDataWriter, "_create_array") as create_array,
     ):
         writer.store_semantic_logits("cam1", 1000, logits)
 
-    stored = base_group.require_group.return_value.create_dataset.call_args.kwargs["data"]
+    stored = create_array.call_args.args[2]
     assert stored is logits
 
 
@@ -2050,7 +2271,15 @@ def test_shared_host_worker_preserves_frame_order_and_writes_complete_outputs(tm
         instance_colors={7: (1, 2, 3), 9: (4, 5, 6)},
         instance_camera_mask_input="extension_camera_mask",
     )
+    original_submit = SharedDeviceFrameClient.submit
     original_resolve = SharedDeviceFrameClient.resolve
+
+    def submit(client, **kwargs):
+        # This fake service needs both semantic requests before completing either.
+        # A recycled Queue slot can still be in its feeder after put() returns.
+        if MASK2FORMER_PROCESSOR in kwargs["enabled_processors"]:
+            assert slot_queue._reader.poll(_CAPACITY_WAIT_TIMEOUT_SECONDS), "Recycled slot was not delivered"
+        return original_submit(client, **kwargs)
 
     def resolve(client, pending, **kwargs):
         result = original_resolve(client, pending, **kwargs)
@@ -2068,7 +2297,7 @@ def test_shared_host_worker_preserves_frame_order_and_writes_complete_outputs(tm
             slot_queue.put(buffers.slot)
         buffers_by_input_name = {buffers.slot.input_name: buffers for buffers in shared_buffers}
         for sample_request_id in range(2):
-            request = request_queue.get(timeout=1.0)
+            request = request_queue.get(timeout=_CAPACITY_WAIT_TIMEOUT_SECONDS)
             assert request.request_id == sample_request_id
             assert request.enabled_processors == frozenset({SAM2_PROCESSOR})
             assert request.processor_inputs == ()
@@ -2082,7 +2311,7 @@ def test_shared_host_worker_preserves_frame_order_and_writes_complete_outputs(tm
                 )
             )
 
-        requests = [request_queue.get(timeout=1.0) for _ in range(2)]
+        requests = [request_queue.get(timeout=_CAPACITY_WAIT_TIMEOUT_SECONDS) for _ in range(2)]
         assert [request.request_id for request in requests] == [0, 1]
         for request in requests:
             assert request.enabled_processors == frozenset(
@@ -2117,10 +2346,20 @@ def test_shared_host_worker_preserves_frame_order_and_writes_complete_outputs(tm
                 )
             )
 
-    responder = threading.Thread(target=respond)
+    responder_errors: list[BaseException] = []
+
+    def checked_respond():
+        try:
+            respond()
+        except BaseException as error:
+            responder_errors.append(error)
+            stop_event.set()  # Wake the host if the fake service fails.
+
+    responder = threading.Thread(target=checked_respond)
     responder.start()
     try:
         with (
+            patch.object(SharedDeviceFrameClient, "submit", submit),
             patch.object(SharedDeviceFrameClient, "resolve", resolve),
             patch("apps.av.aux_gen.device_frame_service.wait_for_connections", side_effect=wait),
             patch("apps.av.aux_gen.ncore_aux_data.time.sleep", side_effect=AssertionError("Unexpected sleep")),
@@ -2175,7 +2414,7 @@ def test_shared_host_worker_preserves_frame_order_and_writes_complete_outputs(tm
                 ),
             )
         run_camera_frames.assert_called_once()
-        responder.join(timeout=1.0)
+        responder.join(timeout=_CAPACITY_WAIT_TIMEOUT_SECONDS)
 
         assert not stop_event.is_set()
         assert error_queue.empty()
@@ -2217,13 +2456,16 @@ def test_shared_host_worker_preserves_frame_order_and_writes_complete_outputs(tm
         else:
             writer.store_object_instance_meta.assert_not_called()
     finally:
-        responder.join(timeout=1.0)
+        stop_event.set()
+        responder.join(timeout=_CAPACITY_WAIT_TIMEOUT_SECONDS)
         for buffers in shared_buffers:
             buffers.close()
         stop_event.close()
         for channel in (slot_queue, result_queue):
             channel.close()
             channel.join_thread()
+        if responder_errors:
+            raise responder_errors[0]
 
 
 def test_shared_host_worker_finalizes_partial_writer_after_failure() -> None:
@@ -2287,23 +2529,57 @@ def test_shared_host_worker_finalizes_partial_writer_after_failure() -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA-resident estimator path requires a GPU")
-@pytest.mark.parametrize("backend", ["tensorrt", "pytorch"])
-def test_mask2former_device_inference_keeps_outputs_on_cuda(backend: str) -> None:
-    height, width, num_classes = 2, 3, 3
+@pytest.mark.parametrize(
+    "backend,estimate_logits",
+    [
+        ("tensorrt", True),
+        ("tensorrt_without_labels", True),
+        ("pytorch", True),
+        ("tensorrt_lowres", True),
+        ("tensorrt_lowres", False),
+    ],
+)
+def test_mask2former_device_inference_keeps_outputs_on_cuda(backend: str, estimate_logits: bool) -> None:
+    height, width, num_classes = 8, 16, 20
+    classes = ["building", "egocar", *(f"class{i}" for i in range(2, num_classes))]
     captured_inputs = []
+    engine_labels = backend == "tensorrt"
+    lowres = backend == "tensorrt_lowres"
+    winners = (torch.arange(height * width, device="cuda") % num_classes).reshape(height, width)
+    class_logits = torch.zeros((num_classes, height, width), device="cuda").scatter_(0, winners[None], 1000.0)
+    lowres_logits = class_logits[:, ::2, ::2].contiguous()
+    expected_labels = winners.to(torch.uint8)
+    if lowres:
+        upsampled = torch.empty_like(class_logits)
+        _native.upsample_logits_out(lowres_logits, upsampled)
+        expected_labels, _, _ = mask2former_postprocess(upsampled, None, 0, False)
+    lowres_output = SimpleNamespace(name="seg_logits_lowres", numpy_shape=(1, *lowres_logits.shape))
 
     class FakeDevicePredictor:
         inputs = [MagicMock(device=torch.empty(18, dtype=torch.uint8, device="cuda"))]
+        outputs = (
+            [lowres_output, SimpleNamespace(name="backbone_feats")]
+            if lowres
+            else [
+                SimpleNamespace(name=name)
+                for name in ("seg_logits", "pred_sem_seg", "backbone_feats")
+                if engine_labels or name != "pred_sem_seg"
+            ]
+        )
         max_batch_size = 1
         _input_shape = [3, height, width]
-        dataset_meta = {"classes": ["building", "egocar", "road"]}
+        dataset_meta = {"classes": classes}
         cfg = MagicMock(trt_settings=MagicMock(backbone_feats_shape=(0,)))
 
         def infer_device(self, image, stream):
             assert image.device.type == "cuda"
-            logits = torch.zeros((num_classes, height, width), dtype=torch.float32, device="cuda")
-            labels = torch.full((1, height, width), 2, dtype=torch.int8, device="cuda")
+            logits = class_logits.clone()
+            labels = winners.to(torch.int8)[None]
             backbone = torch.empty(0, device="cuda")
+            if lowres:
+                return [lowres_logits.clone().reshape(-1), backbone]
+            if not engine_labels:
+                return [logits.reshape(-1), backbone]
             return [logits.reshape(-1), labels.reshape(-1), backbone]
 
     class FakePyTorchPredictor(torch.nn.Module):
@@ -2332,17 +2608,8 @@ def test_mask2former_device_inference_keeps_outputs_on_cuda(backend: str) -> Non
             assert inputs.device.type == "cuda"
             assert data_samples[0].metainfo["ori_shape"] == (height, width)
             prediction = MagicMock()
-            prediction.seg_logits.data = torch.zeros(
-                (num_classes, height, width),
-                dtype=torch.float32,
-                device="cuda",
-            )
-            prediction.pred_sem_seg.data = torch.full(
-                (1, height, width),
-                2,
-                dtype=torch.uint8,
-                device="cuda",
-            )
+            prediction.seg_logits.data = class_logits.clone()
+            prediction.pred_sem_seg.data = winners.to(torch.uint8)[None]
             prediction.backbone_feats = None
             return [prediction]
 
@@ -2351,10 +2618,10 @@ def test_mask2former_device_inference_keeps_outputs_on_cuda(backend: str) -> Non
             return self.predict(preprocessed["inputs"], preprocessed["data_samples"])
 
     estimator = Mask2FormerSegmentationEstimator.__new__(Mask2FormerSegmentationEstimator)
-    estimator.predictor = FakeDevicePredictor() if backend == "tensorrt" else FakePyTorchPredictor()
+    estimator.predictor = FakeDevicePredictor() if backend != "pytorch" else FakePyTorchPredictor()
     estimator.resolution = [width, height]
-    estimator.stuff_classes = ["building", "egocar", "road"]
-    estimator.estimate_logits = True
+    estimator.stuff_classes = classes
+    estimator.estimate_logits = estimate_logits
     estimator.output_uncertainty_mask = False
     estimator.name = MASK2FORMER_PROCESSOR
 
@@ -2369,12 +2636,15 @@ def test_mask2former_device_inference_keeps_outputs_on_cuda(backend: str) -> Non
         if backend == "pytorch"
         else patch("mmseg.apis.inference.Mask2formerInferencer", FakeDevicePredictor)
     )
-    with backend_type_patch:
+    with (
+        backend_type_patch,
+        patch.object(_native, "mask2former_postprocess_out", wraps=_native.mask2former_postprocess_out) as native,
+    ):
         estimator.process_device(
             image,
             outputs={
                 SEMANTIC_LABELS_OUTPUT: labels_out,
-                SEMANTIC_LOGITS_OUTPUT: logits_out,
+                **({SEMANTIC_LOGITS_OUTPUT: logits_out} if estimate_logits else {}),
             },
             processor_inputs={CAMERA_MASK_INPUT: ego_mask},
             stream=stream,
@@ -2382,10 +2652,13 @@ def test_mask2former_device_inference_keeps_outputs_on_cuda(backend: str) -> Non
         )
     stream.synchronize()
 
-    expected_labels = torch.full((height, width), 2, dtype=torch.uint8, device="cuda")
     expected_labels[0, 0] = 1
     torch.testing.assert_close(labels_out, expected_labels)
-    torch.testing.assert_close(logits_out[0, 0], torch.tensor([0, 1, 0], dtype=torch.float16, device="cuda"))
+    if estimate_logits:
+        torch.testing.assert_close(logits_out[0, 0], torch.eye(num_classes, dtype=torch.float16, device="cuda")[1])
+    assert native.call_count == int(estimate_logits)
+    if estimate_logits:
+        assert (native.call_args.args[1] is None) == (backend in ("tensorrt_without_labels", "tensorrt_lowres"))
     if backend == "pytorch":
         assert captured_inputs[0].shape == (3, height * 2, width * 2)
 
@@ -2540,6 +2813,8 @@ class _PixelPredictor:
         return _processor_metadata(storage)
 
     def output_specs(self, resolution):
+        if self.name == "conditions":
+            return ()
         if self.name == SAM2_PROCESSOR:
             return _sam2_output_specs(resolution)
         return _mask2former_output_specs(resolution, estimate_logits=self.logits, num_classes=3)
@@ -2549,6 +2824,8 @@ class _PixelPredictor:
             blue, green, red = image_bgr_nchw[0].unbind()
             if self.name == SAM2_PROCESSOR:
                 outputs[SAM2_MASK_OUTPUT].copy_(red > green)
+            elif self.name == "conditions":
+                return {"features": image_bgr_nchw[0, :, 0, 0].float()[None] + processor_inputs["prompt"]}
             else:
                 labels = (blue + 2 * green + red) % 3
                 mask = processor_inputs[CAMERA_MASK_INPUT]
@@ -2607,6 +2884,17 @@ def test_segmentation_archives_match_with_pixel_predictors(
     sensor.model_parameters.resolution = np.array([4, 3])
     semantic: Any = _PixelPredictor(MASK2FORMER_PROCESSOR, seg_logits)
     sam2: Any = _PixelPredictor(SAM2_PROCESSOR)
+    conditions: Any = _PixelPredictor("conditions")
+    condition_work = SharedImageConditions(
+        factory=MagicMock(),
+        cameras={
+            camera: CameraImageConditionRequests(
+                processor_name="conditions",
+                output_names=("features",),
+                inputs={0: {"prompt": np.array([[1], [2]], np.float32)}, 2: {"prompt": np.array([[3]], np.float32)}},
+            )
+        },
+    )
     serial, shared = tmp_path / "serial", tmp_path / "shared"
     writer = AuxDataWriter(serial, "sequence", "sequence", 0, 1)
     try:
@@ -2657,9 +2945,17 @@ def test_segmentation_archives_match_with_pixel_predictors(
     ctx = multiprocessing.get_context("spawn")
     stop = DeviceFrameStopSignal.create(ctx)
     monkeypatch.setattr("apps.av.aux_gen.ncore_aux_data.DeviceFrameStopSignal.create", lambda _: stop)
-    context = MagicMock(Queue=ctx.Queue, Pipe=thread_pipe, Event=threading.Event, Process=ThreadProcess)
+    condition_results: list[tuple[str, int, dict[str, np.ndarray]]] = []
+    manager = SimpleNamespace(list=lambda: condition_results, shutdown=condition_results.clear)
+    context = MagicMock(
+        Queue=ctx.Queue,
+        Pipe=thread_pipe,
+        Event=threading.Event,
+        Process=MagicMock(side_effect=ThreadProcess),
+        Manager=lambda: manager,
+    )
     pipeline = DeviceFramePipeline(
-        input_spec=((1, 3, 3, 4), torch.uint8), processors=processor_directory(semantic, sam2)
+        input_spec=((1, 3, 3, 4), torch.uint8), processors=processor_directory(semantic, sam2, conditions)
     )
     factory = MagicMock(return_value=pipeline)
     factory.output_specs.return_value = semantic.output_specs((4, 3)) + sam2.output_specs((4, 3))
@@ -2671,8 +2967,8 @@ def test_segmentation_archives_match_with_pixel_predictors(
         "apps.av.aux_gen.ncore_aux_data._wait_for_segmentation_services",
         lambda *args, **kwargs: _wait_for_segmentation_services(*args, timeout_s=30, **kwargs),
     )
-    # One visible device/service/camera forces one transport and staging slot to be reused.
-    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    # Even with two visible GPUs, consecutive conditions stay on one service.
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
     params = MagicMock(
         workers_per_gpu=1,
         ego_mask=True,
@@ -2690,8 +2986,18 @@ def test_segmentation_archives_match_with_pixel_predictors(
         OpenedSequence(backend=MagicMock(), loader=sequence, worker_payload=MagicMock()),
         params,
         shared,
+        image_conditions=condition_work,
     )
+    services = [call.kwargs["kwargs"] for call in context.Process.call_args_list if "kwargs" in call.kwargs]
+    assert [service["device_id"] for service in services] == [0]
     labels_loader, loader = assert_segmentation_archives_match(serial, shared, camera, seg_logits)
+    assert condition_results == []  # The manager has shut down; results must remain owned.
+    assert set(condition_work.results[camera]) == {0, 2}
+    for index, request in condition_work.cameras[camera].inputs.items():
+        np.testing.assert_array_equal(
+            condition_work.results[camera][index]["features"],
+            images[index][0, 0, ::-1].astype(np.float32)[None] + request["prompt"],
+        )
 
     # Independent CPU oracle prevents two identically broken paths from passing parity.
     masks = [image[..., 0] > image[..., 1] for image in images]
@@ -2755,3 +3061,334 @@ def test_host_worker_waits_for_metadata_or_cancellation(cancelled: str | None) -
     updates.close.assert_called_once_with()
     if not cancelled:
         run.assert_called_once_with(config, ready)
+
+
+@pytest.mark.parametrize("state", ["absent", "corrupt", "directory"])
+def test_optional_trt_pack_only_ignores_absent_files(tmp_path, monkeypatch, state):
+    from apps.av.aux_gen import estimators
+
+    path = tmp_path / "extra.trtpack"
+    monkeypatch.setattr(estimators, "RUNFILES", SimpleNamespace(Rlocation=lambda _: str(path)))
+    if state == "directory":
+        path.mkdir()
+        with pytest.raises(ValueError, match="not a file"):
+            estimators.trt_pack_file_available("extra.trtpack")
+    elif state == "absent":
+        assert not estimators.trt_pack_file_available("extra.trtpack")
+        with pytest.raises(FileNotFoundError):
+            estimators.resolve_trt_pack_file("extra.trtpack")
+    else:
+        path.write_bytes(b"corrupt archive")
+        assert estimators.trt_pack_file_available("extra.trtpack")
+        with pytest.raises(RuntimeError, match="archive"):
+            PackedEngine(path, "sample.engine").open_reader()
+
+
+@pytest.mark.parametrize(
+    "enable_trt,trt_settings,engine",
+    [(True, True, "engine.plan"), (True, False, "engine.plan"), (False, True, "engine.plan"), (True, True, None)],
+)
+def test_mask2former_load_override_preserves_pytorch_fallback(tmp_path, monkeypatch, enable_trt, trt_settings, engine):
+    config_path = tmp_path / "model.py"
+    config_path.write_text("model = {}\n" + ("trt_settings = {}\n" if trt_settings else ""))
+    prefix = "apps.av.aux_gen.estimators."
+    monkeypatch.setattr(prefix + "find_network_file_path", lambda _: config_path)
+    monkeypatch.setattr(prefix + "get_physical_compute_capability", lambda: "8.6")
+    select_pack = MagicMock(return_value=(engine, "archive", ("base",)) if engine else None)
+    monkeypatch.setattr(prefix + "select_trt_pack", select_pack)
+    monkeypatch.setattr(prefix + "resolve_trt_pack_file", lambda name: tmp_path / name)
+    registered = []
+    monkeypatch.setattr(prefix + "register_mask2former_plugins", lambda: registered.append(1))
+    original_load = torch.load
+    reader = object()
+    open_reader = MagicMock(return_value=reader)
+    monkeypatch.setattr(PackedEngine, "open_reader", open_reader)
+
+    def initialize(config, checkpoint, **kwargs):
+        assert config == str(config_path)
+        assert (torch.load is original_load) == bool(enable_trt and trt_settings and engine)
+        assert kwargs["trt_checkpoint"] is (reader if enable_trt and trt_settings and engine else None)
+        assert kwargs["resolution"] == ([4, 3] if enable_trt and engine else None)
+        return MagicMock(dataset_meta={"classes": ("road",), "palette": [[0, 0, 0]]})
+
+    monkeypatch.setattr(prefix + "mmseg.apis.init_model", initialize)
+    monkeypatch.setenv("NUREC_ATTENTION_BACKEND", "fa3")  # Legacy process state must not override explicit config.
+    model = Mask2FormerSegmentationEstimator([4, 3], enable_trt=enable_trt, trt_attention_backend="native")
+    if enable_trt:
+        assert select_pack.call_args.kwargs["attention_backend"] == "native"
+    else:
+        select_pack.assert_not_called()
+    assert model.stuff_classes == ("road",)
+    assert torch.load is original_load
+    assert len(registered) == open_reader.call_count == int(bool(enable_trt and trt_settings and engine))
+    assert (model.trt_engine is not None) == bool(enable_trt and trt_settings and engine)
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_torch_load_override_is_thread_local_and_restored(tmp_path, fail):
+    checkpoint = tmp_path / "checkpoint.pt"
+    torch.save(SimpleNamespace(classes=("road",)), checkpoint)
+    original_load = torch.load
+    with pytest.raises(ValueError, match="initialization failed") if fail else nullcontext():
+        with temporary_torch_load_override(), ThreadPoolExecutor(max_workers=1) as pool:
+            assert torch.load(checkpoint).classes == ("road",)
+            with pytest.raises(pickle.UnpicklingError):
+                torch.load(checkpoint, weights_only=True)
+            with pytest.raises(pickle.UnpicklingError):
+                pool.submit(torch.load, checkpoint).result(timeout=_CAPACITY_WAIT_TIMEOUT_SECONDS)
+            if fail:
+                raise ValueError("initialization failed")
+    assert torch.load is original_load
+
+
+@pytest.mark.parametrize("needs_classes,enable_trt", [(False, True), (True, True), (False, False)])
+def test_auxiliary_waits_only_for_required_mask2former_metadata(needs_classes: bool, enable_trt: bool) -> None:
+    metadata_read, release_metadata = threading.Event(), threading.Event()
+    release_model, auxiliary_started = threading.Event(), threading.Event()
+    processor = MagicMock(**{"get_device_input_spec.return_value": ((1, 3, 3, 4), torch.uint8)})
+    processor.name = MASK2FORMER_PROCESSOR
+
+    def initialize(_resolution, *, on_dataset_meta=None, **_kwargs):
+        metadata_read.set()
+        assert release_metadata.wait(10)
+        if on_dataset_meta is not None:
+            on_dataset_meta({"classes": ("road", "car")})
+        assert release_model.wait(10)
+        return processor
+
+    auxiliary_factory = MagicMock(requires_semantic_class_names=needs_classes)
+    auxiliary_factory.return_value.name = "extension"
+    auxiliary_factory.return_value.metadata.side_effect = auxiliary_started.set
+    auxiliary_factory.__bool__.return_value = False
+    condition_started = threading.Event()
+    condition_factory = MagicMock(requires_semantic_class_names=False)
+    condition_factory.return_value.name = "conditions"
+    condition_factory.return_value.metadata.side_effect = condition_started.set
+    factory = SegmentationDeviceFramePipelineFactory(
+        estimate_logits=False,
+        enable_trt=enable_trt,
+        include_sam2=False,
+        auxiliary_processor=auxiliary_factory,
+        condition_processors=(condition_factory,),
+    )
+    with (
+        patch("apps.av.aux_gen.estimators.Mask2FormerSegmentationEstimator", side_effect=initialize),
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        try:
+            result = pool.submit(factory, (4, 3))
+            assert metadata_read.wait(10)
+            assert condition_started.wait(10)
+            if not needs_classes:
+                assert auxiliary_started.wait(10)
+            release_metadata.set()
+            assert auxiliary_started.wait(10)
+            assert not result.done()
+            release_model.set()
+            result.result(timeout=10)
+        finally:
+            release_metadata.set()
+            release_model.set()
+    auxiliary_factory.assert_called_once_with(semantic_class_names=("road", "car") if needs_classes else ())
+    condition_factory.assert_called_once_with(semantic_class_names=())
+
+
+@pytest.mark.parametrize("failure", [ValueError, ImportError])
+def test_mask2former_failure_reaches_metadata_waiter(monkeypatch, failure) -> None:
+    from apps.av.aux_gen import estimators
+
+    classes_ready: Future[tuple[str, ...]] = Future()
+    if failure is ImportError:
+        monkeypatch.delattr(estimators, "Mask2FormerSegmentationEstimator")
+    else:
+        monkeypatch.setattr(estimators, "Mask2FormerSegmentationEstimator", MagicMock(side_effect=failure("bad model")))
+    match = "Mask2FormerSegmentationEstimator" if failure is ImportError else "bad model"
+    with pytest.raises(failure, match=match) as caught:
+        _initialize_mask2former([4, 3], classes_ready=classes_ready)
+    assert classes_ready.exception(timeout=0) is caught.value
+
+
+@pytest.mark.parametrize("state", ["failed", "cancelled", "cached"])
+def test_mask2former_completion_releases_metadata_waiter(state: str) -> None:
+    initialization: Future[Any] = Future()
+    classes_ready: Future[tuple[str, ...]] = Future()
+    error = RuntimeError("pool initializer failed")
+    if state == "cancelled":
+        initialization.cancel()
+    elif state == "failed":
+        initialization.set_exception(error)
+    else:
+        initialization.set_result(SimpleNamespace(stuff_classes=["road", "car"]))
+    _publish_semantic_classes(initialization, classes_ready)
+    if state == "cached":
+        assert classes_ready.result(timeout=0) == ("road", "car")
+    else:
+        with pytest.raises(CancelledError if state == "cancelled" else RuntimeError) as caught:
+            classes_ready.result(timeout=0)
+        assert classes_ready.cancelled() if state == "cancelled" else caught.value is error
+
+
+@pytest.mark.parametrize(
+    "fail,device,sync_fail",
+    [(False, 2, False), (True, 2, False), (False, None, False), (False, 2, True), (True, 2, True)],
+)
+def test_initialization_overlaps_and_waits_with_thread_local_cuda_device(monkeypatch, fail, device, sync_fail):
+    from apps.av.aux_gen import segmentation_device_pipeline as service
+
+    barrier = threading.Barrier(2, timeout=5)
+    loader_error, sync_error = ValueError("loader failed"), RuntimeError("CUDA cleanup failed")
+    select_device, synchronize = MagicMock(), MagicMock(side_effect=sync_error if sync_fail else None)
+    monkeypatch.setattr(service.torch.cuda, "is_available", lambda: device is not None)
+    monkeypatch.setattr(service.torch.cuda, "current_device", lambda: device)
+    monkeypatch.setattr(service.torch.cuda, "set_device", select_device)
+    monkeypatch.setattr(service.torch.cuda, "synchronize", synchronize)
+
+    def initialize(index):
+        barrier.wait()
+        if fail and index == 0:
+            raise loader_error
+        return index
+
+    error = loader_error if fail else sync_error if sync_fail else None
+    with pytest.raises(type(error)) if error is not None else nullcontext() as caught:
+        with service._initialization_service(max_workers=2) as pool:
+            futures = [pool.submit(initialize, index) for index in range(2)]
+            assert [future.result() for future in futures] == [0, 1]
+    if caught is not None:
+        assert caught.value is error
+        if fail and sync_fail:
+            assert repr(sync_error) in " ".join(caught.value.__notes__)
+    assert all(future.done() for future in futures)
+    assert select_device.call_args_list == ([call(device)] * 2 if device is not None else [])
+    assert synchronize.call_args_list == ([] if device is None else [call(device)])
+
+
+@pytest.mark.parametrize("device_id, workers, error", [(None, 2, "one GPU service"), (2, 1, "visible CUDA")])
+def test_image_condition_service_rejects_split_batches_and_invalid_devices(device_id, workers, error):
+    work = SharedImageConditions(MagicMock(), {}, device_id=device_id)
+    with patch.object(torch.cuda, "device_count", return_value=2), pytest.raises(ValueError, match=error):
+        _run_shared_segmentation(
+            MagicMock(), MagicMock(), MagicMock(workers_per_gpu=workers), Path("output"), image_conditions=work
+        )
+
+
+@pytest.mark.parametrize(
+    "rows,valid",
+    [
+        ([("front", 7, True)], True),
+        ([], False),
+        ([("front", 7, True)] * 2, False),
+        ([("other", 7, True)], False),
+        ([("front", 8, True)], False),
+        ([("front", 7, False)], False),
+    ],
+)
+def test_image_conditions_publish_only_complete_owned_results(rows, valid):
+    values = {"features": np.ones((1, 3), np.float32)}
+    work = SharedImageConditions(
+        MagicMock(), {"front": CameraImageConditionRequests("conditions", {7: {}}, ("features",))}
+    )
+    records = [(camera, index, values if output else {}) for camera, index, output in rows]
+    if not valid:
+        with pytest.raises(RuntimeError):
+            work.collect(records)
+        assert work.results == {}
+    else:
+        work.collect(records)
+        assert work.results["front"][7]["features"] is values["features"]
+        with pytest.raises(ValueError, match="already"):
+            work.collect(records)
+
+
+@pytest.mark.parametrize(
+    "gpus, body_device, segment", [(1, None, True), (2, None, True), (3, 1, True), (2, None, False)]
+)
+def test_shared_condition_camera_routes_to_its_own_service(gpus, body_device, segment, monkeypatch, tmp_path):
+    from apps.av.aux_gen import ncore_aux_data as aux
+
+    context = MagicMock()
+    context.Pipe.side_effect = lambda **_: (MagicMock(), MagicMock())
+    context.Process.return_value.exitcode = 0
+    context.Process.return_value.is_alive.return_value = False
+    context.Event.return_value.is_set.return_value = False
+
+    context.Queue.side_effect = _thread_ipc_queue
+    context.Manager.return_value.list.return_value = []
+    camera_device = body_device or 0
+    metadata = {MASK2FORMER_PROCESSOR: _processor_metadata({"stuff_classes": ["road"]})} if segment else {}
+    pinned = _processor_metadata({"model": "conditions"})
+
+    def ready(processes, ready_queue, **kwargs):
+        for service_id in reversed(processes):
+            # Real readiness validation accepts the condition processor only on service zero.
+            ready_queue.put(
+                DeviceFrameServiceReady(
+                    service_id=service_id,
+                    device_id=camera_device if service_id == 0 else 0,
+                    processor_metadata=metadata | ({"conditions": pinned} if service_id == 0 else {}),
+                    error=None,
+                )
+            )
+        return _wait_for_segmentation_services(processes, ready_queue, **kwargs)
+
+    monkeypatch.setattr(aux.torch.cuda, "device_count", lambda: gpus)
+    monkeypatch.setattr(aux.multiprocessing, "get_context", lambda _: context)
+    monkeypatch.setattr(aux, "_wait_for_segmentation_services", ready)
+    monkeypatch.setattr(aux.DeviceFrameSharedBuffers, "create", MagicMock())
+    monkeypatch.setattr(aux, "sequence_loader_shard_info", lambda *_: ("clip", 0, 1))
+    monkeypatch.setattr(aux, "_merge_mask2former_outputs", MagicMock())
+    sequence = MagicMock()
+    sequence.get_camera_sensor.return_value.model_parameters.resolution = (4, 3)
+    work = SharedImageConditions(
+        MagicMock(output_specs=lambda _: ()),
+        {"front": CameraImageConditionRequests("conditions", {}, ("features",))},
+        device_id=body_device,
+    )
+    params = MagicMock(
+        workers_per_gpu=1, ego_mask=False, segmentation_backend="mask2former" if segment else "none", seg_logits=False
+    )
+    _run_shared_segmentation(
+        MagicMock(camera_frame_ranges={"front": range(2), "side": range(2), "rear": range(2)}),
+        OpenedSequence(backend=MagicMock(), loader=sequence, worker_payload=MagicMock()),
+        params,
+        tmp_path,
+        image_conditions=work,
+    )
+    services = [c.kwargs["kwargs"] for c in context.Process.call_args_list if "kwargs" in c.kwargs]
+    workers = [c.kwargs["args"][0] for c in context.Process.call_args_list if "args" in c.kwargs]
+    assert [s["device_id"] for s in services] == [camera_device] + (
+        [i for i in range(gpus) if i != camera_device] if segment else []
+    )
+    assert work.storage_metadata == {"conditions": pinned.storage}
+    assert services[0]["pipeline_factory"].condition_processors == (work.factory,)
+    assert all(not s["pipeline_factory"].condition_processors for s in services[1:])
+    assert workers[0].request_queue is services[0]["request_queue"]
+    for worker in workers[1:]:
+        assert worker.request_queue is services[-1]["request_queue"]
+        assert (worker.request_queue is workers[0].request_queue) == (len(services) == 1)
+    assert all(s["request_queue"].get_nowait() is None for s in services)
+    for owned_queue in {s["request_queue"] for s in services}:
+        owned_queue.cancel_join_thread.assert_called_once_with()
+        owned_queue.close.assert_called_once_with()
+
+
+@pytest.mark.parametrize("pinned_on_owner, pinned_on_other", [(False, False), (True, True)])
+def test_service_readiness_rejects_misplaced_condition_processor(pinned_on_owner, pinned_on_other):
+    reports: queue.Queue = queue.Queue()
+    for service_id, has_conditions in enumerate((pinned_on_owner, pinned_on_other)):
+        reports.put(
+            DeviceFrameServiceReady(
+                service_id=service_id,
+                device_id=service_id,
+                processor_metadata={"conditions": _processor_metadata({})} if has_conditions else {},
+                error=None,
+            )
+        )
+    with pytest.raises(RuntimeError, match="omitted|inconsistent"):
+        _wait_for_segmentation_services(
+            {0: MagicMock(), 1: MagicMock()},
+            reports,
+            sam2_enabled=False,
+            mask2former_enabled=False,
+            pinned_processor_names=frozenset({"conditions"}),
+        )

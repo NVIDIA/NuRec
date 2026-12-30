@@ -33,9 +33,16 @@ from nurec.asset_edits.runtime import (
 )
 from nurec.grpc.cache_keys import SceneCacheKey
 from nurec.grpc.protos.sensorsim_pb2 import (
+    BatchCameraRenderRequest,
+    BatchCameraRenderRequestItem,
+    BatchRGBRenderRequest,
+    BatchRGBRenderRequestItem,
     CameraRenderRequest,
+    CameraRenderReturn,
     DynamicObject,
+    ImageFormat,
     LidarRenderRequest,
+    LidarRenderReturn,
     RGBRenderRequest,
     RGBRenderReturn,
 )
@@ -516,7 +523,9 @@ class RenderRpcAspectStateTest(unittest.TestCase):
         ray_bundle.rendering_data.w = 1
         ray_bundle.rendering_data.h = 1
         cast(Any, self.backend.camera_bank)._get_camera.return_value.build_ray_bundle.return_value = ray_bundle
-        cast(Any, self._service).encode_image = mock.MagicMock(return_value=RGBRenderReturn(image_bytes=b"rgb"))
+        cast(Any, self._service).encode_image = mock.MagicMock(
+            side_effect=lambda *_args: RGBRenderReturn(image_bytes=b"rgb")
+        )
 
         with self._service._artifact_registry_lock:
             self._service._artifact_registrations[scene_key.key_hash] = registration
@@ -556,6 +565,258 @@ class RenderRpcAspectStateTest(unittest.TestCase):
         self.assertIn("no baked cluster", ctx.exception.details())
         self.assertEqual(self.rendered_aspects, [])  # nothing rendered
 
+    def test_explicit_empty_and_invalid_marker_across_render_rpcs(self) -> None:
+        for request_type, rpc in (
+            (RGBRenderRequest, self.stub.render_rgb),
+            (CameraRenderRequest, self.stub.render_camera),
+            (LidarRenderRequest, self.stub.render_lidar),
+        ):
+            with self.subTest(request=request_type.__name__):
+                disabled = request_type(scene_id="scene", actor_snapshot_present=True)
+                self._service.enable_editing_actors = False
+                with self.assertRaises(grpc.RpcError) as error:
+                    rpc(disabled)
+                self.assertEqual(error.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+                self.assertIn("--enable-editing-actors", error.exception.details())
+                self._service.enable_editing_actors = True
+                invalid = request_type(scene_id="scene", actor_snapshot_present=False)
+                actor = invalid.dynamic_objects.add(track_id="170")
+                actor.pose_pair.start_pose.quat.w = 1
+                actor.pose_pair.end_pose.quat.w = 1
+                with self.assertRaises(grpc.RpcError) as error:
+                    rpc(invalid)
+                self.assertEqual(error.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+                self.assertIn("actor_snapshot_present=false", error.exception.details())
+
+    def test_missing_required_scope_rejected_by_every_render_rpc(self) -> None:
+        self.assertEqual(
+            RGBRenderRequest().actor_snapshot_scope.DESCRIPTOR.fields_by_name["required_track_ids"].number, 2
+        )
+        model = cast(Any, self.backend.renderable_model)
+        model.actor_track_ids.return_value = {"170", "static-1"}
+        for request_type, rpc in (
+            (RGBRenderRequest, self.stub.render_rgb),
+            (CameraRenderRequest, self.stub.render_camera),
+            (LidarRenderRequest, self.stub.render_lidar),
+        ):
+            request = request_type(scene_id="scene", actor_snapshot_present=True)
+            request.actor_snapshot_scope.track_ids.extend(["170", "missing"])
+            request.actor_snapshot_scope.required_track_ids.append("missing")
+            with self.subTest(request=request_type.__name__), self.assertRaises(grpc.RpcError) as error:
+                rpc(request)
+            self.assertEqual(error.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+            self.assertIn("missing", error.exception.details())
+        self.assertEqual(self.rendered_aspects, [])
+
+    def test_unsupported_owner_queries_fail_explicit_snapshots_without_receipts(self) -> None:
+        model = cast(Any, self.backend.renderable_model)
+        model.actor_track_ids.side_effect = NotImplementedError("owner queries unavailable")
+        for request_type, rpc in (
+            (RGBRenderRequest, self.stub.render_rgb),
+            (CameraRenderRequest, self.stub.render_camera),
+            (LidarRenderRequest, self.stub.render_lidar),
+        ):
+            for scoped in (False, True):
+                with self.subTest(request=request_type.__name__, scoped=scoped):
+                    request = request_type(scene_id="scene", actor_snapshot_present=True)
+                    if scoped:
+                        request.actor_snapshot_scope.SetInParent()
+                    with self.assertRaises(grpc.RpcError) as error:
+                        rpc(request)
+                    self.assertEqual(error.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+                    self.assertIn("owner queries unavailable", error.exception.details())
+        self.assertEqual(self.rendered_aspects, [])
+        for request_type, rpc in (
+            (RGBRenderRequest, self.stub.render_rgb),
+            (CameraRenderRequest, self.stub.render_camera),
+        ):
+            legacy = request_type(scene_id="scene", image_format=ImageFormat.RGB_UINT8_PLANAR)
+            actor = legacy.dynamic_objects.add(track_id="170")
+            actor.pose_pair.start_pose.quat.w = actor.pose_pair.end_pose.quat.w = 1.0
+            self.assertEqual(rpc(legacy).actor_snapshot_applied, "")
+            legacy.actor_snapshot_scope.SetInParent()
+            with self.assertRaises(grpc.RpcError) as error:
+                rpc(legacy)
+            self.assertEqual(error.exception.code(), grpc.StatusCode.FAILED_PRECONDITION)
+        for request_type, item_type, batch_type, rpc in (
+            (RGBRenderRequest, BatchRGBRenderRequestItem, BatchRGBRenderRequest, self.stub.batch_render_rgb),
+            (
+                CameraRenderRequest,
+                BatchCameraRenderRequestItem,
+                BatchCameraRenderRequest,
+                self.stub.batch_render_camera,
+            ),
+        ):
+            request = request_type(scene_id="scene", image_format=ImageFormat.RGB_UINT8_PLANAR)
+            explicit = request_type(
+                scene_id="scene", image_format=ImageFormat.RGB_UINT8_PLANAR, actor_snapshot_present=True
+            )
+            response = rpc(batch_type(items=[item_type(request=request), item_type(request=explicit)]))
+            self.assertEqual([item.success for item in response.items], [True, False])
+            self.assertEqual([item.result.actor_snapshot_applied for item in response.items], ["", ""])
+            self.assertIn("FAILED_PRECONDITION", response.items[1].error_message)
+
+    def test_candidate_scope_uses_each_checked_out_backend_under_its_lock(self) -> None:
+        first = self.backend
+        second, _ = _make_backend()
+        second.backend_cache_key = first.backend_cache_key
+        self._service.backend_cache.maxsize = 2
+        self._service.backend_cache.max_per_key = 2
+        observed: list[tuple[str, list[str]]] = []
+        for name, backend, owned in (
+            ("first", first, {"managed", "only-first"}),
+            ("second", second, {"managed", "only-second"}),
+        ):
+            model = cast(Any, backend.renderable_model)
+            model.supports_edit_actors.return_value = True
+
+            def get_ids(backend=backend, owned=owned):
+                self.assertTrue(backend._render_lock.locked())
+                return owned
+
+            def render(*_args, backend=backend, name=name, **kwargs):
+                self.assertTrue(backend._render_lock.locked())
+                observed.append((name, list(kwargs["actors_snapshot"].scope_actor_ids)))
+                return SimpleNamespace(color_image=torch.zeros(1, 1, 3))
+
+            model.actor_track_ids.side_effect = get_ids
+            model.render_camera_frame_from_ray_bundle.side_effect = render
+            bundle = mock.MagicMock()
+            bundle.rendering_data.w = bundle.rendering_data.h = 1
+            cast(Any, backend.camera_bank)._get_camera.return_value.build_ray_bundle.return_value = bundle
+        self._service.backend_cache.put(first.backend_cache_key.key_hash, second)
+        self._service.backend_cache.checkin(second)
+
+        request = RGBRenderRequest(scene_id="scene", actor_snapshot_present=True)
+        request.actor_snapshot_scope.track_ids.extend(["managed", "only-first", "only-second", "unknown"])
+        request.actor_snapshot_scope.required_track_ids.append("managed")
+        self.assertEqual(self.stub.render_rgb(request).actor_snapshot_applied, "owned-candidates-v1")
+        self.assertEqual(self.stub.render_rgb(request).actor_snapshot_applied, "owned-candidates-v1")
+        self.assertEqual(observed, [("first", ["managed", "only-first"]), ("second", ["managed", "only-second"])])
+
+        # An explicit full snapshot has no wire scope; each checked-out backend
+        # must still resolve its own complete owner set while holding its lock.
+        request.ClearField("actor_snapshot_scope")
+        self.assertEqual(self.stub.render_rgb(request).actor_snapshot_applied, "owned-candidates-v1")
+        self.assertEqual(self.stub.render_rgb(request).actor_snapshot_applied, "owned-candidates-v1")
+        self.assertEqual(observed[2:], [("first", ["managed", "only-first"]), ("second", ["managed", "only-second"])])
+        request.actor_snapshot_scope.track_ids.extend(["managed", "only-first", "only-second", "unknown"])
+        request.actor_snapshot_scope.required_track_ids.append("managed")
+
+        request.actor_snapshot_scope.required_track_ids.append("only-first")
+        self.stub.render_rgb(request)
+        with self.assertRaises(grpc.RpcError) as error:
+            self.stub.render_rgb(request)
+        self.assertEqual(error.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
+        self.assertIn("only-first", error.exception.details())
+        self.assertEqual(len(observed), 5)  # The rejected backend never rendered.
+
+    def test_single_camera_and_rgb_acknowledge_only_after_snapshot_render(self) -> None:
+        cast(mock.Mock, self.backend.renderable_model.actor_track_ids).return_value = {"170", "managed"}
+        for request_type, rpc in (
+            (RGBRenderRequest, self.stub.render_rgb),
+            (CameraRenderRequest, self.stub.render_camera),
+        ):
+            with self.subTest(request=request_type.__name__):
+                request = request_type(scene_id="scene", image_format=ImageFormat.RGB_UINT8_PLANAR)
+                self.assertEqual(rpc(request).actor_snapshot_applied, "")
+                request.actor_snapshot_present = True
+                self.assertEqual(rpc(request).actor_snapshot_applied, "owned-candidates-v1")
+                request.actor_snapshot_scope.track_ids.append("managed")
+                self.assertEqual(rpc(request).actor_snapshot_applied, "owned-candidates-v1")
+                request.ClearField("actor_snapshot_present")
+                actor = request.dynamic_objects.add(track_id="170")
+                actor.pose_pair.start_pose.quat.w = actor.pose_pair.end_pose.quat.w = 1
+                self.assertEqual(rpc(request).actor_snapshot_applied, "owned-candidates-v1")
+                request.ClearField("actor_snapshot_scope")
+                self.assertEqual(rpc(request).actor_snapshot_applied, "")
+                self._service.enable_editing_actors = False
+                request.actor_snapshot_present = True
+                with self.assertRaises(grpc.RpcError):
+                    rpc(request)
+                self._service.enable_editing_actors = True
+
+    def test_batch_rpc_items_keep_independent_snapshot_states(self) -> None:
+        for request_type, item_type, batch_type, rpc in (
+            (RGBRenderRequest, BatchRGBRenderRequestItem, BatchRGBRenderRequest, self.stub.batch_render_rgb),
+            (
+                CameraRenderRequest,
+                BatchCameraRenderRequestItem,
+                BatchCameraRenderRequest,
+                self.stub.batch_render_camera,
+            ),
+        ):
+            with self.subTest(request=request_type.__name__):
+                seen = []
+
+                def render(*_args, **kwargs):
+                    snapshot = kwargs["actors_snapshot"]
+                    seen.append(None if snapshot is None else (list(snapshot.actor_ids), snapshot.scope_actor_ids))
+                    return SimpleNamespace(color_image=torch.zeros(1, 1, 3))
+
+                cast(mock.Mock, self.backend.renderable_model.render_camera_frame_from_ray_bundle).side_effect = render
+                cast(mock.Mock, self.backend.renderable_model.actor_track_ids).return_value = {"managed", "170"}
+                requests = [
+                    request_type(scene_id="scene", image_format=ImageFormat.RGB_UINT8_PLANAR) for _ in range(10)
+                ]
+                requests[1].actor_snapshot_present = True
+                actor = requests[2].dynamic_objects.add(track_id="170")
+                actor.pose_pair.start_pose.quat.w = 1
+                actor.pose_pair.end_pose.quat.w = 1
+                requests[4].actor_snapshot_present = True
+                requests[4].actor_snapshot_scope.track_ids.append("managed")
+                requests[4].dynamic_objects.add().CopyFrom(actor)
+                requests[7].dynamic_objects.add().CopyFrom(actor)
+                requests[7].actor_snapshot_scope.track_ids.append("managed")  # Legacy marker, scoped.
+                requests[8].actor_snapshot_present = True
+                requests[8].dynamic_objects.add().CopyFrom(actor)
+                requests[3].actor_snapshot_present = False
+                requests[3].dynamic_objects.add().CopyFrom(actor)
+                requests[6].actor_snapshot_present = True
+                requests[6].actor_snapshot_scope.track_ids.append("missing")
+                requests[6].actor_snapshot_scope.required_track_ids.append("missing")
+                requests[9].actor_snapshot_present = True
+                requests[9].actor_snapshot_scope.SetInParent()
+                requests[9].dynamic_objects.add().CopyFrom(actor)
+                batch = batch_type(
+                    items=[item_type(camera_name=str(i), request=request) for i, request in enumerate(requests)]
+                )
+                response = rpc(batch)
+                self.assertEqual(
+                    [item.success for item in response.items],
+                    [True, True, True, False, True, True, False, True, True, True],
+                )
+                self.assertEqual(
+                    [item.result.actor_snapshot_applied for item in response.items],
+                    [
+                        "",
+                        "owned-candidates-v1",
+                        "",
+                        "",
+                        "owned-candidates-v1",
+                        "",
+                        "",
+                        "owned-candidates-v1",
+                        "owned-candidates-v1",
+                        "owned-candidates-v1",
+                    ],
+                )
+                self.assertIn("actor_snapshot_present=false", response.items[3].error_message)
+                self.assertIn("missing", response.items[6].error_message)
+                self.assertEqual(
+                    seen,
+                    [
+                        None,
+                        ([], ["170", "managed"]),
+                        (["170"], None),
+                        (["170"], ["managed"]),
+                        None,
+                        (["170"], ["managed"]),
+                        (["170"], ["170", "managed"]),
+                        (["170"], []),
+                    ],
+                )
+
 
 class RenderRequestAspectPathTest(unittest.TestCase):
     """The wire-visible contract one level under the servicer: render_rgb_request applies
@@ -584,13 +845,73 @@ class RenderRequestAspectPathTest(unittest.TestCase):
         dyn = request.dynamic_objects[0]
         dyn.pose_pair.start_pose.quat.w = 1.0
         dyn.pose_pair.end_pose.quat.w = 1.0
-        _, (h, w) = backend.render_rgb_request(request, enable_editing_actors=True)
+        _, (h, w), receipt = backend.render_rgb_request(request, enable_editing_actors=True)
         self.assertEqual((h, w), (2, 2))
+        self.assertEqual(receipt, "")  # Legacy, unscoped nonempty requests need no receipt.
         # The live aspect state was active in the registry AT render time...
         self.assertIn(("dyn", 2), seen["registry_tracks"])
         self.assertEqual(seen["registry_tracks"][("dyn", 2)].active_state_at(0), {"opaque:key_a"})
         # ...and the same DynamicObject also flowed into the actors snapshot.
         self.assertEqual(seen["actor_ids"], ["170"])
+
+    def test_snapshot_scope_is_resolved_only_for_explicit_requests(self) -> None:
+        backend, _ = _make_backend()
+        model = cast(Any, backend.renderable_model)
+        model.supports_edit_actors.return_value = True
+
+        def owner_ids():
+            self.assertTrue(backend._render_lock.locked())
+            return {"170", "unlisted"}
+
+        model.actor_track_ids.side_effect = owner_ids
+        for request_type in (RGBRenderRequest, CameraRenderRequest, LidarRenderRequest):
+            with self.subTest(request=request_type.__name__):
+                model.actor_track_ids.reset_mock()
+                legacy_empty = request_type()
+                with backend._render_lock:
+                    self.assertIsNone(backend._actors_snapshot_for_request(legacy_empty, True))
+                model.actor_track_ids.assert_not_called()
+
+                legacy_false = request_type(actor_snapshot_present=False)
+                with backend._render_lock:
+                    self.assertIsNone(backend._actors_snapshot_for_request(legacy_false, True))
+                model.actor_track_ids.assert_not_called()
+
+                legacy = request_type()
+                actor = legacy.dynamic_objects.add(track_id="170")
+                actor.pose_pair.start_pose.quat.w = actor.pose_pair.end_pose.quat.w = 1.0
+                with backend._render_lock:
+                    snapshot = backend._actors_snapshot_for_request(legacy, True)
+                assert snapshot is not None
+                self.assertIsNone(snapshot.scope_actor_ids)
+                model.actor_track_ids.assert_not_called()
+
+                explicit = request_type(actor_snapshot_present=True)
+                with backend._render_lock:
+                    snapshot = backend._actors_snapshot_for_request(explicit, True)
+                assert snapshot is not None
+                self.assertEqual(snapshot.actor_ids, [])
+                self.assertEqual(snapshot.scope_actor_ids, ["170", "unlisted"])
+
+                explicit.dynamic_objects.add().CopyFrom(actor)
+                with backend._render_lock:
+                    snapshot = backend._actors_snapshot_for_request(explicit, True)
+                assert snapshot is not None
+                self.assertEqual(snapshot.actor_ids, ["170"])
+                self.assertEqual(snapshot.scope_actor_ids, ["170", "unlisted"])
+                explicit.actor_snapshot_scope.SetInParent()
+                with backend._render_lock:
+                    snapshot = backend._actors_snapshot_for_request(explicit, True)
+                assert snapshot is not None
+                self.assertEqual(snapshot.actor_ids, ["170"])
+                self.assertEqual(snapshot.scope_actor_ids, [])
+                self.assertEqual(model.actor_track_ids.call_count, 3)
+                model.actor_track_ids.side_effect = lambda: set()
+                with backend._render_lock:
+                    snapshot = backend._actors_snapshot_for_request(request_type(actor_snapshot_present=True), True)
+                assert snapshot is not None
+                self.assertEqual(snapshot.scope_actor_ids, [])
+                model.actor_track_ids.side_effect = owner_ids
 
 
 class AspectCallSiteTest(unittest.TestCase):
@@ -621,6 +942,8 @@ class AspectCallSiteTest(unittest.TestCase):
     def _driven(self, request: Any) -> Any:
         dyn = request.dynamic_objects.add()
         dyn.track_id = "170"
+        dyn.pose_pair.start_pose.quat.w = 1.0
+        dyn.pose_pair.end_pose.quat.w = 1.0
         dyn.aspect_state.aspects.append("opaque:key_a")
         return request
 
@@ -654,7 +977,124 @@ class ActorsSnapshotPoseValidationTest(unittest.TestCase):
         dyn.pose_pair.start_pose.quat.w = 1.0
         dyn.pose_pair.end_pose.quat.w = 1.0
         snapshot = actors_snapshot_from_render_request(request)
+        assert snapshot is not None
         self.assertEqual(snapshot.actor_ids, ["170"])
+
+    def test_applied_receipt_wire_tags_and_roundtrip(self) -> None:
+        for response_type, tag in ((RGBRenderReturn, 5), (CameraRenderReturn, 2), (LidarRenderReturn, 18)):
+            with self.subTest(response_type=response_type.__name__):
+                self.assertEqual(response_type.DESCRIPTOR.fields_by_name["actor_snapshot_applied"].number, tag)
+                self.assertEqual(
+                    response_type.FromString(response_type().SerializeToString()).actor_snapshot_applied, ""
+                )
+                response = response_type(actor_snapshot_applied="owned-candidates-v1")
+                self.assertEqual(
+                    response_type.FromString(response.SerializeToString()).actor_snapshot_applied,
+                    "owned-candidates-v1",
+                )
+
+    def test_snapshot_presence_roundtrip_and_legacy_compatibility(self) -> None:
+        for request_type, tag in ((RGBRenderRequest, 29), (CameraRenderRequest, 26), (LidarRenderRequest, 14)):
+            with self.subTest(request_type=request_type.__name__):
+                self.assertEqual(request_type.DESCRIPTOR.fields_by_name["actor_snapshot_present"].number, tag)
+                omitted = request_type.FromString(request_type().SerializeToString())
+                self.assertFalse(omitted.HasField("actor_snapshot_present"))
+                self.assertIsNone(actors_snapshot_from_render_request(omitted))
+                explicit_false = request_type.FromString(request_type(actor_snapshot_present=False).SerializeToString())
+                self.assertTrue(explicit_false.HasField("actor_snapshot_present"))
+                self.assertIsNone(actors_snapshot_from_render_request(explicit_false))
+                empty = request_type.FromString(request_type(actor_snapshot_present=True).SerializeToString())
+                self.assertTrue(empty.HasField("actor_snapshot_present"))
+                snapshot = actors_snapshot_from_render_request(empty)
+                assert snapshot is not None
+                self.assertEqual(snapshot.num_actors(), 0)
+                for marker in (None, True):
+                    request = request_type()
+                    if marker is not None:
+                        request.actor_snapshot_present = marker
+                    actor = request.dynamic_objects.add(track_id="car@source")
+                    actor.pose_pair.start_pose.vec.x = 2.0
+                    actor.pose_pair.start_pose.quat.w = 1.0
+                    actor.pose_pair.end_pose.vec.x = 5.0
+                    actor.pose_pair.end_pose.quat.w = 1.0
+                    parsed = request_type.FromString(request.SerializeToString())
+                    snapshot = actors_snapshot_from_render_request(parsed)
+                    assert snapshot is not None
+                    self.assertEqual(snapshot.actor_ids, ["car"])
+                    torch.testing.assert_close(snapshot.actor_poses[0, :, 0], torch.tensor([2.0, 5.0]))
+                request.actor_snapshot_present = False
+                with self.assertRaisesRegex(ValueError, "actor_snapshot_present=false"):
+                    actors_snapshot_from_render_request(request_type.FromString(request.SerializeToString()))
+
+    def test_scope_wire_presence_and_validation(self) -> None:
+        for request_type, tag in ((RGBRenderRequest, 30), (CameraRenderRequest, 27), (LidarRenderRequest, 15)):
+            with self.subTest(request=request_type.__name__):
+                self.assertEqual(request_type.DESCRIPTOR.fields_by_name["actor_snapshot_scope"].number, tag)
+                self.assertEqual(request_type().actor_snapshot_scope.DESCRIPTOR.fields_by_name["track_ids"].number, 1)
+                self.assertEqual(
+                    request_type().actor_snapshot_scope.DESCRIPTOR.fields_by_name["required_track_ids"].number, 2
+                )
+                request = request_type(actor_snapshot_present=True)
+                request.actor_snapshot_scope.SetInParent()
+                parsed = request_type.FromString(request.SerializeToString())
+                self.assertTrue(parsed.HasField("actor_snapshot_scope"))
+                snapshot = actors_snapshot_from_render_request(parsed, set())
+                assert snapshot is not None
+                self.assertEqual(snapshot.scope_actor_ids, [])
+                request.actor_snapshot_scope.track_ids.extend(["controlled@src", "hidden"])
+                request.actor_snapshot_scope.required_track_ids.append("hidden")
+                actor = request.dynamic_objects.add(track_id="controlled")
+                actor.pose_pair.start_pose.quat.w = 1.0
+                actor.pose_pair.end_pose.quat.w = 1.0
+                snapshot = actors_snapshot_from_render_request(
+                    request_type.FromString(request.SerializeToString()), {"controlled", "hidden"}
+                )
+                assert snapshot is not None
+                self.assertEqual(snapshot.actor_ids, ["controlled"])
+                self.assertEqual(snapshot.scope_actor_ids, ["controlled", "hidden"])
+                other_model = actors_snapshot_from_render_request(
+                    request_type.FromString(request.SerializeToString()), {"hidden"}
+                )
+                assert other_model is not None
+                self.assertEqual(other_model.scope_actor_ids, ["hidden"])
+                self.assertEqual(other_model.actor_ids, ["controlled"])  # out-of-scope pose survives
+                request.actor_snapshot_scope.required_track_ids.append("hidden@other")
+                with self.assertRaisesRegex(ValueError, "required_track_ids.*duplicate normalized"):
+                    actors_snapshot_from_render_request(request, {"hidden"})
+                request.actor_snapshot_scope.required_track_ids.pop()
+                request.actor_snapshot_scope.track_ids.append("controlled@other")
+                with self.assertRaisesRegex(ValueError, "duplicate normalized"):
+                    actors_snapshot_from_render_request(request, {"controlled", "hidden"})
+                request.actor_snapshot_scope.track_ids.pop()
+                request.actor_snapshot_scope.track_ids.remove("controlled@src")
+                snapshot = actors_snapshot_from_render_request(
+                    request_type.FromString(request.SerializeToString()), {"hidden"}
+                )
+                assert snapshot is not None
+                self.assertEqual(snapshot.actor_ids, ["controlled"])
+                self.assertEqual(snapshot.scope_actor_ids, ["hidden"])
+                request.actor_snapshot_scope.required_track_ids.append("controlled")
+                with self.assertRaisesRegex(ValueError, "not candidates"):
+                    actors_snapshot_from_render_request(request, {"hidden"})
+                request.actor_snapshot_scope.required_track_ids.pop()
+                with self.assertRaisesRegex(ValueError, "absent from the model"):
+                    actors_snapshot_from_render_request(request, set())
+                request.actor_snapshot_scope.ClearField("required_track_ids")
+                request.actor_snapshot_scope.track_ids.append("")
+                with self.assertRaisesRegex(ValueError, "empty or duplicate normalized"):
+                    actors_snapshot_from_render_request(request, {"hidden"})
+                request.actor_snapshot_scope.track_ids.pop()
+                request.actor_snapshot_scope.required_track_ids.append("")
+                with self.assertRaisesRegex(ValueError, "required_track_ids.*empty"):
+                    actors_snapshot_from_render_request(request, {"hidden"})
+                request.actor_snapshot_scope.ClearField("required_track_ids")
+                request.ClearField("dynamic_objects")
+                request.actor_snapshot_present = False
+                with self.assertRaisesRegex(ValueError, "scope requires an actor snapshot"):
+                    actors_snapshot_from_render_request(request)
+                request.ClearField("actor_snapshot_present")
+                with self.assertRaisesRegex(ValueError, "scope requires an actor snapshot"):
+                    actors_snapshot_from_render_request(request)
 
 
 class AspectGainPresenceTest(unittest.TestCase):
@@ -704,3 +1144,19 @@ class CapabilityKeyTest(unittest.TestCase):
     def test_present_when_actor_editing_is_enabled(self) -> None:
         config = GrpcServerConfig(enable_editing_actors=True)
         self.assertEqual(SensorSimService.build_server_config_map(config)[self._KEY], "stateless-v1")
+
+    def test_actor_snapshot_capability_tracks_effective_service_flag(self) -> None:
+        for key, value in (
+            ("actor_snapshot.present", "stateless-v1"),
+            ("actor_snapshot.scope", "owned-candidates-v1"),
+        ):
+            with self.subTest(capability=key):
+                disabled = SensorSimService.build_server_config_map(GrpcServerConfig(enable_editing_actors=False))
+                enabled_config = SensorSimService.build_server_config_map(GrpcServerConfig(enable_editing_actors=True))
+                self.assertNotIn(key, disabled)
+                self.assertEqual(enabled_config[key], value)
+                for enabled, config in ((True, None), (False, GrpcServerConfig(enable_editing_actors=True))):
+                    service = SensorSimService(
+                        None, artifacts_glob=None, ray_chunk_size=1, enable_editing_actors=enabled, server_config=config
+                    )
+                    self.assertEqual(service.server_config_map.get(key), value if enabled else None)

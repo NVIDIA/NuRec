@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# uv needs an explicit index to emit TensorRT wheel hashes for a fresh lock.
+# Keep the index URL in sync with the pip.parse overrides in MODULE.bazel.
+[dependency-groups]
+tensorrt = ["tensorrt-cu12-libs"]
+
+[tool.uv.sources]
+tensorrt-cu12-libs = { index = "nvidia" }
+
+[[tool.uv.index]]
+name = "nvidia"
+url = "https://pypi.nvidia.com"
+explicit = true

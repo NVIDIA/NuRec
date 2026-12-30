@@ -50,12 +50,17 @@ def get_rendered_visibility_mask(
     dtype: torch.dtype,
     visibility_filter: bool,
     occlusion_aware: bool = False,
+    *,
+    view_counts: bool = False,
 ) -> torch.Tensor:
     """
     Build visibility mask for gaussian regularization losses.
 
     If visibility_filter is False, returns an all-ones mask.
     If True, combines available camera/lidar visibility by union.
+    With view_counts, projection-based regularizers use the per-view camera count. A Gaussian that only
+    lidar sees keeps weight 1.
+    Occlusion-aware regularizers retain their existing union of positive cumulated weights.
 
     Deliberate choice under active tile masking: the ``visibility`` unioned here is the
     mask-narrowed signal, so gaussians whose tiles are all masked out are excluded from the
@@ -67,8 +72,17 @@ def get_rendered_visibility_mask(
     if not visibility_filter:
         return torch.ones(element_count, device=device, dtype=dtype)
 
-    visibility_sources: list[torch.Tensor] = []
     rendered_cam = results.rendered_cam
+    if view_counts and not occlusion_aware and rendered_cam is not None and rendered_cam.visibility_count is not None:
+        count = rendered_cam.visibility_count.to(device=device, dtype=dtype)
+        assert count.numel() == element_count, "Camera-view counts must match the Gaussian parameter rows"
+        lidar_visibility = None if results.rendered_lidar is None else results.rendered_lidar.visibility
+        if lidar_visibility is not None:
+            # A Gaussian that only lidar sees keeps weight 1, as in the binary union.
+            count = torch.maximum(count, (lidar_visibility.to(device=device) > 0).to(dtype))
+        return count
+
+    visibility_sources: list[torch.Tensor] = []
     if rendered_cam is not None:
         if occlusion_aware and rendered_cam.cumulated_weights is not None:
             visibility_sources.append(rendered_cam.cumulated_weights)
@@ -146,8 +160,8 @@ def _maybe_update_mcmc_visibility_counters(
     if results.mcmc_visibility_union is not None:
         return
     strategy = getattr(model, "gaussians_strategy", None)
-    update_fn = getattr(strategy, "update_visibility_counters", None)
-    if update_fn is None:
+    mark_visible = getattr(strategy, "mark_visible", None)
+    if mark_visible is None:
         return
     # Count invisible steps against pre-mask (frustum) visibility when an active tile
     # mask narrowed the rendered visibility: a gaussian whose tiles are all masked is
@@ -157,8 +171,7 @@ def _maybe_update_mcmc_visibility_counters(
     counter_visibility = _frustum_visibility_union(results)
     if counter_visibility is None or counter_visibility.numel() != visibility.numel():
         counter_visibility = visibility
-    update_fn(
-        results=results,
+    mark_visible(
         visibility=counter_visibility.detach().view(-1),
         gaussians_nodes=model.gaussians_nodes,
     )

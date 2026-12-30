@@ -1,0 +1,14 @@
+# @package _global_
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# LiDAR workflow settings for 3dgut_template.yaml. Write this mixin, filled,
+# next to the authored app config.
+#
+# The base's lidar_rig_trajectory initializer seeds the background from the
+# selected training LiDARs when available. Both bases inherit LiDAR loss
+# terms from loss/gaussians_av. The dynamic base also uses
+# lidar_dynamic_tracks, which requires a LiDAR.
+
+dataset:
+  lidar_ids: [<lidar0>, ...] # FILL IN: LiDAR IDs selected for reconstruction

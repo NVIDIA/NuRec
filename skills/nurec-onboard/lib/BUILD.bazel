@@ -51,7 +51,7 @@ pytest_test(
     data = [
         "//skills/nurec-onboard:examples/input-pandaset.yaml",
         "//skills/nurec-onboard:examples/input-waymo.yaml",
-        "//skills/nurec-onboard:nurec-onboard/steps/audit-dataset/input-skeleton.yaml",
+        "//skills/nurec-onboard:skills/audit-dataset/assets/input-skeleton.yaml",
     ],
     deps = [
         ":parse_input",

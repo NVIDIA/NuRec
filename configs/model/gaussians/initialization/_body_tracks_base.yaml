@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: body-tracks
+body_points_per_segment: 2000
+body_shell_std_m: 0.01
+body_seed: ${seed}
+# Independent budgets: mesh seeds never consume the fallback subsampling budget.
+body_fallback_point_limit: 300000
+body_total_point_limit: 1000000

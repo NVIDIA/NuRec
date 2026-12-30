@@ -191,7 +191,7 @@ def render_lidar_frames(
                     render_complete = False
                     # Reporting follows timer exit, including early skips when exports are disabled.
                     try:
-                        with pipeline.measure(lidar_id, frame, iteration=iteration) as pipeline_timing:
+                        with pipeline.measure([lidar_id], [frame], iteration=iteration) as pipeline_timing:
                             start, end = map(int, timestamps[frame])
                             if start < 0:
                                 start = end  # Negative starts denote instantaneous scans in older artifacts.

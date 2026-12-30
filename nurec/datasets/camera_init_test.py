@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import io
+
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -9,7 +11,9 @@ import pytest
 import torch
 import torchvision.transforms.functional as image_functional
 
-from nurec.datasets.camera_init import CameraInitFrames
+from PIL import Image as PILImage
+
+from nurec.datasets.camera_init import CameraInitFrames, decode_frame_rgb
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
@@ -116,7 +120,8 @@ def test_camera_masks_stop_at_first_available_source(monkeypatch):
 
     ds = object.__new__(NCOREDataSource)
     model = SimpleNamespace(
-        resolution=torch.tensor([4, 4]), pixels_to_camera_rays=lambda pixels: torch.ones(len(pixels), 3)
+        resolution=torch.tensor([4, 4]),
+        pixels_to_camera_rays=lambda pixels: SimpleNamespace(camera_rays=torch.ones(len(pixels), 3)),
     )
     sensor = SimpleNamespace(model_parameters=model, get_mask_images=lambda: {"ego": object()})
     ds.camera_models = {"camera": model}
@@ -136,3 +141,51 @@ def test_camera_masks_stop_at_first_available_source(monkeypatch):
     assert actual.unpacked().all()
     ds.aux_loader.has_egomask.assert_not_called()
     ds.aux_loader.get_egomask.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("fastdct", "fastupsample", "exact"),
+    [(False, False, False), (True, False, True), (False, True, True)],
+)
+def test_frame_decode_ignores_fast_jpeg_flags(fastdct: bool, fastupsample: bool, exact: bool) -> None:
+    datasource = Mock(simplejpeg_fastdct=fastdct, simplejpeg_fastupsample=fastupsample)
+    camera_sensor = Mock()
+
+    decode_frame_rgb(datasource, camera_sensor, 7)
+
+    if exact:
+        camera_sensor.get_frame_image_array.assert_called_once_with(7)
+        datasource.decode_image_cpu.assert_not_called()
+    else:
+        camera_sensor.get_frame_handle.assert_called_once_with(7)
+        datasource.decode_image_cpu.assert_called_once_with(camera_sensor.get_frame_handle.return_value)
+        camera_sensor.get_frame_image_array.assert_not_called()
+
+
+@pytest.mark.parametrize("subsampling", [0, 1, 2], ids=["4:4:4", "4:2:2", "4:2:0"])
+def test_frame_decode_matches_the_pil_decode(subsampling: int) -> None:
+    """Point colors come from simplejpeg, they must stay equal to ncore's PIL decode."""
+    from nurec.datasets.ncore import NCOREDataSource
+
+    # Odd sizes leave partial chroma blocks at the right and bottom edges.
+    pixels = np.random.default_rng(0).integers(0, 256, (37, 53, 3), dtype=np.uint8)
+    stream = io.BytesIO()
+    PILImage.fromarray(pixels).save(stream, format="JPEG", quality=90, subsampling=subsampling)
+    encoded = stream.getvalue()
+    image_data = Mock()
+    image_data.get_encoded_image_format.return_value = "jpeg"
+    image_data.get_encoded_image_data.return_value = encoded
+    camera_sensor = Mock()
+    camera_sensor.get_frame_handle.return_value.get_data.return_value = image_data
+    datasource = object.__new__(NCOREDataSource)
+    datasource.jpeg_backend_cpu = "simplejpeg"
+    datasource.simplejpeg_fastdct = False
+    datasource.simplejpeg_fastupsample = False
+
+    decoded = decode_frame_rgb(datasource, camera_sensor, 0)
+
+    np.testing.assert_array_equal(
+        decoded,
+        np.asarray(PILImage.open(io.BytesIO(encoded))),
+        err_msg="the simplejpeg and Pillow wheels decode this JPEG differently",
+    )

@@ -27,6 +27,8 @@ from nurec.config.component_only import (
     MasksOperation,
     MaskSource,
     ScopeRegion,
+    component_only_parent,
+    inherit_parent_entries,
     resolve_layer_masks,
     validate_component_only,
 )
@@ -274,6 +276,134 @@ class TestResolveLayerMasks(unittest.TestCase):
         with self.assertRaises(ValueError) as cm:
             resolve_layer_masks("my_custom_layer", None)
         self.assertIn("my_custom_layer", str(cm.exception))
+
+
+class TestDepthTwinInheritance(unittest.TestCase):
+    """A Simuli `<parent>_depth` twin follows its listed parent unless it has its own entry."""
+
+    @staticmethod
+    def _layers() -> dict:
+        return {
+            **_model_layers(),
+            "background_depth": SimpleNamespace(**vars(_background_cfg()), depth_twin_of="background"),
+            "dynamic_rigids_depth": SimpleNamespace(**vars(_rigids_cfg()), depth_twin_of="dynamic_rigids"),
+        }
+
+    def test_an_unlisted_twin_inherits_its_parents_entry(self) -> None:
+        background = ComponentOnlyLayerConfig(state=ComponentState.frozen)
+        config = ComponentOnlyConfig(enabled=True, layers={"background": background})
+        inherit_parent_entries(config, self._layers())
+        self.assertEqual(config.layers["background_depth"], background)
+        self.assertIsNot(config.layers["background_depth"], background)
+        self.assertNotIn("dynamic_rigids_depth", config.layers)  # its parent is unlisted, so both stay disabled
+
+    def test_an_explicit_twin_entry_is_kept(self) -> None:
+        twin = ComponentOnlyLayerConfig(state=ComponentState.disabled)
+        config = ComponentOnlyConfig(
+            enabled=True,
+            layers={"background": ComponentOnlyLayerConfig(state=ComponentState.frozen), "background_depth": twin},
+        )
+        inherit_parent_entries(config, self._layers())
+        self.assertIs(config.layers["background_depth"], twin)
+
+    def test_inherited_twin_entries_pass_validation(self) -> None:
+        config = ComponentOnlyConfig(
+            enabled=True,
+            layers={
+                "background": ComponentOnlyLayerConfig(scope={ScopeRegion.residual: ComponentState.frozen}),
+                "dynamic_rigids": ComponentOnlyLayerConfig(masks=[MaskSource.bbox]),
+            },
+        )
+        inherit_parent_entries(config, self._layers())
+        validate_component_only(config, self._layers())  # no raise: twins skip the camera mask checks
+
+    def test_a_twin_configured_unlike_its_parent_fails_loud(self) -> None:
+        config = ComponentOnlyConfig(
+            enabled=True,
+            layers={
+                "dynamic_rigids": ComponentOnlyLayerConfig(),
+                "dynamic_rigids_depth": ComponentOnlyLayerConfig(state=ComponentState.frozen),
+            },
+        )
+        with self.assertRaises(ValueError) as cm:
+            validate_component_only(config, self._layers())
+        self.assertIn("configured differently from its parent 'dynamic_rigids'", str(cm.exception))
+
+    def test_a_bbox_background_scope_is_rejected_with_a_background_twin(self) -> None:
+        config = ComponentOnlyConfig(
+            enabled=True,
+            layers={
+                "background": ComponentOnlyLayerConfig(scope={ScopeRegion.bbox: ComponentState.enabled}),
+                "dynamic_rigids": ComponentOnlyLayerConfig(masks=[MaskSource.bbox]),
+            },
+        )
+        inherit_parent_entries(config, self._layers())
+        with self.assertRaises(ValueError) as cm:
+            validate_component_only(config, self._layers())
+        self.assertIn("background_depth", str(cm.exception))
+
+    def test_a_disabled_section_is_left_alone(self) -> None:
+        config = ComponentOnlyConfig(enabled=False, layers={"background": ComponentOnlyLayerConfig()})
+        inherit_parent_entries(config, self._layers())
+        self.assertEqual(set(config.layers), {"background"})
+
+    def test_twins_are_declared_not_named(self) -> None:
+        layers = {
+            **_model_layers(),
+            # Named like a twin but not declared one: an ordinary layer that needs its own entry.
+            "road_depth": _road_cfg(),
+            # Declared a twin under an unrelated name.
+            "background_lidar": SimpleNamespace(**vars(_background_cfg()), depth_twin_of="background"),
+        }
+        self.assertIsNone(component_only_parent("road_depth", layers))
+        self.assertEqual(component_only_parent("background_lidar", layers), "background")
+        background = ComponentOnlyLayerConfig(state=ComponentState.frozen)
+        config = ComponentOnlyConfig(enabled=True, layers={"background": background})
+        inherit_parent_entries(config, layers)
+        self.assertEqual(set(config.layers), {"background", "background_lidar"})
+
+
+class TestBackgroundFar(unittest.TestCase):
+    """Simuli's background_far is part of background's residual and follows background's entry."""
+
+    @staticmethod
+    def _layers() -> dict:
+        return {
+            **_model_layers(),
+            "background_far": SimpleNamespace(**vars(_background_cfg()), extends_background=True),
+        }
+
+    def test_an_unlisted_far_layer_inherits_backgrounds_entry_and_validates(self) -> None:
+        background = ComponentOnlyLayerConfig(state=ComponentState.frozen)
+        config = ComponentOnlyConfig(enabled=True, layers={"background": background})
+        inherit_parent_entries(config, self._layers())
+        self.assertEqual(config.layers["background_far"], background)
+        validate_component_only(config, self._layers())  # no raise: it needs no mask source of its own
+
+    def test_a_far_layer_configured_unlike_background_fails_loud(self) -> None:
+        config = ComponentOnlyConfig(
+            enabled=True,
+            layers={
+                "background": ComponentOnlyLayerConfig(state=ComponentState.frozen),
+                "background_far": ComponentOnlyLayerConfig(),
+            },
+        )
+        with self.assertRaises(ValueError) as cm:
+            validate_component_only(config, self._layers())
+        self.assertIn("configured differently from its parent 'background'", str(cm.exception))
+
+    def test_a_bbox_background_scope_is_rejected_with_a_far_layer(self) -> None:
+        config = ComponentOnlyConfig(
+            enabled=True,
+            layers={
+                "background": ComponentOnlyLayerConfig(scope={ScopeRegion.bbox: ComponentState.enabled}),
+                "dynamic_rigids": ComponentOnlyLayerConfig(masks=[MaskSource.bbox]),
+            },
+        )
+        inherit_parent_entries(config, self._layers())
+        with self.assertRaises(ValueError) as cm:
+            validate_component_only(config, self._layers())
+        self.assertIn("background_far", str(cm.exception))
 
 
 class TestCrossValidation(unittest.TestCase):

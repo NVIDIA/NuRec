@@ -38,6 +38,9 @@ detect_anomaly: false
 # This is a scaling factor that is useful for tuning the effective batch size for distributed training.
 batch_size_scaling_factor: 1.0
 
+# Number of random training samples whose gradients are averaged per optimizer step.
+gradient_accumulation_steps: 1
+
 # This is a scaling factor that is useful for tuning the effective number of training steps for distributed training.
 training_step_scaling_factor: 1.0
 

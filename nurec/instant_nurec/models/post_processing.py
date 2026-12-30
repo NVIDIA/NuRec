@@ -68,7 +68,8 @@ class PerCameraAffinePostProcessing(nn.Module):
     def _transform_tokens_cross_attention(
         self, x: torch.Tensor, camera_idxs: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """
+        """Cross-attend each camera's affine token to its input embeddings.
+
         Input:
             x: (B, v * t * hw, C)
             camera_idxs: (B, v * t)
@@ -94,7 +95,7 @@ class PerCameraAffinePostProcessing(nn.Module):
             )
 
         kv = rearrange(x, "B (v thw) C -> (B v) (thw) C", v=v)
-        affine_token = repeat(self.affine_token, "C -> (B v) 1 C", B=B, v=v)
+        affine_token: torch.Tensor = repeat(self.affine_token, "C -> (B v) 1 C", B=B, v=v)
         assert self.affine_attention is not None
         affine_token = self.affine_attention(affine_token, kv, kv).squeeze(1)
         affine_token = rearrange(affine_token, "(B v) C -> B v C", B=B, v=v)

@@ -29,7 +29,7 @@ from nurec.config.trainer import TrainerConfig
 from nurec.datasets.ncore import NCOREDataSource
 from nurec.datasets.summary import DataSourceSummary
 from nurec.datasets.tracks import CuboidTracks
-from nurec.datasets.utils import compute_point_cloud_inside_tracks_mask
+from nurec.datasets.utils import compute_camera_frustum_corners, compute_point_cloud_inside_tracks_mask
 from nurec.models.base import BaseModel
 from nurec.models.gaussians.construction_barriers import BarrierCuboids
 from nurec.models.gaussians.utils import (
@@ -53,7 +53,7 @@ from nurec.utils.lidar_object_init_points import CONE_CLASS_NAME, build_lidar_co
 from nurec.utils.misc import sync_objects_or_raise, to_numpy, to_torch, unpack_optional
 from nurec.utils.ncore_utils import SAM3_OBJECT_INSTANCE_METHOD
 from nurec.utils.profiling import ScopedTimer
-from nurec.utils.types import FrameConversion, PointCloud, TrackPointCloud
+from nurec.utils.types import CameraFrustum, FrameConversion, PointCloud, TrackPointCloud
 from nurec.visualdebugger import get_visualdebugger
 
 
@@ -222,6 +222,7 @@ class BaseInitialization(BaseModel, ABC):
             "sh-gaussians",
             "rigid-gaussians",
             "deformable-gaussians",
+            "motion-basis-deformable-gaussians",
             "interpolated-table-deformable-gaussians",
         ]:
             self.init_additional_buffers_SH(point_cloud)
@@ -327,6 +328,56 @@ class RandomInitialization(BaseInitialization):
         self.init_additional_buffers(point_cloud)
 
 
+class MemoizedInitialization(BaseInitialization):
+    """Share ONE base initializer between two layers so both start from IDENTICAL Gaussians.
+
+    Ported from nre_simuli. Used by the Simuli anchor architecture to wire a camera layer
+    (e.g. ``background``) and its LiDAR-depth anchor layer (``background_depth``) to the same
+    underlying initializer: the first ``initialize_from_datasource`` call runs the wrapped base
+    initializer once; every subsequent call reuses a detached clone of its parameters. Both layers
+    therefore get bit-identical positions/rotations/scales/densities/features at t=0, so the anchor
+    loss starts at ~0 and the camera set inherits the LiDAR geometry (rather than an independent
+    random subsample). See gaussians_composite.py.
+    """
+
+    def __init__(
+        self,
+        config: DictConfig,
+        gaussian_config: SHGaussiansLayerConfig,
+        trainer_config: TrainerConfig,
+        labels_to_ignore: list[str],
+        labels_to_use: list[str],
+        initializer: BaseInitialization,
+    ) -> None:
+        super().__init__(
+            config=config,
+            gaussian_config=gaussian_config,
+            trainer_config=trainer_config,
+            labels_to_ignore=labels_to_ignore,
+            labels_to_use=labels_to_use,
+        )
+        self.initializer = initializer
+        self.initialized = False
+
+    def initialize_from_datasource(self, datasource: DataSourceSummary, **kwargs) -> None:
+        if not self.initialized:
+            self.initializer.initialize_from_datasource(datasource, **kwargs)
+            self.initialized = True
+
+        self.positions = nn.Parameter(self.initializer.positions.detach().clone())
+        self.rotations = nn.Parameter(self.initializer.rotations.detach().clone())
+        self.scales = nn.Parameter(self.initializer.scales.detach().clone())
+        self.densities = nn.Parameter(self.initializer.densities.detach().clone())
+        self.features_albedo = nn.Parameter(self.initializer.features_albedo.detach().clone())
+        self.features_specular = nn.Parameter(self.initializer.features_specular.detach().clone())
+        if getattr(self.initializer, "gaussian_cuboid_ids", None) is not None:
+            self.gaussian_cuboid_ids = [x.clone() for x in self.initializer.gaussian_cuboid_ids]
+        # The layer reads the road initializer's ground mesh (reused by the artifact export) from the initializer
+        # it was given, i.e. this wrapper.
+        self.ground_mesh_artifact = self.initializer.ground_mesh_artifact
+        self.ground_mesh_artifact_settings = self.initializer.ground_mesh_artifact_settings
+
+
 class SFMPointCloudInitialization(BaseInitialization):
     def initialize_from_datasource(self, datasource: DataSourceSummary, **kwargs) -> None:
         """
@@ -423,8 +474,10 @@ class LidarRigTrajInitializationBase(BaseInitialization):
         # Actually read the point cloud
         point_cloud, original_n_points = maybe_read_point_cloud()
 
-        # We need to use the original number of points (before subsampling) to compute the sparsity compensation factor
-        sparsity_compensation = max(1, original_n_points / self.config.num_point_cloud_points)
+        # Use the post-subsample count (== num_point_cloud_points after a random subsample, so stock configs
+        # are unchanged). An empty subsample (num_point_cloud_points=0, e.g. Simuli's purely synthetic
+        # background_far) falls back to 1 instead of dividing by zero.
+        sparsity_compensation = max(1, original_n_points / point_cloud.n_points) if point_cloud.n_points > 0 else 1
         log.info(
             f"[{self.__class__.__name__}] Original number of points: {original_n_points}, number of points: {point_cloud.n_points}, sparsity compensation: {sparsity_compensation}"
         )
@@ -445,62 +498,49 @@ class LidarRigTrajInitializationBase(BaseInitialization):
         return point_cloud, ego_c2nurec, sparsity_compensation
 
 
-def _initialization_camera_frusta(summary: DataSourceSummary, far: float, device: torch.device):
-    """Batch the same midpoint-pose frusta used for background initialization."""
-    from ncore.impl.sensors.common import rotmat_to_unitquat, unitquat_slerp, unitquat_to_rotmat
-    from nurec.utils.types import CameraFrustum
+def _initialization_camera_frusta(
+    summary: DataSourceSummary, far: float, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Faces of the midpoint-pose frusta used for background initialization, a point on each and its inward normal.
+
+    Both are [F, 6, 3] on ``device``, as from ``CameraFrustum.batched_faces``.
+    """
 
     ds = summary.datasource
     # Preserve datasource overrides used by custom providers.
     if not isinstance(ds, NCOREDataSource) or type(ds).get_camera_frusta is not NCOREDataSource.get_camera_frusta:
-        return [
+        frusta = [
             frustum.to(device)
             for camera_id in getattr(ds, "camera_ids", [])
             for frustum, _ in unpack_optional(summary.get_camera_frusta(camera_id=camera_id, far_plane_depth=far))
         ]
-    out = []
-    for camera_id in ds.camera_ids:
-        sensor = ds.camera_sensors[camera_id]
-        model = ds.camera_models[camera_id]
-        indices = np.asarray(list(ds.camera_frame_ranges[camera_id]), dtype=np.int64)
-        if not len(indices):
-            continue
-        source_poses = sensor.get_frames_T_sensor_target("world", indices, None)
-        poses = torch.from_numpy(ds.world_to_nurec.transform_poses(source_poses).reshape(-1, 2, 4, 4)).double()
-        q0 = rotmat_to_unitquat(poses[:, 0, :3, :3])
-        q1 = rotmat_to_unitquat(poses[:, 1, :3, :3])
-        R = unitquat_to_rotmat(unitquat_slerp(q0, q1, torch.full((len(poses),), 0.5, dtype=torch.float64)))
-        translation = 0.5 * poses[:, 0, :3, 3] + 0.5 * poses[:, 1, :3, 3]
-        w, h = [int(x) for x in model.resolution]
-        pixels = torch.tensor([[0, h], [0, 0], [w, 0], [w, h]], dtype=torch.int32)
-        rays = model.pixels_to_camera_rays(pixels).double()
-        directions = torch.matmul(R[:, None, :, :], rays[None, :, :, None]).squeeze(-1)
-        near_distance = 0.1 / rays[:, 2:3]
-        far_distance = far / rays[:, 2:3]
-        corners = torch.cat(
-            [
-                translation[:, None, :] + directions * near_distance * ds.world_to_nurec.target_scale,
-                translation[:, None, :] + directions * far_distance * ds.world_to_nurec.target_scale,
-            ],
-            dim=1,
-        )
-        out.extend(CameraFrustum.from_batched_corners(corners.float(), device))
-    return out
+        if not frusta:
+            return torch.empty((0, 6, 3), device=device), torch.empty((0, 6, 3), device=device)
+        face_points = torch.stack([frustum.corners[frustum.planes[:, 0]] for frustum in frusta])
+        return face_points, torch.stack([frustum.normals for frustum in frusta])
+    corners = [
+        compute_camera_frustum_corners(
+            ds.camera_sensors[camera_id],
+            ds.camera_models[camera_id],
+            np.asarray(ds.camera_frame_ranges[camera_id], dtype=np.int64),
+            ds.world_to_nurec,
+            far_plane_depth=far,
+            dtype=torch.float64,
+        )[0]
+        for camera_id in ds.camera_ids
+    ]
+    # World-space near-plane edges can be smaller than one float32 ULP on long routes.
+    return CameraFrustum.batched_faces(
+        torch.cat(corners) if corners else torch.empty((0, 8, 3), dtype=torch.float64), device
+    )
 
 
-def _points_in_any_frustum(points: torch.Tensor, frusta) -> torch.Tensor:
+def _points_in_any_frustum(points: torch.Tensor, face_points: torch.Tensor, normals: torch.Tensor) -> torch.Tensor:
     """Union frustum membership in bounded batches, preserving plane arithmetic."""
     visible = torch.zeros(len(points), dtype=torch.bool, device=points.device)
-    if not frusta:
-        return visible
-    normals = torch.stack([frustum.normals for frustum in frusta])
-    planes = torch.stack([frustum.corners[frustum.planes[:, 0]] for frustum in frusta])
-    for point_start in range(0, len(points), 8192):
-        block = points[point_start : point_start + 8192]
-        for first in range(0, len(frusta), 16):
-            delta = block[None, :, None, :] - planes[first : first + 16, None, :, :]
-            inside = ((delta * normals[first : first + 16, None, :, :]).sum(-1) >= 0).all(-1)
-            visible[point_start : point_start + len(block)] |= inside.any(0)
+    # 2^17 (frustum, point) pairs per block, about 9 MB per float32 intermediate, the block size this step had before.
+    for _, point_slice, inside in CameraFrustum.points_inside_blocks(points, face_points, normals, max_pairs=1 << 17):
+        visible[point_slice] |= inside.any(0)
     return visible
 
 
@@ -569,8 +609,10 @@ class InitializationMixin(BaseInitialization):
             random_pts = torch.cat(random_pts_list, dim=0)
 
             # check visibility using camera frusta
-            camera_frusta = _initialization_camera_frusta(datasource, far_plane_depth, self.device)
-            visibility_mask = _points_in_any_frustum(random_pts, camera_frusta)
+            frustum_face_points, frustum_normals = _initialization_camera_frusta(
+                datasource, far_plane_depth, self.device
+            )
+            visibility_mask = _points_in_any_frustum(random_pts, frustum_face_points, frustum_normals)
 
             random_pts = random_pts[visibility_mask]
             if visualizer is not None:
@@ -955,12 +997,10 @@ class LidarConstructionInitialization(BaseInitialization):
 
 
 class DynamicTracksInitialization(BaseInitialization):
-    def initialize_from_datasource(self, datasource: DataSourceSummary, **kwargs) -> None:
-        cuboid_tracks = kwargs.get("cuboid_tracks", None)
-        assert isinstance(cuboid_tracks, CuboidTracks), (
-            f"[{self.__class__.__name__}] cuboid_tracks is required and must be CuboidTracks"
-        )
+    CUBOID_DIM_SCALE_FACTOR = 1.0
+    RETURN_COLOR = True
 
+    def resolve_sensor_ids(self, datasource: DataSourceSummary) -> tuple[list[str] | None, list[str] | None]:
         assert isinstance(datasource.datasource, NCOREDataSource), (
             f"[{self.__class__.__name__}] Only NCOREDataSource is supported for dynamic-tracks initialization"
         )
@@ -982,6 +1022,15 @@ class DynamicTracksInitialization(BaseInitialization):
                 assert camera_ids, (
                     "camera-dynamic-tracks init needs either a camera_id specified or in train_camera_ids"
                 )
+        return lidar_ids, camera_ids
+
+    def initialize_from_datasource(self, datasource: DataSourceSummary, **kwargs) -> None:
+        cuboid_tracks = kwargs.get("cuboid_tracks", None)
+        assert isinstance(cuboid_tracks, CuboidTracks), (
+            f"[{self.__class__.__name__}] cuboid_tracks is required and must be CuboidTracks"
+        )
+
+        lidar_ids, camera_ids = self.resolve_sensor_ids(datasource)
 
         # TODO filter out cuboid tracks ahead of time
         point_clouds: List[PointCloud] = []
@@ -996,13 +1045,14 @@ class DynamicTracksInitialization(BaseInitialization):
                 unpack_optional(
                     datasource.get_track_point_clouds(
                         cuboid_tracks=cuboid_tracks,
-                        cuboid_dim_scale_factor=1.0,
+                        cuboid_dim_scale_factor=self.CUBOID_DIM_SCALE_FACTOR,
                         lidar_ids=lidar_ids,
                         camera_ids=camera_ids,
-                        return_color=True,
+                        return_color=self.RETURN_COLOR,
                         step_frame=self.config.get("step_frame", 1),
                         keep_all_track_poses=self.config.keep_all_track_poses,
                         device=self.device,
+                        borrow_cached=True,
                     )
                 )
             )
@@ -1255,8 +1305,6 @@ class AccumulatedPointCloudInitializationBase(BaseInitialization):
                     time_range_us=datasource.datasource.time_range_us,
                     cuboidtracks_dynamic=cuboidtracks_dynamic,
                     track_padding_m=datasource.datasource.valid_points_cuboid_track_params.track_padding_m,
-                    batch_size=20,
-                    tqdm_disabled=datasource.datasource.tqdm_disabled,
                     restrict_to_class_ids=dynamic_class_ids,
                 )
                 point_cloud = point_cloud[~inside_dynamic_tracks_mask]

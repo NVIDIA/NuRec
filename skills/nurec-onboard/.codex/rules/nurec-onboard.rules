@@ -28,7 +28,7 @@ prefix_rule(
     justification = "Container-backed workflow steps need the host Docker daemon.",
     match = [
         "docker version",
-        "docker logs nurec-reconstruction",
+        "docker logs nurec-train",
         "docker run --rm --gpus all image nvidia-smi -L",
     ],
     not_match = [

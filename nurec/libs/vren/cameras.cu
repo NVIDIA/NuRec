@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2024-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 #include "utils.h"
@@ -6,7 +6,10 @@
 #include <vren/cameras.cuh>
 #include <vren/overload_visitor.h>
 
+#include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
+
+#include <cstring>
 
 void inline __device__ store(torch::TensorAccessor<float, 1, torch::RestrictPtrTraits, int32_t> pose_accessor, Pose3 const& pose) {
     // Helper function to store an encoded 3d pose in a tensor accessor
@@ -324,4 +327,299 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> image_points_to_world_po
         camera_model_parameters);
 
     return {world_rays, world_ray_timestamps_us, world_ray_T_sensor_worlds};
+}
+
+namespace {
+
+// Generate pixel-center world rays and shutter timestamps for each camera row.
+template <class CameraModel>
+__global__ void generate_world_rays_shutter_pose_batch_kernel(
+    CameraModel const* camera_models,
+    torch::PackedTensorAccessor32<float, 3, torch::RestrictPtrTraits> const poses,
+    torch::PackedTensorAccessor32<int64_t, 2, torch::RestrictPtrTraits> const timestamps,
+    torch::PackedTensorAccessor32<float, 3, torch::RestrictPtrTraits> rays,
+    torch::PackedTensorAccessor32<int64_t, 2, torch::RestrictPtrTraits> ray_timestamps) {
+    auto const camera_idx = blockIdx.y;
+    auto const point_idx  = blockIdx.x * blockDim.x + threadIdx.x;
+    if (point_idx >= rays.size(1))
+        return;
+
+    auto const& model      = camera_models[camera_idx];
+    auto const width       = model.parameters.resolution[0];
+    auto const image_point = make_float2(
+        static_cast<float>(point_idx % width) + .5f,
+        static_cast<float>(point_idx / width) + .5f);
+    auto const start = poses[camera_idx][0];
+    auto const end   = poses[camera_idx][1];
+    Pose3 const start_pose{
+        make_float3(start[0], start[1], start[2]),
+        make_float4(start[3], start[4], start[5], start[6])};
+    Pose3 const end_pose{
+        make_float3(end[0], end[1], end[2]),
+        make_float4(end[3], end[4], end[5], end[6])};
+    std::array<uint64_t, 2> const times = {
+        static_cast<uint64_t>(timestamps[camera_idx][0]),
+        static_cast<uint64_t>(timestamps[camera_idx][1])};
+
+    // Reuse exactly the single-camera lens, shutter interpolation and ray math.
+    auto const [ray, timestamp, pose] =
+        model.image_point_to_world_ray_shutter_pose(image_point, start_pose, end_pose, times);
+    store(rays[camera_idx][point_idx], ray);
+    ray_timestamps[camera_idx][point_idx] = timestamp;
+}
+
+// Upload this call's calibration and allocate camera-major ray/timestamp outputs.
+template <class Parameters, class CameraModel>
+std::tuple<torch::Tensor, torch::Tensor> launch_world_rays_batch(
+    std::vector<CameraModelParametersVariant> const& parameters,
+    torch::Tensor const& poses,
+    torch::Tensor const& timestamps,
+    int64_t n_points) {
+    auto const batch_size = static_cast<int64_t>(parameters.size());
+    // Constructors copy host lens fields and windshield coefficients into inline device storage.
+    // parameters.external_distortion_parameters and its host vectors are not part of CameraModel.
+    static_assert(std::is_trivially_copyable_v<CameraModel>, "CUDA camera tables require trivially copyable device models");
+    auto models_cpu = torch::empty(
+        {batch_size * static_cast<int64_t>(sizeof(CameraModel))},
+        torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCPU).pinned_memory(true));
+    for (int64_t camera_idx = 0; camera_idx < batch_size; ++camera_idx) {
+        CameraModel const model(std::get<Parameters>(parameters[camera_idx]));
+        std::memcpy(models_cpu.data_ptr<uint8_t>() + camera_idx * sizeof(CameraModel), &model, sizeof(CameraModel));
+    }
+    auto models_gpu     = models_cpu.to(poses.device(), true);
+    auto rays           = torch::empty({batch_size, n_points, 6}, poses.options());
+    auto ray_timestamps = torch::empty({batch_size, n_points}, timestamps.options());
+    auto const threads  = dim3(256);
+    auto const blocks   = dim3((n_points + threads.x - 1) / threads.x, batch_size);
+    auto const stream   = c10::cuda::getCurrentCUDAStream().stream();
+    generate_world_rays_shutter_pose_batch_kernel<<<blocks, threads, 0, stream>>>(
+        reinterpret_cast<CameraModel const*>(models_gpu.data_ptr<uint8_t>()),
+        poses.packed_accessor32<float, 3, torch::RestrictPtrTraits>(),
+        timestamps.packed_accessor32<int64_t, 2, torch::RestrictPtrTraits>(),
+        rays.packed_accessor32<float, 3, torch::RestrictPtrTraits>(),
+        ray_timestamps.packed_accessor32<int64_t, 2, torch::RestrictPtrTraits>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {rays, ray_timestamps};
+}
+
+} // namespace
+
+// Validate a uniform lens/resolution group and generate its rays on the current CUDA stream.
+std::tuple<torch::Tensor, torch::Tensor> generate_world_rays_shutter_pose_batch_cu(
+    std::vector<CameraModelParametersVariant> const& camera_model_parameters,
+    torch::Tensor const& poses,
+    torch::Tensor const& timestamps) {
+    auto const batch_size = static_cast<int64_t>(camera_model_parameters.size());
+    TORCH_CHECK(batch_size > 0 && batch_size <= 65535, "Camera ray batch must contain 1 through 65535 cameras");
+    TORCH_CHECK(poses.is_cuda() && timestamps.is_cuda(), "Camera poses and timestamps must be CUDA tensors");
+    TORCH_CHECK(poses.device() == timestamps.device(), "Camera poses and timestamps must share a CUDA device");
+    TORCH_CHECK(poses.scalar_type() == torch::kFloat32, "Camera poses must be float32");
+    TORCH_CHECK(timestamps.scalar_type() == torch::kInt64, "Camera timestamps must be int64");
+    auto const poses_arg      = torch::TensorArg{poses, "poses", 2};
+    auto const timestamps_arg = torch::TensorArg{timestamps, "timestamps", 3};
+    torch::checkAllContiguous(__func__, {poses_arg, timestamps_arg});
+    torch::checkSize(__func__, poses_arg, {batch_size, 2, 7});
+    torch::checkSize(__func__, timestamps_arg, {batch_size, 2});
+    c10::cuda::CUDAGuard guard(poses.device());
+
+    auto const first_kind = camera_model_parameters.front().index();
+    auto const resolution = std::visit(
+        [](auto const& parameters) { return parameters.resolution; }, camera_model_parameters.front());
+    TORCH_CHECK(resolution[0] > 0 && resolution[1] > 0, "Camera resolution must be positive");
+    auto const n_points = static_cast<int64_t>(resolution[0] * resolution[1]);
+    TORCH_CHECK(n_points <= std::numeric_limits<int32_t>::max() / (6 * batch_size),
+                "Camera ray batch exceeds the tensor indexing limit");
+    for (auto const& parameters : camera_model_parameters) {
+        TORCH_CHECK(parameters.index() == first_kind, "Camera ray batches must use one lens model type");
+        TORCH_CHECK(std::visit([&](auto const& p) { return p.resolution == resolution; }, parameters),
+                    "Camera ray batches must have the same resolution");
+    }
+
+    return std::visit(
+        OverloadVisitor{
+            [&](OpenCVPinholeCameraModelParameters const&) {
+                return launch_world_rays_batch<OpenCVPinholeCameraModelParameters, OpenCVPinholeCameraModel<>>(
+                    camera_model_parameters, poses, timestamps, n_points);
+            },
+            [&](OpenCVFisheyeCameraModelParameters const&) {
+                return launch_world_rays_batch<OpenCVFisheyeCameraModelParameters, OpenCVFisheyeCameraModel<>>(
+                    camera_model_parameters, poses, timestamps, n_points);
+            },
+            [&](FThetaCameraModelParameters const&) {
+                return launch_world_rays_batch<FThetaCameraModelParameters, FThetaCameraModel<>>(
+                    camera_model_parameters, poses, timestamps, n_points);
+            },
+        },
+        camera_model_parameters.front());
+}
+
+namespace {
+
+// Select reusable calibration rows and evaluate each current view's pixel rays.
+template <class CameraModel>
+__global__ void generate_world_rays_from_camera_models_kernel(
+    CameraModel const* camera_models,
+    int64_t const model_count,
+    torch::PackedTensorAccessor32<int64_t, 1, torch::RestrictPtrTraits> const model_indices,
+    torch::PackedTensorAccessor32<float, 3, torch::RestrictPtrTraits> const poses,
+    torch::PackedTensorAccessor32<int64_t, 2, torch::RestrictPtrTraits> const timestamps,
+    torch::PackedTensorAccessor32<float, 3, torch::RestrictPtrTraits> rays,
+    torch::PackedTensorAccessor32<int64_t, 2, torch::RestrictPtrTraits> ray_timestamps) {
+    auto const camera_idx = blockIdx.y;
+    auto const point_idx  = blockIdx.x * blockDim.x + threadIdx.x;
+    if (point_idx >= rays.size(1))
+        return;
+
+    auto const model_idx = model_indices[camera_idx];
+    CUDA_KERNEL_ASSERT(model_idx >= 0 && model_idx < model_count);
+    auto const& model      = camera_models[model_idx];
+    auto const width       = model.parameters.resolution[0];
+    auto const image_point = make_float2(
+        static_cast<float>(point_idx % width) + .5f,
+        static_cast<float>(point_idx / width) + .5f);
+    auto const start = poses[camera_idx][0];
+    auto const end   = poses[camera_idx][1];
+    Pose3 const start_pose{
+        make_float3(start[0], start[1], start[2]),
+        make_float4(start[3], start[4], start[5], start[6])};
+    Pose3 const end_pose{
+        make_float3(end[0], end[1], end[2]),
+        make_float4(end[3], end[4], end[5], end[6])};
+    std::array<uint64_t, 2> const times = {
+        static_cast<uint64_t>(timestamps[camera_idx][0]),
+        static_cast<uint64_t>(timestamps[camera_idx][1])};
+
+    // Reuse exactly the single-camera lens, shutter interpolation and ray math.
+    auto const [ray, timestamp, pose] =
+        model.image_point_to_world_ray_shutter_pose(image_point, start_pose, end_pose, times);
+    store(rays[camera_idx][point_idx], ray);
+    ray_timestamps[camera_idx][point_idx] = timestamp;
+}
+
+// Return owning CUDA byte storage for fixed calibration, uploaded on the current stream.
+template <class Parameters, class CameraModel>
+CameraModelBatch upload_camera_models(
+    std::vector<CameraModelParametersVariant> const& parameters,
+    torch::Tensor const& reference,
+    CameraModelKind const kind,
+    int64_t const width,
+    int64_t const height) {
+    auto const count = static_cast<int64_t>(parameters.size());
+    auto models_cpu  = torch::empty(
+        {count, static_cast<int64_t>(sizeof(CameraModel))},
+        torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCPU).pinned_memory(true));
+    // Constructors copy host lens fields and windshield coefficients into inline device storage.
+    // parameters.external_distortion_parameters and its host vectors are not part of CameraModel.
+    static_assert(std::is_trivially_copyable_v<CameraModel>, "CUDA camera tables require trivially copyable device models");
+    for (int64_t index = 0; index < count; ++index) {
+        CameraModel const model(std::get<Parameters>(parameters[index]));
+        std::memcpy(models_cpu.data_ptr<uint8_t>() + index * sizeof(CameraModel), &model, sizeof(CameraModel));
+    }
+    return CameraModelBatch{models_cpu.to(reference.device(), true), kind, width, height};
+}
+
+// Borrow the calibration pool and allocate fresh [views, pixels, 6] rays and [views, pixels] times.
+template <class CameraModel>
+std::tuple<torch::Tensor, torch::Tensor> launch_world_rays_from_camera_models(
+    CameraModelBatch const& models,
+    torch::Tensor const& indices,
+    torch::Tensor const& poses,
+    torch::Tensor const& timestamps) {
+    TORCH_CHECK(models.storage.size(1) == sizeof(CameraModel), "Invalid camera model storage layout");
+    auto const count    = indices.size(0);
+    auto const n_points = models.width * models.height;
+    auto rays           = torch::empty({count, n_points, 6}, poses.options());
+    auto ray_timestamps = torch::empty({count, n_points}, timestamps.options());
+    auto const threads  = dim3(256);
+    auto const blocks   = dim3((n_points + threads.x - 1) / threads.x, count);
+    auto const stream   = c10::cuda::getCurrentCUDAStream().stream();
+    generate_world_rays_from_camera_models_kernel<<<blocks, threads, 0, stream>>>(
+        reinterpret_cast<CameraModel const*>(models.storage.data_ptr<uint8_t>()),
+        models.storage.size(0),
+        indices.packed_accessor32<int64_t, 1, torch::RestrictPtrTraits>(),
+        poses.packed_accessor32<float, 3, torch::RestrictPtrTraits>(),
+        timestamps.packed_accessor32<int64_t, 2, torch::RestrictPtrTraits>(),
+        rays.packed_accessor32<float, 3, torch::RestrictPtrTraits>(),
+        ray_timestamps.packed_accessor32<int64_t, 2, torch::RestrictPtrTraits>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {rays, ray_timestamps};
+}
+
+} // namespace
+
+// Validate and upload a uniform calibration pool to the reference tensor's CUDA device.
+CameraModelBatch prepare_camera_models_cu(
+    std::vector<CameraModelParametersVariant> const& camera_model_parameters,
+    torch::Tensor const& reference) {
+    auto const count = static_cast<int64_t>(camera_model_parameters.size());
+    TORCH_CHECK(count > 0 && count <= 65535, "Camera model pools require 1 through 65535 calibrations");
+    TORCH_CHECK(reference.is_cuda(), "Camera model pools require a CUDA reference tensor");
+    c10::cuda::CUDAGuard guard(reference.device());
+    auto const first_kind = camera_model_parameters.front().index();
+    auto const resolution = std::visit(
+        [](auto const& parameters) { return parameters.resolution; }, camera_model_parameters.front());
+    auto const width  = static_cast<int64_t>(resolution[0]);
+    auto const height = static_cast<int64_t>(resolution[1]);
+    TORCH_CHECK(width > 0 && height > 0, "Camera resolution must be positive");
+    TORCH_CHECK(width <= std::numeric_limits<int32_t>::max() / (6 * height),
+                "Camera resolution exceeds the tensor indexing limit");
+    for (auto const& parameters : camera_model_parameters) {
+        TORCH_CHECK(parameters.index() == first_kind, "Camera model pools must use one lens model type");
+        TORCH_CHECK(std::visit([&](auto const& p) { return p.resolution == resolution; }, parameters),
+                    "Camera model pools must have the same resolution");
+    }
+    return std::visit(
+        OverloadVisitor{
+            [&](OpenCVPinholeCameraModelParameters const&) {
+                return upload_camera_models<OpenCVPinholeCameraModelParameters, OpenCVPinholeCameraModel<>>(
+                    camera_model_parameters, reference, CameraModelKind::Pinhole, width, height);
+            },
+            [&](OpenCVFisheyeCameraModelParameters const&) {
+                return upload_camera_models<OpenCVFisheyeCameraModelParameters, OpenCVFisheyeCameraModel<>>(
+                    camera_model_parameters, reference, CameraModelKind::Fisheye, width, height);
+            },
+            [&](FThetaCameraModelParameters const&) {
+                return upload_camera_models<FThetaCameraModelParameters, FThetaCameraModel<>>(
+                    camera_model_parameters, reference, CameraModelKind::FTheta, width, height);
+            },
+        },
+        camera_model_parameters.front());
+}
+
+// Validate current view inputs, then dispatch ray generation using borrowed fixed calibration.
+std::tuple<torch::Tensor, torch::Tensor> generate_world_rays_from_camera_models_cu(
+    CameraModelBatch const& models,
+    torch::Tensor const& indices,
+    torch::Tensor const& poses,
+    torch::Tensor const& timestamps) {
+    TORCH_CHECK(models.storage.is_cuda() && indices.is_cuda() && poses.is_cuda() && timestamps.is_cuda(),
+                "Camera models, indices, poses and timestamps must be CUDA tensors");
+    TORCH_CHECK(models.storage.device() == poses.device() && indices.device() == poses.device() && timestamps.device() == poses.device(), "Camera ray inputs must share a CUDA device");
+    TORCH_CHECK(models.storage.scalar_type() == torch::kUInt8 && models.storage.dim() == 2 && models.storage.size(0) > 0, "Camera model storage must have shape (C, model_bytes) and dtype uint8");
+    TORCH_CHECK(poses.scalar_type() == torch::kFloat32, "Camera poses must be float32");
+    TORCH_CHECK(indices.scalar_type() == torch::kInt64 && timestamps.scalar_type() == torch::kInt64,
+                "Camera model indices and timestamps must be int64");
+    TORCH_CHECK(indices.dim() == 1, "Camera model indices must have shape (B,)");
+    auto const count    = indices.size(0);
+    auto const n_points = models.width * models.height;
+    TORCH_CHECK(count > 0 && count <= 65535, "Camera ray batches require 1 through 65535 cameras");
+    TORCH_CHECK(n_points <= std::numeric_limits<int32_t>::max() / (6 * count),
+                "Camera ray batch exceeds the tensor indexing limit");
+    auto const models_arg     = torch::TensorArg{models.storage, "models", 1};
+    auto const indices_arg    = torch::TensorArg{indices, "indices", 2};
+    auto const poses_arg      = torch::TensorArg{poses, "poses", 3};
+    auto const timestamps_arg = torch::TensorArg{timestamps, "timestamps", 4};
+    torch::checkAllContiguous(__func__, {models_arg, indices_arg, poses_arg, timestamps_arg});
+    torch::checkSize(__func__, poses_arg, {count, 2, 7});
+    torch::checkSize(__func__, timestamps_arg, {count, 2});
+    c10::cuda::CUDAGuard guard(poses.device());
+    switch (models.kind) {
+    case CameraModelKind::Pinhole:
+        return launch_world_rays_from_camera_models<OpenCVPinholeCameraModel<>>(models, indices, poses, timestamps);
+    case CameraModelKind::Fisheye:
+        return launch_world_rays_from_camera_models<OpenCVFisheyeCameraModel<>>(models, indices, poses, timestamps);
+    case CameraModelKind::FTheta:
+        return launch_world_rays_from_camera_models<FThetaCameraModel<>>(models, indices, poses, timestamps);
+    }
+    TORCH_CHECK(false, "Unsupported camera model kind");
 }

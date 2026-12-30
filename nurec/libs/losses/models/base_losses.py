@@ -36,6 +36,12 @@ class BaseLoss(nn.Module, ABC):
     camera_loss_kind: ClassVar[CameraLossKind | None] = None
     component_only_camera_loss_kind: CameraLossKind | None
     name: str
+    # A view-growing loss: its value already grows with the number of camera views of a step, so the
+    # step total does not multiply it by that number (see ``camera_view_total``).
+    grows_with_camera_views: bool
+    # The loss weights its terms by ``visibility_count``, so a camera batch needs that count (see
+    # ``require_camera_view_counts``).
+    requires_camera_view_counts: bool
     lambda_: float
     loss_fn: Callable[..., torch.Tensor]
     reduce_fn: RayReduceFn
@@ -49,6 +55,9 @@ class BaseLoss(nn.Module, ABC):
 
         self.name = f"{loss_name}_{config.fn}_{config.reduce.name}"
         self.component_only_camera_loss_kind = self.camera_loss_kind if config.reduce.name == "mean" else None
+        # A camera loss with ``reduce: sum`` sums the pixels of all views.
+        self.grows_with_camera_views = self.camera_loss_kind is not None and config.reduce.name == "sum"
+        self.requires_camera_view_counts = False
         self.lambda_ = config.lambda_
         self.loss_fn = make_loss_fn(config.fn)
         self.reduce_fn = make_reduce_fn(config.reduce.name, config.reduce)

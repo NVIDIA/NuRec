@@ -10,6 +10,7 @@ import math
 import platform
 
 from collections import OrderedDict, defaultdict
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from enum import Enum, IntEnum, auto, unique
 from pathlib import Path
@@ -17,6 +18,7 @@ from types import EllipsisType
 from typing import (
     TYPE_CHECKING,
     Any,
+    Callable,
     Collection,
     Dict,
     Generator,
@@ -82,15 +84,18 @@ from nurec.datasets.utils import (
     PackedMask,
     classify_dynamic_cuboid_tracks,
     color_pc_semantics,
+    compute_camera_frustum_corners,
     compute_camera_visible_intervals_cuboid_tracks,
     compute_cameras_valid_pixels_frame_mask,
     compute_cuboid_tracks,
+    compute_filtered_cuboid_df,
     compute_points_outside_tracks,
     compute_valid_lidarpoints_all,
     compute_valid_lidarpoints_trafficlight_cameravisible,
     compute_valid_pixels_ego,
     compute_valid_pixels_sceneflow,
     compute_valid_pixels_trafficlight,
+    compute_visible_time_range_us,
     get_indices_of_points_visible_in_image,
     lidar_frame_dynamic_flag,
     visualise_point_cloud,
@@ -99,6 +104,8 @@ from nurec.libs.vren.interface import (  # type: ignore
     image_points_to_world_rays_shutter_pose,
     world_points_to_image_points_shutter_pose,
 )
+from nurec.lidar.firing_patterns.recovery import FrameDrops, TemplateSource, recover_template_set
+from nurec.lidar.firing_patterns.templates import LidarFiringPatternTemplate, LidarFiringPatternTemplateSet
 from nurec.ncore_backends import DatasetRequest, resolve_dataset
 from nurec.utils.batch import (
     CameraFrameLabels,
@@ -129,6 +136,7 @@ from nurec.utils.misc import (
     compute_process_local_rng_seed,
     map_optional,
     set_default_device,
+    sync_objects_or_raise,
     to_torch,
     unpack_optional,
 )
@@ -178,10 +186,66 @@ class _CameraRGBMode(Enum):
     FRAME_VALID_PIXELS = auto()
 
 
+def _scene_pose_window(
+    requested: HalfClosedInterval, timestamps_us: np.ndarray, positions: np.ndarray
+) -> tuple[HalfClosedInterval, np.ndarray]:
+    """Clip the scene to pose support and select positions for its center and extent."""
+    if timestamps_us.size == 0:
+        raise ValueError("No rig-to-world poses available")
+    domain = HalfClosedInterval.from_series(timestamps_us)
+    window = requested.intersection(domain)
+    if window is None or window.length == 0:
+        raise ValueError(
+            f"Requested dataset interval {requested} has no overlap with rig-to-world pose support {domain}"
+        )
+    if window != requested:
+        logger.warning(
+            "Rig-to-world pose coverage trimmed the requested interval [%d, %d) us to [%d, %d) us.",
+            requested.start,
+            requested.end,
+            window.start,
+            window.end,
+        )
+
+    start, stop = np.searchsorted(timestamps_us, [window.start, window.end])
+    if start < stop:
+        return window, positions[start:stop]
+
+    # No sample falls in the window. Use the two boundary positions along the trajectory.
+    left, right = int(start) - 1, int(start)
+    t0, t1 = int(timestamps_us[left]), int(timestamps_us[right])
+    weights = np.array([window.start - t0, window.end - t0]) / (t1 - t0)
+    return window, positions[left] + weights[:, None] * (positions[right] - positions[left])
+
+
+def _sensor_frame_range(frames_timestamps_us: np.ndarray, window: HalfClosedInterval) -> range:
+    """Select sensor exposures whose start and end are both in the pose-supported window."""
+    first, stop = np.searchsorted(frames_timestamps_us[:, ncore.data.FrameTimepoint.END], [window.start, window.end])
+    while first < stop and frames_timestamps_us[first, ncore.data.FrameTimepoint.START] < window.start:
+        first += 1
+    return range(first, stop)
+
+
+def _pose_interpolation_range(timestamps_us: np.ndarray, time_range_us: HalfClosedInterval) -> range:
+    """Retain original samples bracketing the requested interpolation domain.
+
+    Samples outside the selected frame interval are interpolation context only.
+    Cropping to interior samples removes valid support for boundary exposures.
+    """
+    domain = HalfClosedInterval.from_series(timestamps_us)
+    if time_range_us.length <= 0 or time_range_us not in domain:
+        raise ValueError(f"Requested interval {time_range_us} is outside pose support {domain}")
+    start = max(0, int(np.searchsorted(timestamps_us, time_range_us.start, side="right")) - 1)
+    stop = min(len(timestamps_us), int(np.searchsorted(timestamps_us, time_range_us.end, side="left")) + 1)
+    if stop - start < 2 and start > 0:
+        start -= 1
+    return range(start, stop)
+
+
 # Virtual-ray modes that SYNTHESIZE raydrop negatives, as opposed to "off" (synthesize
 # nothing) and to the independent stored-no-return classification. Kept next to the
 # config Literal in nurec/config/dataset.py; adding a mode means touching both.
-_SYNTHESIZED_RAYDROP_MODES = ("model_elements", "aggregate_lattice")
+_SYNTHESIZED_RAYDROP_MODES = ("model_elements", "aggregate_lattice", "firing_pattern")
 
 # Inferred metric camera-axis (z) depth methods.
 #
@@ -254,36 +318,75 @@ def _get_observation_track_ids_for_dynamic_filter(
     return observation_track_ids
 
 
+@contextmanager
+def distributed_scene_readiness() -> Generator[None, None, None]:
+    """Report rank-local preparation errors to every peer before the first dependent collective."""
+    local_error = None
+    try:
+        yield
+    except BaseException as exc:
+        local_error = exc
+
+    errors: list[str | None] = [None] * torch.distributed.get_world_size()
+    message = f"{type(local_error).__name__}: {local_error}" if local_error is not None else None
+    torch.distributed.all_gather_object(errors, message)
+    if local_error is not None:
+        raise local_error
+    for rank, message in enumerate(errors):
+        if message is not None:
+            raise RuntimeError(f"NCore scene preparation failed on rank {rank}: {message}")
+
+
 @register_dataset("ncore")
-def ncore_dataset_factory(config: NuRecConfig, split: str = "train") -> NCOREDataset:
+def ncore_dataset_factory(
+    config: NuRecConfig, split: str = "train", *, share_cuboid_tracks: bool = False
+) -> NCOREDataset:
     """
     A factory method which creates the appropriate sampler depending on split parameter while caching
     the underlying data source.
     """
-    dataset_config = NCoreDatasetConfig.model_validate(config.dataset)
+    with ExitStack() as readiness:
 
-    if dataset_config not in DATASOURCE_CACHE:
-        source = NCOREDataSource(
-            dataset_config, config.sensor.lidar_models
-        )  # bind to variable to avoid drop between creation and use
-        DATASOURCE_CACHE[dataset_config] = source
+        def share_tracks(source: NCOREDataSource) -> None:
+            # Cold and cached ranks finish local setup at the same collective.
+            readiness.close()
+            source._share_cuboid_tracks()
 
-        # Set up the all-frame -> training-only frame index mapping for PPISP
-        # and bilateral-grid per-frame parameter indexing. Derived from the
-        # EFFECTIVE training frame samplers (a frame is a training frame iff
-        # some sampler group can return it) — NOT from the validation holdout
-        # configuration, which is free to re-render training frames (e.g.
-        # overfit diagnostics) without touching training indices. For
-        # unrestricted samplers (``uniform``, ``timestamp``, ...) every frame
-        # is a training frame and the public accessors on NCOREDataSource
-        # fall back to the identity mapping.
-        source.setup_training_frame_mapping(dataset_config.samplers)
-    else:
-        source = DATASOURCE_CACHE[dataset_config]
+        if share_cuboid_tracks:
+            readiness.enter_context(distributed_scene_readiness())
+
+        dataset_config = NCoreDatasetConfig.model_validate(config.dataset)
+
+        if dataset_config not in DATASOURCE_CACHE:
+            source = NCOREDataSource(
+                dataset_config, config.sensor.lidar_models, share_tracks=share_tracks if share_cuboid_tracks else None
+            )  # bind to variable to avoid drop between creation and use
+            DATASOURCE_CACHE[dataset_config] = source
+
+            # Set up the all-frame -> training-only frame index mapping for PPISP
+            # and bilateral-grid per-frame parameter indexing. Derived from the
+            # EFFECTIVE training frame samplers (a frame is a training frame iff
+            # some sampler group can return it) — NOT from the validation holdout
+            # configuration, which is free to re-render training frames (e.g.
+            # overfit diagnostics) without touching training indices. For
+            # unrestricted samplers (``uniform``, ``timestamp``, ...) every frame
+            # is a training frame and the public accessors on NCOREDataSource
+            # fall back to the identity mapping.
+            source.setup_training_frame_mapping(dataset_config.samplers)
+        else:
+            source = DATASOURCE_CACHE[dataset_config]
+            if share_cuboid_tracks:
+                # A rank can already hold the scene. It must still take part in this collective.
+                share_tracks(source)
 
     match split:
         case "train":
-            return NCORETrainDataset(source, dataset_config, split)
+            return NCORETrainDataset(
+                source,
+                dataset_config,
+                split,
+                length_multiplier=getattr(config.trainer, "gradient_accumulation_steps", 1),
+            )
         case "val":
             return NCORESequentialDataset(source, dataset_config, split)
         case "train-sequential":
@@ -308,11 +411,15 @@ class NCOREDataset(BaseDataset):
         # via resolve_per_sensor(self.config.<field>, sensor_id) at each use site.
         self.config = config
 
-        # Pre-build the per-sensor firing lattice in the main process (before the
+        # Pre-build the per-sensor firing lattice / pattern drops in the main process (before the
         # DataLoader forks) so workers inherit the cache copy-on-write instead of
-        # each rebuilding it. Only needed for the aggregate_lattice raydrop mode.
+        # each rebuilding it. Only needed for the aggregate_lattice / firing_pattern modes.
         for lidar_id in self.lidar_ids:
             if resolve_per_sensor(config.lidar_ray_mode, lidar_id) != "unstructured":
+                continue
+            if resolve_per_sensor(config.lidar_unstructured_raydrop_virtual_rays, lidar_id) == "firing_pattern":
+                for frame_idx in self.datasource.lidar_frame_ranges[lidar_id]:
+                    self.datasource.get_pattern_drops(lidar_id, frame_idx, workers=-1)
                 continue
             if resolve_per_sensor(config.lidar_unstructured_raydrop_virtual_rays, lidar_id) != "aggregate_lattice":
                 continue
@@ -448,6 +555,7 @@ class NCOREDataset(BaseDataset):
             subsample=None,
         )
 
+    @ScopedTimer("NCOREDataset.get_camera_data_batch", TimingTag.DATALOADER)
     def get_camera_data_batch(
         self,
         sensor_id: str,
@@ -536,9 +644,10 @@ class NCOREDataset(BaseDataset):
         aux_loader = datasource.aux_loader
         if aux_loader is not None:
             # load semantic segmentation image
-            semantics = np.asarray(aux_loader.get_semantic_segmentation(sensor_id, frame_timestamps_startend_us[1]))[
-                ..., np.newaxis
-            ]
+            with ScopedTimer("NCOREDataset.get_camera_data_batch/aux_semantics", TimingTag.DATALOADER):
+                semantics = np.asarray(
+                    aux_loader.get_semantic_segmentation(sensor_id, frame_timestamps_startend_us[1])
+                )[..., np.newaxis]
             if sampled_pixels is not None:
                 semantics = sampled_pixels.apply_to_array(semantics, interpolation=cv2.INTER_NEAREST)
 
@@ -575,9 +684,10 @@ class NCOREDataset(BaseDataset):
 
                 if self.load_aux_depth and aux_loader.has_depth():
                     # Load dense distance supervision from aux-data
-                    depth = aux_loader.get_depth(
-                        sensor_id, frame_timestamps_startend_us[1], (image_width, image_height)
-                    )[..., np.newaxis]
+                    with ScopedTimer("NCOREDataset.get_camera_data_batch/aux_depth", TimingTag.DATALOADER):
+                        depth = aux_loader.get_depth(
+                            sensor_id, frame_timestamps_startend_us[1], (image_width, image_height)
+                        )[..., np.newaxis]
                     depth = pixels.apply_to_array(depth, interpolation=cv2.INTER_NEAREST)
 
                     distance = torch.abs(
@@ -602,9 +712,10 @@ class NCOREDataset(BaseDataset):
 
                 if self.load_aux_normal and aux_loader.has_normal():
                     # Load normal supervision from aux-data
-                    normal = aux_loader.get_normal(
-                        sensor_id, frame_timestamps_startend_us[1], (image_width, image_height)
-                    )  # shape: [image_height, image_width, 3]
+                    with ScopedTimer("NCOREDataset.get_camera_data_batch/aux_normal", TimingTag.DATALOADER):
+                        normal = aux_loader.get_normal(
+                            sensor_id, frame_timestamps_startend_us[1], (image_width, image_height)
+                        )  # shape: [image_height, image_width, 3]
                     normal = np.reshape(pixels.apply_to_array(normal, interpolation=cv2.INTER_LINEAR), (-1, 3, 1))
 
                     pose_and_timestamps_startend_return = self.camera_rig_module.get_poses_and_timestamps_startend(meta)
@@ -617,7 +728,7 @@ class NCOREDataset(BaseDataset):
                         T_sensor_world_startend[1],
                         start_timestamp_us=cast(int, timestamps_startend_us[0].item()),
                         end_timestamp_us=cast(int, timestamps_startend_us[1].item()),
-                        camera_rays=sensor_rays.reshape(-1, 3),
+                        camera_rays=ncore.sensors.CameraModel.CameraRaysReturn.all_valid(sensor_rays.reshape(-1, 3)),
                         return_timestamps=False,
                         return_T_sensor_worlds=True,
                     )
@@ -677,6 +788,8 @@ class NCOREDataset(BaseDataset):
             RETURN-ONLY occupancy; assign each a relative frame time from the
             per-sensor firing-lattice estimate (model-free). Timestamps that the
             lattice cannot resolve (NaN) are dropped -- never fabricated.
+
+        ``firing_pattern`` needs none of these inputs: see ``_firing_pattern_virtual_rays``.
         """
         mode = resolve_per_sensor(self.config.lidar_unstructured_raydrop_virtual_rays, sensor_id)
 
@@ -705,8 +818,8 @@ class NCOREDataset(BaseDataset):
             if drop_elems.shape[0] == 0:
                 return None
 
-            v_dirs = fov_model.elements_to_sensor_rays(drop_elems).to(torch.float32).cpu().numpy()
-            v_angles = fov_model.elements_to_sensor_angles(drop_elems)
+            v_dirs = fov_model.elements_to_sensor_rays(drop_elems).sensor_rays.to(torch.float32).cpu().numpy()
+            v_angles = fov_model.elements_to_sensor_angles(drop_elems).sensor_angles
             v_rel = fov_model.sensor_angles_relative_frame_times(v_angles).to(torch.float64).cpu().numpy()
             v_ts = (frame_start_us + v_rel * frame_dur).astype(np.int64)
 
@@ -781,6 +894,38 @@ class NCOREDataset(BaseDataset):
 
         raise ValueError(f"Unknown lidar_unstructured_raydrop_virtual_rays mode: {mode!r}")
 
+    def _firing_pattern_virtual_rays(
+        self,
+        *,
+        sensor_id: str,
+        sensor_frame_idx: int,
+        frame_start_us: int,
+        n_sampled_returns: int,
+        sampled: np.ndarray | None,
+    ) -> tuple[np.ndarray, np.ndarray, None] | None:
+        """The 'firing_pattern' raydrop negatives of a frame: the rays of its firing-pattern
+        template that none of its returns matched, at their own directions and firing times
+        (stretched to the frame's sweep).
+
+        When the returns were subsampled (``sampled``), the negatives are subsampled in the same
+        proportion. Returns ``(dirs_sensor[M, 3] float32, timestamps_us[M] int64, None)``, or
+        ``None`` for a cut-short sweep, a frame its template does not explain, or a frame
+        without drops.
+        """
+        if (drops := self.datasource.get_pattern_drops(sensor_id, sensor_frame_idx)) is None:
+            return None
+        template, drop, n_frame_returns, stretch = drops
+        if sampled is not None and n_frame_returns:
+            n_keep = min(len(drop), round(len(drop) * n_sampled_returns / n_frame_returns))
+            if n_keep < len(drop):
+                # Seeded by the sample without hashing the whole index array.
+                rng = np.random.default_rng((sensor_frame_idx, len(sampled), int(sampled.sum())))
+                drop = np.sort(rng.choice(drop, size=n_keep, replace=False))
+        if drop.size == 0:
+            return None
+        offsets_us = np.round(template.timestamp_offsets_us[drop] * stretch).astype(np.int64)
+        return template.directions_sensor[drop], frame_start_us + offsets_us, None
+
     def _build_unstructured_tiling(
         self,
         *,
@@ -835,6 +980,14 @@ class NCOREDataset(BaseDataset):
             fov,
         )
 
+    def _sensor_world_poses_at(self, sensor: ncore.data.SensorProtocol, timestamps_us: np.ndarray) -> np.ndarray:
+        """The sensor->world pose at each timestamp ``[N, 4, 4]`` in NuRec units, evaluated on the
+        sensor's pose graph: for a lidar, the same poses the motion compensation of its returns uses."""
+        T_sensor_worlds = sensor.pose_graph.evaluate_poses(sensor.sensor_id, "world", timestamps_us)
+        # transform_poses squeezes a single pose to (4, 4); keep the batch dimension.
+        return self.datasource.world_to_nurec.transform_poses(T_sensor_worlds).reshape(-1, 4, 4)
+
+    @ScopedTimer("NCOREDataset.get_lidar_data_batch/read_return_rays", TimingTag.DATALOADER)
     def _read_return_rays(
         self,
         *,
@@ -843,20 +996,19 @@ class NCOREDataset(BaseDataset):
         return_index: int,
         unstructured: bool,
         model_rays: bool,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Read this frame's per-return intensity + distance + (optional) world rays.
 
         Returns ``(intensity[N,1], distance[N,1], return_valid[N], rays[N,6]
-        world origin+dir, rays_timestamps_us[N],
-        T_sensor_world_end[4,4] | None)``.
+        world origin+dir, rays_timestamps_us[N])``.
 
         Two ray-geometry modes:
           - ``model_rays`` (use_real_lidar_rays=False): FAST path -- read the ncore
             per-return distance directly (no point-cloud transform; fast for V3 and
             V4). ``rays`` is an empty stub (the modeled world rays are generated later
-            in to_rendering_data from the sensor model); ``T_sensor_world_end`` is
-            ``None``. Per-ray timestamps are still read for the unstructured (N, 1)
-            path (needed for the rolling-shutter pose), else an empty stub.
+            in to_rendering_data from the sensor model). Per-ray timestamps are still
+            read for the unstructured (N, 1) path (needed for the rolling-shutter
+            pose), else an empty stub.
           - real rays (use_real_lidar_rays=True): reconstruct the true per-return
             world rays by motion-compensating UNIT-distance endpoints, so
             ``rays = [xyz_s, normalize(xyz_e - xyz_s)]`` where xyz_e is the unit
@@ -873,8 +1025,6 @@ class NCOREDataset(BaseDataset):
         (systems/gaussians.py: xyz = ray_origin + ray_dir * distance), where
         ray_origin = xyz_s carries the rolling-shutter ego-motion. A single frame-end
         sensor origin would drop that and silently change chamfer / depth metrics.
-        ``T_sensor_world_end`` is returned so the caller can place virtual (raydrop)
-        rays at the same frame-end sensor pose.
         """
         intensity = lidar_sensor.get_frame_ray_bundle_return_intensity(sensor_frame_idx, return_index=return_index)[
             ..., np.newaxis
@@ -895,7 +1045,7 @@ class NCOREDataset(BaseDataset):
                 if unstructured
                 else np.empty((0,), dtype=np.uint64)
             )
-            return intensity, distance, return_valid, rays, rays_timestamps_us, None
+            return intensity, distance, return_valid, rays, rays_timestamps_us
 
         # The sensor provides motion-compensated start and end points; derive rays
         # from those without applying motion compensation a second time.
@@ -940,14 +1090,16 @@ class NCOREDataset(BaseDataset):
         no_return = ~np.isfinite(xyz_v).all(axis=1)
         if bool(no_return.any()):
             dirs_sensor = np.asarray(lidar_sensor.get_frame_ray_bundle_direction(sensor_frame_idx))[no_return]
-            # Sensor-frame -> world: rotation only, the ray origin is xyz_s already.
-            # Stored directions are unit length, so the divisor is 1 for these rays.
-            xyz_v[no_return] = dirs_sensor @ np.asarray(T_sensor_world_end)[:3, :3].T
+            # Sensor-frame -> world at each ray's firing: rotation only, the ray origin is xyz_s
+            # already. Stored directions are unit length, so the divisor is 1 for these rays.
+            poses = self._sensor_world_poses_at(lidar_sensor, rays_timestamps_us[no_return])
+            xyz_v[no_return] = np.einsum("nij,nj->ni", poses[:, :3, :3], dirs_sensor)
             divisor = np.where(no_return[:, np.newaxis], 1.0, distance)
 
         rays = np.concatenate([xyz_s, xyz_v / np.maximum(divisor, 1e-6)], axis=-1)
-        return intensity, distance, return_valid, rays, rays_timestamps_us, T_sensor_world_end
+        return intensity, distance, return_valid, rays, rays_timestamps_us
 
+    @ScopedTimer("NCOREDataset.get_lidar_data_batch", TimingTag.DATALOADER)
     def get_lidar_data_batch(
         self,
         sensor_id: str,
@@ -1017,9 +1169,8 @@ class NCOREDataset(BaseDataset):
 
         # Per-return intensity / distance / (real) world rays / timestamps. The
         # model_rays vs real-ray split (fast ncore distances vs motion-compensated
-        # point cloud) lives in _read_return_rays. T_sensor_world_end is returned on
-        # the real-ray path only (None otherwise) for placing virtual rays below.
-        _intensity, _distance, _return_valid, _rays, _rays_timestamps_us, T_sensor_world_end = self._read_return_rays(
+        # point cloud) lives in _read_return_rays.
+        _intensity, _distance, _return_valid, _rays, _rays_timestamps_us = self._read_return_rays(
             lidar_sensor=lidar_sensor,
             sensor_frame_idx=sensor_frame_idx,
             return_index=return_index,
@@ -1085,53 +1236,65 @@ class NCOREDataset(BaseDataset):
         # and are flagged RayFlags.DROPPED below (tracked via n_virtual_rays).
         n_virtual_rays = 0
         _virtual_dirs_sensor = None  # [M, 3] sensor-frame dirs of virtual rays (for the tiling)
-        if (
-            unstructured
-            and resolve_per_sensor(self.config.lidar_unstructured_raydrop_virtual_rays, sensor_id)
-            in _SYNTHESIZED_RAYDROP_MODES
-        ):
-            # Return-ONLY sensor-frame directions for aggregate_lattice occupancy, so
-            # sample_unoccupied_tile_rays proposes negatives only where the sensor
-            # genuinely measured nothing. The ray bundle spans every EMITTED ray, which
-            # on a dataset with stored no-returns includes directions that are
-            # themselves raydrop negatives; leaving them in would mark their tiles
-            # occupied and suppress sampling exactly where negatives are known to exist.
-            # Filtering here also keeps a stored no-return from being counted twice,
-            # once from the stored classification and once as a synthesized ray.
-            # Index spaces: the ray bundle is ORIGINAL length, while _return_valid has
-            # already been filtered and subsampled with the other per-ray arrays. Drop
-            # and subsample the bundle the same way instead of indexing it with a mask
-            # that no longer describes it.
-            _ret_dirs_sensor = np.asarray(lidar_sensor.get_frame_ray_bundle_direction(sensor_frame_idx))
-            if stored_no_return_keep is not None:
-                _ret_dirs_sensor = _ret_dirs_sensor[stored_no_return_keep]
-            if isinstance(sampled_pixels, np.ndarray):
-                _ret_dirs_sensor = _ret_dirs_sensor[unpack_optional(sampled_filtered)]
-            # _return_valid is now aligned with _ret_dirs_sensor, so this keeps only the
-            # rays that actually returned: occupancy must not count a no-return as a hit.
-            _ret_dirs_sensor = _ret_dirs_sensor[_return_valid]
-
-            _virtual = self._synthesize_raydrop_virtual_rays(
-                sensor_id=sensor_id,
-                fov_model=datasource.lidar_models[sensor_id],
-                return_dirs_sensor=_ret_dirs_sensor,
-                # Same rule as the directions above: only elements that genuinely
-                # returned count as occupied, so a stored no-return's element stays in
-                # the complement instead of being double-counted as both a stored and a
-                # synthesized negative.
-                # model_elements was filtered and subsampled alongside _return_valid, so
-                # the mask lines up here without further remapping.
-                return_model_elements=(None if model_elements is None else np.asarray(model_elements)[_return_valid]),
-                frame_start_us=int(
-                    lidar_sensor.get_frame_timestamp_us(
-                        sensor_frame_idx, frame_timepoint=ncore.data.FrameTimepoint.START
-                    )
-                ),
-                frame_end_us=int(
-                    lidar_sensor.get_frame_timestamp_us(sensor_frame_idx, frame_timepoint=ncore.data.FrameTimepoint.END)
-                ),
-                fov=self._resolve_unstructured_lidar_fov(sensor_id),
+        virtual_mode = resolve_per_sensor(self.config.lidar_unstructured_raydrop_virtual_rays, sensor_id)
+        if unstructured and virtual_mode in _SYNTHESIZED_RAYDROP_MODES:
+            frame_start_us = int(
+                lidar_sensor.get_frame_timestamp_us(sensor_frame_idx, frame_timepoint=ncore.data.FrameTimepoint.START)
             )
+            _virtual: tuple[np.ndarray, np.ndarray, np.ndarray | None] | None
+            if virtual_mode == "firing_pattern":
+                # The frame's drops were matched ahead of training; only how many of its returns
+                # this sample kept is needed.
+                _virtual = self._firing_pattern_virtual_rays(
+                    sensor_id=sensor_id,
+                    sensor_frame_idx=sensor_frame_idx,
+                    frame_start_us=frame_start_us,
+                    n_sampled_returns=int(_return_valid.sum()),
+                    sampled=sampled_pixels if isinstance(sampled_pixels, np.ndarray) else None,
+                )
+            else:
+                # Return-ONLY sensor-frame directions for aggregate_lattice occupancy, so
+                # sample_unoccupied_tile_rays proposes negatives only where the sensor
+                # genuinely measured nothing. The ray bundle spans every EMITTED ray, which
+                # on a dataset with stored no-returns includes directions that are
+                # themselves raydrop negatives; leaving them in would mark their tiles
+                # occupied and suppress sampling exactly where negatives are known to exist.
+                # Filtering here also keeps a stored no-return from being counted twice,
+                # once from the stored classification and once as a synthesized ray.
+                # Index spaces: the ray bundle is ORIGINAL length, while _return_valid has
+                # already been filtered and subsampled with the other per-ray arrays. Drop
+                # and subsample the bundle the same way instead of indexing it with a mask
+                # that no longer describes it.
+                _ret_dirs_sensor = np.asarray(lidar_sensor.get_frame_ray_bundle_direction(sensor_frame_idx))
+                if stored_no_return_keep is not None:
+                    _ret_dirs_sensor = _ret_dirs_sensor[stored_no_return_keep]
+                if isinstance(sampled_pixels, np.ndarray):
+                    _ret_dirs_sensor = _ret_dirs_sensor[unpack_optional(sampled_filtered)]
+                # _return_valid is now aligned with _ret_dirs_sensor, so this keeps only the
+                # rays that actually returned: occupancy must not count a no-return as a hit.
+                _ret_dirs_sensor = _ret_dirs_sensor[_return_valid]
+
+                _virtual = self._synthesize_raydrop_virtual_rays(
+                    sensor_id=sensor_id,
+                    fov_model=datasource.lidar_models[sensor_id],
+                    return_dirs_sensor=_ret_dirs_sensor,
+                    # Same rule as the directions above: only elements that genuinely
+                    # returned count as occupied, so a stored no-return's element stays in
+                    # the complement instead of being double-counted as both a stored and a
+                    # synthesized negative.
+                    # model_elements was filtered and subsampled alongside _return_valid, so
+                    # the mask lines up here without further remapping.
+                    return_model_elements=(
+                        None if model_elements is None else np.asarray(model_elements)[_return_valid]
+                    ),
+                    frame_start_us=frame_start_us,
+                    frame_end_us=int(
+                        lidar_sensor.get_frame_timestamp_us(
+                            sensor_frame_idx, frame_timepoint=ncore.data.FrameTimepoint.END
+                        )
+                    ),
+                    fov=self._resolve_unstructured_lidar_fov(sensor_id),
+                )
 
             if _virtual is not None:
                 _v_dirs_sensor, _v_ts, _v_elems = _virtual  # [M,3] f32, [M] i64, [M,2] i64|None
@@ -1150,19 +1313,12 @@ class NCOREDataset(BaseDataset):
                 )
 
                 if not model_rays:
-                    # append world-frame rays: rotate sensor-frame dirs by the
-                    # frame-END sensor->world rotation (same pose used for returns);
-                    # origin at the sensor position. Only the direction matters for
-                    # the range render (re-normalized + re-rotated to sensor frame).
-                    # T_sensor_world_end is guaranteed non-None on the real-ray path
-                    # (model_rays=False -> _read_return_rays returns the pose); assert
-                    # it so a future change to that invariant fails loudly here.
-                    assert T_sensor_world_end is not None, "real-ray path must provide T_sensor_world_end"
-                    _R_sw = T_sensor_world_end[:3, :3]  # sensor->world rotation
-                    _origin = T_sensor_world_end[:3, 3]  # sensor position in world
-                    _v_dir_world = (_v_dirs_sensor.astype(np.float64) @ _R_sw.T).astype(np.float32)
-                    _v_origin = np.broadcast_to(_origin.astype(np.float32), (n_virtual_rays, 3))
-                    _v_rays = np.concatenate([_v_origin, _v_dir_world], axis=-1)
+                    # append world-frame rays, each from the sensor pose at its own firing,
+                    # as the real rays are. The range render re-derives each ray from its
+                    # timestamp, but evaluation places points along these.
+                    _poses = self._sensor_world_poses_at(lidar_sensor, _v_ts)
+                    _v_dir_world = np.einsum("nij,nj->ni", _poses[:, :3, :3], _v_dirs_sensor)
+                    _v_rays = np.concatenate([_poses[:, :3, 3], _v_dir_world], axis=-1).astype(np.float32)
                     _rays = np.concatenate([_rays, _v_rays], axis=0)
 
                 if model_elements is not None and _v_elems is not None:
@@ -1766,11 +1922,13 @@ class NCORETrainDataset(NCOREDataset):
         datasource: NCOREDataSource,
         config: NCoreDatasetConfig,
         split: str,
+        length_multiplier: int = 1,
     ):
         super().__init__(datasource, config, split)
 
         # store relevant parameters from config
-        self.configured_n_samples_per_epoch: int = config.n_samples_per_epoch
+        # The dataloader groups these samples into one logical optimizer step.
+        self.configured_n_samples_per_epoch: int = config.n_samples_per_epoch * length_multiplier
         self.effective_n_samples_per_epoch: int = self.configured_n_samples_per_epoch
         self.n_train_sample_camera_rays: int = config.n_train_sample_camera_rays
         self.n_train_sample_lidar_rays: int = config.n_train_sample_lidar_rays
@@ -2191,7 +2349,13 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
         EGO_CUBOIDTRACKS_TRAFFICLIGHT = auto()  # ego camera masks, frame-projected dynamic objects from cuboid tracks, and traffic light masks; dynamic_flag, non-traffic light, camera-visible lidar points
         EGO_FRAMEMASKS = auto()  # ego camera masks and per-frame camera masks
 
-    def __init__(self, config: NCoreDatasetConfig, lidar_model_config: Optional[LidarModelsConfig]) -> None:
+    def __init__(
+        self,
+        config: NCoreDatasetConfig,
+        lidar_model_config: Optional[LidarModelsConfig],
+        *,
+        share_tracks: Callable[[NCOREDataSource], None] | None = None,
+    ) -> None:
         """This method loads **metadata** and defers loading actual data to _load_data"""
         super().__init__()
 
@@ -2247,6 +2411,10 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
         self.max_dist_m: float = config.max_dist_m
 
         self.open_consolidated: bool = config.open_consolidated
+        self.motion_compensation_method: Literal["exact", "interpolated"] = config.motion_compensation_method
+        self.motion_compensation_interpolation_tolerance_m: Optional[float] = (
+            config.motion_compensation_interpolation_tolerance_m
+        )
 
         self.jpeg_backend_cpu: Literal["PIL", "simplejpeg"] = config.jpeg_backend_cpu
         self.simplejpeg_fastdct: bool = config.simplejpeg_fastdct
@@ -2268,6 +2436,8 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
                 intrinsics_component_group=self.intrinsics_component_group,
                 masks_component_group=self.masks_component_group,
                 cuboids_component_group=self.cuboids_component_group,
+                motion_compensation_method=self.motion_compensation_method,
+                motion_compensation_interpolation_tolerance_m=self.motion_compensation_interpolation_tolerance_m,
             )
         )
         self.sequence_id = self.resolved_dataset.metadata.sequence_id
@@ -2314,7 +2484,7 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
         self.static_rigid_classes = config.generate_static_rigid_cuboid_tracks.rigid_classes
         self.static_rigid_point_cloud_path = config.generate_static_rigid_cuboid_tracks.point_cloud_path
         # make sure worker is initialized
-        self._maybe_init_worker()
+        self._maybe_init_worker(share_tracks=share_tracks)
 
     def get_path(self) -> UPath:
         """
@@ -2326,7 +2496,7 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
         nurec_to_world = self.world_to_nurec.inverse()
         return nurec_to_world.target_origin
 
-    def _maybe_init_worker(self) -> None:
+    def _maybe_init_worker(self, *, share_tracks: Callable[[NCOREDataSource], None] | None = None) -> None:
         """
         Detects if worker ID has changed (indicating multiprocessing fork) and either
             * returns early if no changes
@@ -2360,7 +2530,7 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
             return
 
         # No termination means we need a full initialization
-        self._load_data()
+        self._load_data(share_tracks=share_tracks)
 
     @staticmethod
     def _check_if_present_sensor_ids(
@@ -2384,6 +2554,7 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
             self.camera_mask_overrides.get(camera_id),
         )
 
+    @ScopedTimer("NCOREDataSource.setup/camera_geometry")
     def _prepare_camera_geometry(self, camera_id: str):
         """Prepare one camera without mutating the shared datasource."""
         camera_sensor = self.camera_sensors[camera_id]
@@ -2440,7 +2611,7 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
         rays = (
             torch.cat(
                 [
-                    camera_model.pixels_to_camera_rays(pixels[first : first + 65536])
+                    camera_model.pixels_to_camera_rays(pixels[first : first + 65536]).camera_rays
                     for first in range(0, len(pixels), 65536)
                 ]
             )
@@ -2449,7 +2620,8 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
         )
         return pixels, rays, compute_pixel_footprint(rays), ego_mask
 
-    def _load_data(self) -> None:
+    @ScopedTimer("NCOREDataSource.setup/total")
+    def _load_data(self, *, share_tracks: Callable[[NCOREDataSource], None] | None = None) -> None:
         """Initializes the dataset from scratch (start-up case)"""
         # Full initial load case
         self.camera_sensors: dict[str, ncore.data.CameraSensorProtocol] = {}
@@ -2475,10 +2647,14 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
         # across frames ~8us), so caching it once per sensor is correct -- unlike
         # the per-frame tiling/pose which must never be cached per sensor.
         self._firing_lattices: dict[tuple[str, int], FiringLatticeEstimator] = {}
+        # sensor -> its firing-pattern templates and where they came from.
+        self._firing_patterns: dict[str, tuple[LidarFiringPatternTemplateSet, TemplateSource]] = {}
+        # sensor -> each of its frames' drops under those templates.
+        self._frame_drops: dict[str, FrameDrops] = {}
 
         self.cuboidtracks_all: CuboidTracks | None = None
         self.cuboidtracks_dynamic: CuboidTracks | None = None
-        self.cuboids_df: pd.DataFrame | None = None
+        self._cuboids_df: pd.DataFrame | None = None
         self.track_split_metadata: TrackSplitMetadata | None = None
 
         self.aux_loader: Optional[ncore_utils.AuxShardDataLoader] = None
@@ -2489,15 +2665,17 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
         self.sensor_dinov2_windows: dict[str, np.ndarray] = {}
 
         # init sequence loader
-        sequence_loader = self.sequence_loader = self.resolved_dataset.create_sequence_loader()
+        with ScopedTimer("NCOREDataSource.setup/open_sequence"):
+            sequence_loader = self.sequence_loader = self.resolved_dataset.create_sequence_loader()
 
         # init aux loader if enabled
         if self.aux_data:
-            self.aux_loader = ncore_utils.AuxShardDataLoader(
-                sequence_id=sequence_loader.sequence_id,
-                dataset_paths=self.dataset_paths,
-                open_consolidated=self.open_consolidated,
-            )
+            with ScopedTimer("NCOREDataSource.setup/open_aux"):
+                self.aux_loader = ncore_utils.AuxShardDataLoader(
+                    sequence_id=sequence_loader.sequence_id,
+                    dataset_paths=self.dataset_paths,
+                    open_consolidated=self.open_consolidated,
+                )
 
         if (resources := current_initialization()) is not None:
             for callback in resources.on_datasource_loading:
@@ -2770,31 +2948,16 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
             else np.eye(4, dtype=np.float64)
         )
 
-        # restrict the time_range_us to ensure all rig-world poses are known in the full interval
-        # (crucial when using seek_offset_sec/duration_sec, because the next available rig-world
-        #  pose may be sampled after the time range starts, rendering the very beginning un-posed)
-        self.time_range_us = self.time_range_us.restricted(T_rig_world_timestamps_us)
-
-        # determine linear per-sensor-frame index ranges depending on dataset time restrictions,
-        # making sure *both* frame start and end-times are fully covered
-        def get_sensor_frame_range(frames_timestamps_us: np.ndarray) -> range:
-            # make sure end-of-frame times are are covered by the time range
-            cover_range = self.time_range_us.cover_range(frames_timestamps_us[:, ncore.data.FrameTimepoint.END])
-            # make sure that the first frame's start-of-frame time is also covered - skip frames as required
-            # (could be more than a single frame if frame ranges are not exclusively partitioning the time range)
-            while len(cover_range) and (
-                int(frames_timestamps_us[cover_range.start, ncore.data.FrameTimepoint.START]) not in self.time_range_us
-            ):
-                cover_range = cover_range[1:]
-
-            return cover_range
+        self.time_range_us, rig_world_positions = _scene_pose_window(
+            self.time_range_us, T_rig_world_timestamps_us, T_rig_world[:, :3, 3]
+        )
 
         self.camera_frame_ranges = {
-            camera_id: get_sensor_frame_range(self.camera_sensors[camera_id].frames_timestamps_us)
+            camera_id: _sensor_frame_range(self.camera_sensors[camera_id].frames_timestamps_us, self.time_range_us)
             for camera_id in self.all_camera_ids
         }
         self.lidar_frame_ranges = {
-            lidar_id: get_sensor_frame_range(self.lidar_sensors[lidar_id].frames_timestamps_us)
+            lidar_id: _sensor_frame_range(self.lidar_sensors[lidar_id].frames_timestamps_us, self.time_range_us)
             for lidar_id in self.all_lidar_ids
         }
 
@@ -2809,7 +2972,6 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
 
         # compute average position and extent (largest axis of the scene's AABB relative to the world frame)
         # to put the scene's center at the origin
-        rig_world_positions = T_rig_world[self.time_range_us.cover_range(T_rig_world_timestamps_us)][:, :3, 3]
         mean_rig_world_position_m = rig_world_positions.mean(axis=0).astype(np.float32)
 
         # Center the scenes at the mean rig position
@@ -2818,6 +2980,10 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
             target_scale=1.0,
             target_axis=[0, 1, 2],
         )
+
+        if share_tracks is not None:
+            # All ranks now have camera geometry. Some mask modes need the tracks immediately below.
+            share_tracks(self)
 
         # Compute per-frame valid measurements (pixels/lidarpoints), e.g., excluding dynamic objects, ego-car, ...
         match self.valid_measurements_method:
@@ -2897,7 +3063,7 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
                     aux_loader=self.aux_loader,
                     lidar_sensors=self.lidar_sensors,
                     all_camera_ids=self.all_camera_ids,
-                    time_range_us=self.time_range_us,
+                    lidar_frame_ranges=self.lidar_frame_ranges,
                     sensor_trafficlight_class_ids=self.sensor_trafficlight_class_ids,
                     lidars_frame_valid_points_masks=self.lidars_frame_valid_points_masks,
                     tqdm_disabled=self.tqdm_disabled,
@@ -2927,13 +3093,13 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
 
         # Compute scene extent from point-clouds, if available, otherwise fall back to trajectory-inferred extent
         extent = torch.tensor(0.0, dtype=torch.float32)
-        if len(
-            point_clouds := list(
+        with ScopedTimer("NCOREDataSource.setup/scene_extent_point_clouds"):
+            point_clouds = list(
                 self.get_point_clouds(
                     device=torch.device("cuda"), step_frame=10, non_dynamic_points_only=True, force=False
                 )
             )
-        ):
+        if len(point_clouds):
             pc = PointCloud.collate_fn(point_clouds, device=torch.device("cuda"))
             if pc.n_points > 0:
                 extent = (pc.xyz_end.max(0).values - pc.xyz_end.min(0).values).max()
@@ -2952,39 +3118,78 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
             for callback in resources.on_datasource_ready:
                 callback(self)
 
-    def _compute_cuboid_tracks(self) -> None:
-        """Computes cuboid tracks for all dynamic objects in the dataset"""
-        # Only compute tracks if not initialized before
-        if (self.cuboidtracks_all is None) or (self.cuboidtracks_dynamic is None) or (self.cuboids_df is None):
-            cuboidtracks_all, self.cuboids_df = compute_cuboid_tracks(
-                sequence_loader=unpack_optional(self.sequence_loader),
-                time_range_us=self.time_range_us,
-                cuboid_tracks_params=self.cuboid_tracks_params,
-                tqdm_disabled=self.tqdm_disabled,
+    @property
+    def cuboids_df(self) -> pd.DataFrame | None:
+        """Load raw observations on a restored rank only when a consumer requests them."""
+        if self._cuboids_df is None and self.cuboidtracks_all is not None:
+            self._cuboids_df = compute_filtered_cuboid_df(
+                unpack_optional(self.sequence_loader),
+                self.time_range_us,
+                self.tqdm_disabled,
                 serialize_observation=False,
+                excluded_class_names=self.cuboid_tracks_params.excluded_class_names,
             )
+        return self._cuboids_df
 
-            # Optional: compute per-track camera-visible time intervals to restrict dynamic classification to those windows
-            cuboidtracks_visible_intervals = None
-            if self.cuboid_tracks_params.camera_visibility:
-                cuboidtracks_visible_intervals = compute_camera_visible_intervals_cuboid_tracks(
-                    cuboidtracks=cuboidtracks_all,
-                    camera_sensors=self.camera_sensors,
-                    camera_models=self.camera_models,
-                    camera_frame_ranges=self.camera_frame_ranges,
-                    cameras_all_pixels=self.cameras_all_pixels,
-                    cameras_all_rays=self.cameras_all_rays,
-                    subsample=4,
+    @cuboids_df.setter
+    def cuboids_df(self, observations: pd.DataFrame | None) -> None:
+        self._cuboids_df = observations
+
+    def _share_cuboid_tracks(self) -> None:
+        """Collectively prepare cuboids once during scene setup, before rank-local consumers run."""
+
+        def build() -> tuple[CuboidTracks, str, TrackSplitMetadata | None]:
+            self._compute_cuboid_tracks()
+            tracks = unpack_optional(self.cuboidtracks_all)
+            # Broadcast CPU storage; each peer selects its own local device index.
+            return tracks.to_device(torch.device("cpu")), tracks.device.type, self.track_split_metadata
+
+        tracks, device_type, metadata = sync_objects_or_raise(build)
+        if torch.distributed.get_rank() != 0:
+            local_tracks: CuboidTracks = tracks.to_device(torch.device(device_type))
+            self.cuboidtracks_all = local_tracks
+            self.cuboidtracks_dynamic = CuboidTracks.Ops.subset_from_mask(
+                local_tracks, local_tracks.get_mask_flags_all(TrackFlags.DYNAMIC)
+            )
+            self.track_split_metadata = metadata
+
+    @ScopedTimer("NCOREDataSource.setup/cuboid_tracks")
+    def _compute_cuboid_tracks(self) -> None:
+        """Assemble, classify and optionally split tracks on first access."""
+        if self.cuboidtracks_all is None or self.cuboidtracks_dynamic is None:
+            with ScopedTimer("NCOREDataSource.setup/cuboid_tracks/assemble"):
+                cuboidtracks_all, self.cuboids_df = compute_cuboid_tracks(
+                    sequence_loader=unpack_optional(self.sequence_loader),
+                    time_range_us=self.time_range_us,
+                    cuboid_tracks_params=self.cuboid_tracks_params,
                     tqdm_disabled=self.tqdm_disabled,
+                    serialize_observation=False,
                 )
 
-            self.cuboidtracks_all, self.cuboidtracks_dynamic = classify_dynamic_cuboid_tracks(
-                cuboidtracks=cuboidtracks_all,
-                cuboid_tracks_params=self.cuboid_tracks_params,
-                unconditionally_dynamic_classes=self.UNCONDITIONALLY_DYNAMIC_CLASSES,
-                tqdm_disabled=self.tqdm_disabled,
-                cuboidtracks_visible_intervals=cuboidtracks_visible_intervals,
-            )
+            # Optional: compute per-track camera-visible time intervals to restrict dynamic classification to those windows
+            classification_subsample = 4
+            cuboidtracks_visible_intervals = None
+            if self.cuboid_tracks_params.camera_visibility:
+                with ScopedTimer("NCOREDataSource.setup/cuboid_tracks/camera_visibility"):
+                    cuboidtracks_visible_intervals = compute_camera_visible_intervals_cuboid_tracks(
+                        cuboidtracks=cuboidtracks_all,
+                        camera_sensors=self.camera_sensors,
+                        camera_models=self.camera_models,
+                        camera_frame_ranges=self.camera_frame_ranges,
+                        cameras_all_pixels=self.cameras_all_pixels,
+                        cameras_all_rays=self.cameras_all_rays,
+                        subsample=classification_subsample,
+                        tqdm_disabled=self.tqdm_disabled,
+                    )
+
+            with ScopedTimer("NCOREDataSource.setup/cuboid_tracks/classify_dynamic"):
+                self.cuboidtracks_all, self.cuboidtracks_dynamic = classify_dynamic_cuboid_tracks(
+                    cuboidtracks=cuboidtracks_all,
+                    cuboid_tracks_params=self.cuboid_tracks_params,
+                    unconditionally_dynamic_classes=self.UNCONDITIONALLY_DYNAMIC_CLASSES,
+                    tqdm_disabled=self.tqdm_disabled,
+                    cuboidtracks_visible_intervals=cuboidtracks_visible_intervals,
+                )
             self.track_split_metadata = None
 
             visible_track_split_config = self.cuboid_tracks_params.visible_track_split
@@ -3017,20 +3222,33 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
                 if not split_track_mask.any():
                     return
 
-                split_visible_intervals = compute_camera_visible_intervals_cuboid_tracks(
-                    cuboidtracks=self.cuboidtracks_all,
-                    camera_sensors={camera_id: self.camera_sensors[camera_id] for camera_id in split_camera_ids},
-                    camera_models={camera_id: self.camera_models[camera_id] for camera_id in split_camera_ids},
-                    camera_frame_ranges={
-                        camera_id: self.camera_frame_ranges[camera_id] for camera_id in split_camera_ids
-                    },
-                    cameras_all_pixels={
-                        camera_id: self.cameras_all_pixels[camera_id] for camera_id in split_camera_ids
-                    },
-                    cameras_all_rays={camera_id: self.cameras_all_rays[camera_id] for camera_id in split_camera_ids},
-                    subsample=visible_track_split_config.visibility_subsample,
-                    tqdm_disabled=self.tqdm_disabled,
-                )
+                with ScopedTimer("NCOREDataSource.setup/cuboid_tracks/visible_track_split_visibility"):
+                    # Classification changes flags, preserving the geometry and order used to compute intervals.
+                    if (
+                        cuboidtracks_visible_intervals is not None
+                        and visible_track_split_config.visibility_subsample == classification_subsample
+                        and set(split_camera_ids) == self.camera_frame_ranges.keys()
+                    ):
+                        split_visible_intervals = cuboidtracks_visible_intervals
+                    else:
+                        split_visible_intervals = compute_camera_visible_intervals_cuboid_tracks(
+                            cuboidtracks=self.cuboidtracks_all,
+                            camera_sensors={
+                                camera_id: self.camera_sensors[camera_id] for camera_id in split_camera_ids
+                            },
+                            camera_models={camera_id: self.camera_models[camera_id] for camera_id in split_camera_ids},
+                            camera_frame_ranges={
+                                camera_id: self.camera_frame_ranges[camera_id] for camera_id in split_camera_ids
+                            },
+                            cameras_all_pixels={
+                                camera_id: self.cameras_all_pixels[camera_id] for camera_id in split_camera_ids
+                            },
+                            cameras_all_rays={
+                                camera_id: self.cameras_all_rays[camera_id] for camera_id in split_camera_ids
+                            },
+                            subsample=visible_track_split_config.visibility_subsample,
+                            tqdm_disabled=self.tqdm_disabled,
+                        )
 
                 split_children: list[TrackSplitChild] = []
                 self.cuboidtracks_all = CuboidTracks.Ops.split_by_visible_intervals(
@@ -3052,6 +3270,7 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
                     dynamic_track_mask,
                 )
 
+    @ScopedTimer("NCOREDataSource.setup/valid_pixels_cuboidtracks")
     def _compute_valid_pixels_cuboidtracks(self) -> None:
         """Computes per-frame projections of cuboid track dynamic objects as valid-pixels masks"""
 
@@ -3075,6 +3294,7 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
             tqdm_disabled=self.tqdm_disabled,
         )
 
+    @ScopedTimer("NCOREDataSource.setup/lidarpoints_dynamic")
     def _compute_lidarpoints_dynamic(self, visualize=False) -> None:
         """
         Computes per-frame lidar dynamic point masks, either directly loading dynamic flag that comes
@@ -3171,7 +3391,7 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
                         )  # 1 ~ Point is classified to be dynamic [deprecated value of DynamicFlagState.DYNAMIC]
 
                     case "dynamic_tracks":
-                        assert self.cuboidtracks_dynamic is not None and self.cuboids_df is not None
+                        assert self.cuboidtracks_dynamic is not None
 
                         # LiDAR-free shards can retain empty LiDAR frame metadata.
                         # No cuboid transforms or point-cloud reads are needed to
@@ -3188,11 +3408,13 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
                             lidar_frame_idx, frame_timepoint=ncore.data.FrameTimepoint.END
                         )
                         if dynamic_observations is None:
+                            cuboids_df = self.cuboids_df
+                            assert cuboids_df is not None
                             observation_track_ids = _get_observation_track_ids_for_dynamic_filter(
                                 self.cuboidtracks_dynamic.tracks_id,
                                 self.track_split_metadata,
                             )
-                            dynamic_rows = self.cuboids_df[self.cuboids_df["track_id"].isin(observation_track_ids)]
+                            dynamic_rows = cuboids_df[cuboids_df["track_id"].isin(observation_track_ids)]
                             dynamic_observations = [
                                 (
                                     ncore.data.CuboidTrackObservation.from_dict(row)
@@ -3214,12 +3436,13 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
                         # If there are any dynamic tracks in this frame use them to labels the point cloud
                         if len(dynamic_cuboid_observations):
                             # Grab the current point-cloud to annotate it (motion-compensated to end-of-spin frame)
-                            pc = lidar_sensor.get_frame_point_cloud(
-                                lidar_frame_idx,
-                                motion_compensation=True,
-                                with_start_points=False,
-                                return_index=0,  # closest returns only
-                            )
+                            with ScopedTimer("NCOREDataSource.setup/lidarpoints_dynamic/read_point_cloud"):
+                                pc = lidar_sensor.get_frame_point_cloud(
+                                    lidar_frame_idx,
+                                    motion_compensation=True,
+                                    with_start_points=False,
+                                    return_index=0,  # closest returns only
+                                )
 
                             non_dynamic_point_mask_tensor, cuboid_transforms, track_dim = compute_points_outside_tracks(
                                 pc.xyz_m_end,
@@ -3538,6 +3761,57 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
 
         return lattice
 
+    def get_firing_patterns(self, sensor_id: str) -> tuple[LidarFiringPatternTemplateSet, TemplateSource]:
+        """The sensor's firing-pattern templates, and where they came from.
+
+        The dataset's native templates when it has them, else a set recovered from its frames.
+        Built once and shared by the 'firing_pattern' raydrop mode and artifact export.
+
+        Raises:
+            UnsupportedBackendOperationError: If the backend cannot read firing-pattern templates.
+            ValueError: If the dataset's templates are invalid or not repeatable, or it has none
+                and recovery from its frames fails.
+        """
+        self._maybe_init_worker()
+        if sensor_id not in self._firing_patterns:
+            native = self._native_firing_patterns(sensor_id)
+            entry: tuple[LidarFiringPatternTemplateSet, TemplateSource] = (
+                (native, "native") if native is not None else recover_template_set(self.lidar_sensors[sensor_id])
+            )
+            logger.info(
+                f"lidar '{sensor_id}': firing-pattern templates of {[t.n_rays for t in entry[0].templates]} "
+                f"rays from {entry[1]}"
+            )
+            self._firing_patterns[sensor_id] = entry
+        return self._firing_patterns[sensor_id]
+
+    def _native_firing_patterns(self, sensor_id: str) -> LidarFiringPatternTemplateSet | None:
+        # A backend that cannot read the templates raises, as it does for artifact export, rather
+        # than training on recovered templates the export would then refuse.
+        backend, request = self.resolved_dataset.backend, self.resolved_dataset.request
+        data = backend.get_lidar_firing_pattern_templates(request, sensor_id)
+        return None if data is None else LidarFiringPatternTemplateSet.from_data(data)
+
+    def get_pattern_drops(
+        self, sensor_id: str, frame_idx: int, workers: int = 1
+    ) -> tuple[LidarFiringPatternTemplate, np.ndarray, int, float] | None:
+        """``(the frame's template, indices of its dropped rays, the frame's return count, the
+        stretch of its sweep against the template)``, or None for a cut-short sweep, which fired
+        only part of its template, and for a frame its template does not explain.
+
+        The dataset pre-builds every frame before the DataLoader forks; see ``FrameDrops``.
+        """
+        if sensor_id not in self._frame_drops:
+            try:
+                templates, _ = self.get_firing_patterns(sensor_id)
+            except ValueError as error:
+                raise ValueError(
+                    f"lidar_unstructured_raydrop_virtual_rays='firing_pattern' cannot serve lidar '{sensor_id}': "
+                    f"{str(error).rstrip('.')}. Use 'aggregate_lattice' for it instead."
+                ) from error
+            self._frame_drops[sensor_id] = FrameDrops(templates)
+        return self._frame_drops[sensor_id].of_frame(self.lidar_sensors[sensor_id], frame_idx, workers=workers)
+
     def get_training_frame_idx_lidar(self, unique_frame_idx: int) -> int:
         """Map an all-frame lidar ``unique_frame_idx`` to a contiguous training-frame index.
 
@@ -3719,6 +3993,11 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
         self._compute_cuboid_tracks()
         return self.track_split_metadata
 
+    def get_body_tracks(self):
+        """Read optional final body tracks without loading a body inference model."""
+        self._maybe_init_worker()
+        return self.aux_loader.get_body_tracks() if self.aux_loader is not None else {}
+
     def get_cuboid_tracks(
         self, dynamic_only: bool = False, world_frame: bool = False, include_generated: bool = False
     ) -> CuboidTracks:
@@ -3801,7 +4080,8 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
         label_idx_list = [stuff_classes[cls] for cls in rigid_cls]
         device = torch.device("cuda")
 
-        camera_frusta = None
+        # A point on each face, the inward normals and the timestamp of every checked camera frame, built once.
+        frusta: tuple[torch.Tensor, torch.Tensor, npt.NDArray[np.int64]] | None = None
 
         # For lidar-free: load the accumulated point cloud once and transform to NuRec frame
         ply_xyz_nurec = None
@@ -3881,32 +4161,40 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
 
             assert_default_device_on_local_rank()
 
-            if n_clusters > 0 and camera_frusta is None:
-                camera_frusta = [
-                    (camera_frustum.to(torch.device("cuda")), timestamp_us)
-                    for camera_id in visibility_check_camera_ids
-                    for camera_frustum, timestamp_us in unpack_optional(
-                        self.get_camera_frusta(camera_id=camera_id, far_plane_depth=max_visible_distance)
+            if n_clusters > 0 and frusta is None:
+                # Every frame's frustum corners in one pass per camera, then the faces of all frusta at once.
+                camera_corners = []
+                camera_timestamps_us = []
+                for camera_id in visibility_check_camera_ids:
+                    corners, timestamps_us = compute_camera_frustum_corners(
+                        self.camera_sensors[camera_id],
+                        self.camera_models[camera_id],
+                        np.asarray(self.camera_frame_ranges[camera_id], dtype=np.int64),
+                        self.world_to_nurec,
+                        far_plane_depth=max_visible_distance,
                     )
-                ]
+                    camera_corners.append(corners)
+                    camera_timestamps_us.append(timestamps_us)
+                face_points, normals = CameraFrustum.batched_faces(
+                    torch.cat(camera_corners) if camera_corners else torch.empty((0, 8, 3)), device
+                )
+                frustum_timestamps_us = (
+                    np.concatenate(camera_timestamps_us) if camera_timestamps_us else np.empty(0, dtype=np.int64)
+                )
+                frusta = (face_points, normals, frustum_timestamps_us)
 
             for cluster_idx in range(n_clusters):
-                assert camera_frusta is not None
+                assert frusta is not None
                 track_id = f"generated_{rigid_cls_name}_{cluster_idx}"
                 cluster_mask = cluster_labels == cluster_idx
                 cluster_points = point_cloud_xyz[cluster_mask]
-                # Check if the point is visible from any of the cameras
-                timestamp_list_us = []
-                for camera_frustum, timestamp_us in camera_frusta:
-                    # if 20% of the points are in the frustum, then consider it visible
-                    if camera_frustum.points_in_frustum(cluster_points).sum() > 0.2 * cluster_points.shape[0]:
-                        timestamp_list_us.append(timestamp_us)
-
-                if len(timestamp_list_us) == 0:
+                # Check if the cluster is visible from any of the camera frames
+                # A camera frame sees the cluster when more than 20% of its points are inside the frame's frustum.
+                visible_range_us = compute_visible_time_range_us(cluster_points, *frusta, min_visible_fraction=0.2)
+                if visible_range_us is None:
                     continue
                 # Determine the AABB track cuboid in NuRec frame and start and end timestamp to the traffic light
-                start_timestamp_us = min(timestamp_list_us)
-                end_timestamp_us = max(timestamp_list_us)
+                start_timestamp_us, end_timestamp_us = visible_range_us
                 track_centroid = cluster_points.mean(dim=0).cpu().numpy()
                 track_pose = np.identity(4)
                 track_pose[:3, 3] = track_centroid
@@ -4021,6 +4309,9 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
             assert_device_on_local_rank(device)
 
         track_point_cloud_list: list[TrackPointCloud] = []
+        # Host copies, so selecting a frame's poses and naming their tracks costs no device sync.
+        pose_timestamps_us = cuboid_tracks.tracks_timestamps_us.cpu().numpy()
+        track_pose_starts = cuboid_tracks.tracks_packinfo[:, 0].cpu().numpy()
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=12) as executor:
             for unique_lidar_id in self._sensor_ids_to_unique_ids(lidar_ids, "lidar"):
@@ -4050,27 +4341,24 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
                         )
 
                         if not keep_all_track_poses:
-                            current_cuboid_idxs = (
-                                torch.logical_and(
-                                    cuboid_tracks.tracks_timestamps_us >= xyz_time_start,
-                                    cuboid_tracks.tracks_timestamps_us <= xyz_time_end,
-                                )
-                                .nonzero()
-                                .squeeze()
+                            pose_idxs = np.flatnonzero(
+                                (pose_timestamps_us >= xyz_time_start) & (pose_timestamps_us <= xyz_time_end)
                             )
                         else:
-                            current_cuboid_idxs = (cuboid_tracks.tracks_timestamps_us >= 0).nonzero().squeeze()
+                            pose_idxs = np.flatnonzero(pose_timestamps_us >= 0)
 
-                        if current_cuboid_idxs.dim() == 0:
-                            current_cuboid_idxs = current_cuboid_idxs.unsqueeze(0).unsqueeze(1)
-
-                        if current_cuboid_idxs.numel() == 0:
+                        if pose_idxs.size == 0:
                             return
 
                         # Get existed cuboid poses and dimensions in the current frame
+                        current_cuboid_idxs = torch.from_numpy(pose_idxs).to(cuboid_tracks.device)
                         current_cuboid_jidx = (
                             torch.searchsorted(cuboid_tracks.tracks_packinfo[:, 0], current_cuboid_idxs, right=True) - 1
                         )
+                        cuboid_track_ids = [
+                            cuboid_tracks.tracks_id[j]
+                            for j in np.searchsorted(track_pose_starts, pose_idxs, side="right") - 1
+                        ]
                         cuboid_poses = cuboid_tracks.tracks_poses[current_cuboid_idxs].data
                         cuboid_poses = tquat_to_se3_matrix(cuboid_poses, unbatch=False)
                         cuboid_dim = cuboid_tracks.cuboids_dims[current_cuboid_jidx] * cuboid_dim_scale_factor
@@ -4120,19 +4408,29 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
                             + T_sensor_nurec[:3, 3:4]
                         ).T
 
+                        # Most cuboids hold none of a frame's points, so skip their full-frame transform.
+                        cuboid_has_points = cuboid_tracks.poses_with_points(
+                            xyz_e, current_cuboid_idxs, dims_scale=cuboid_dim_scale_factor
+                        ).tolist()
+
                         # Spawn the points within each cuboid (in local coordinates)
                         ret = []
                         for cuboid_idx in range(cuboid_poses.shape[0]):
-                            cuboid_T = cuboid_poses[cuboid_idx, :, :].to(device=device)
-                            cuboid_extent = cuboid_dim[cuboid_idx, :3].to(device=device)
-
-                            xyz_e_local = (cuboid_T[:3, :3].T @ (xyz_e.T - cuboid_T[:3, 3:4])).T
-                            xyz_s_local = (cuboid_T[:3, :3].T @ (xyz_s.T - cuboid_T[:3, 3:4])).T
-                            xyz_mask = torch.all(torch.abs(xyz_e_local) < cuboid_extent / 2, dim=1)
+                            if cuboid_has_points[cuboid_idx]:
+                                cuboid_T = cuboid_poses[cuboid_idx, :, :].to(device=device)
+                                xyz_e_local = CuboidTracks.points_to_cuboid_frame(xyz_e, cuboid_T)
+                                xyz_s_local = CuboidTracks.points_to_cuboid_frame(xyz_s, cuboid_T)
+                                xyz_mask = CuboidTracks.local_points_inside_cuboid(
+                                    xyz_e_local, cuboid_dim[cuboid_idx].to(device=device)
+                                )
+                            else:
+                                # An empty index keeps no point without moving the frame into this cuboid's frame.
+                                xyz_e_local, xyz_s_local = xyz_e, xyz_s
+                                xyz_mask = torch.empty(0, dtype=torch.long, device=device)
 
                             ret.append(
                                 TrackPointCloud(
-                                    track_id=cuboid_tracks.tracks_id[current_cuboid_jidx[cuboid_idx]],
+                                    track_id=cuboid_track_ids[cuboid_idx],
                                     point_cloud=PointCloud(
                                         xyz_start=xyz_s_local[xyz_mask],
                                         xyz_end=xyz_e_local[xyz_mask],
@@ -4207,6 +4505,8 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
 
         # Cuboid poses are invariant across cameras and frame visits.
         all_cuboid_poses = None
+        # Host copy, so naming a frame's tracks costs no device sync.
+        track_pose_starts = cuboid_tracks.tracks_packinfo[:, 0].cpu().numpy()
 
         # provided samples are ordered by sensors, then chunks
         for unique_camera_id in self._sensor_ids_to_unique_ids(camera_ids, "camera"):
@@ -4265,6 +4565,10 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
                         current_cuboid_jidx = (
                             torch.searchsorted(cuboid_tracks.tracks_packinfo[:, 0], current_cuboid_idxs, right=True) - 1
                         )
+                        cuboid_track_ids = [
+                            cuboid_tracks.tracks_id[j]
+                            for j in np.searchsorted(track_pose_starts, cuboid_idxs, side="right") - 1
+                        ]
                         cuboid_poses = all_cuboid_poses[current_cuboid_idxs.reshape(-1)]
                         cuboid_dim = cuboid_tracks.cuboids_dims[current_cuboid_jidx] * cuboid_dim_scale_factor
 
@@ -4319,17 +4623,25 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
                         xyz_s = world_rays[:, :3]
                         xyz_e = world_rays[:, :3] + world_rays[:, 3:] * distance.unsqueeze(-1)
 
+                        # Most cuboids hold none of a frame's points, so skip their full-frame transform.
+                        cuboid_has_points = cuboid_tracks.poses_with_points(
+                            xyz_e, current_cuboid_idxs, dims_scale=cuboid_dim_scale_factor
+                        ).tolist()
+
                         # Spawn the points within each cuboid (in local coordinates)
                         for cuboid_idx in range(cuboid_poses.shape[0]):
-                            cuboid_T = cuboid_poses[cuboid_idx, :, :]
-                            cuboid_extent = cuboid_dim[cuboid_idx, :3]
-
-                            xyz_e_local = (cuboid_T[:3, :3].T @ (xyz_e.T - cuboid_T[:3, 3:4])).T
-                            xyz_s_local = (cuboid_T[:3, :3].T @ (xyz_s.T - cuboid_T[:3, 3:4])).T
-                            xyz_mask = torch.all(torch.abs(xyz_e_local) < cuboid_extent / 2, dim=1)
+                            if cuboid_has_points[cuboid_idx]:
+                                cuboid_T = cuboid_poses[cuboid_idx, :, :]
+                                xyz_e_local = CuboidTracks.points_to_cuboid_frame(xyz_e, cuboid_T)
+                                xyz_s_local = CuboidTracks.points_to_cuboid_frame(xyz_s, cuboid_T)
+                                xyz_mask = CuboidTracks.local_points_inside_cuboid(xyz_e_local, cuboid_dim[cuboid_idx])
+                            else:
+                                # An empty index keeps no point without moving the frame into this cuboid's frame.
+                                xyz_e_local, xyz_s_local = xyz_e, xyz_s
+                                xyz_mask = torch.empty(0, dtype=torch.long, device=device)
 
                             yield TrackPointCloud(
-                                track_id=cuboid_tracks.tracks_id[current_cuboid_jidx[cuboid_idx]],
+                                track_id=cuboid_track_ids[cuboid_idx],
                                 point_cloud=PointCloud(
                                     xyz_start=xyz_s_local[xyz_mask],
                                     xyz_end=xyz_e_local[xyz_mask],
@@ -4349,7 +4661,8 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
         """Decode an image and optionally resize it with a resolved transform."""
 
         # load the encoded image data
-        image_data = image_handle.get_data()
+        with ScopedTimer("NCOREDataSource.decode_image_cpu/read", TimingTag.DATALOADER):
+            image_data = image_handle.get_data()
 
         # use simplejpeg to decode the image data if possible (wraps libjpeg-turbo)
         if self.jpeg_backend_cpu == "simplejpeg" and image_data.get_encoded_image_format().lower() in (
@@ -5108,12 +5421,13 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
                             point_filter &= return_valid_filter
 
                         # Load one point cloud whose per-point fields share the same ordering.
-                        raw_point_cloud = lidar_sensor.get_frame_point_cloud(
-                            lidar_frame_index,
-                            motion_compensation=True,
-                            with_start_points=True,
-                            return_index=0,  # closest returns only
-                        )
+                        with ScopedTimer("NCOREDataSource.get_point_clouds/read_point_cloud"):
+                            raw_point_cloud = lidar_sensor.get_frame_point_cloud(
+                                lidar_frame_index,
+                                motion_compensation=True,
+                                with_start_points=True,
+                                return_index=0,  # closest returns only
+                            )
                         xyz_start = to_torch(
                             unpack_optional(raw_point_cloud.xyz_m_start),
                             device=device,
@@ -5240,50 +5554,16 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
 
         # provided samples are ordered by unique sensors
         for _ in self._sensor_ids_to_unique_ids([camera_id], "camera"):
-            camera_sensor = self.camera_sensors[camera_id]
-            camera_model = self.camera_models[camera_id]
-
-            w = int(camera_model.resolution[0].item())
-            h = int(camera_model.resolution[1].item())
-
-            # Initialize the corner uv values
-            corner_pixels = torch.tensor([[0, h], [0, 0], [w, 0], [w, h]], dtype=torch.int32)
-
-            # Extract the rays in the camera coordinate system and compute the distance along the ray
-            camera_rays = camera_model.pixels_to_camera_rays(corner_pixels)
-
-            # Camera rays are already normalized
-            near_plane_dists = near_plane_depth / camera_rays[:, 2:3]
-            far_plane_dists = far_plane_depth / camera_rays[:, 2:3]
-
-            for camera_frame_index in self.camera_frame_ranges[camera_id][::step_frame]:
-                T_sensor_startend_nurec = self.world_to_nurec.transform_poses(
-                    camera_sensor.get_frames_T_sensor_target(
-                        target_node="world",
-                        frame_indices=camera_frame_index,
-                        frame_timepoint=None,  # evaluates both start/end timepoints
-                    )  # 2x4x4
-                )
-                rays = camera_model.pixels_to_world_rays_mean_pose(
-                    corner_pixels,
-                    T_sensor_startend_nurec[0],
-                    T_sensor_startend_nurec[1],
-                    camera_rays=camera_rays,
-                ).world_rays
-
-                # For origin we take the mean value of the ray origins
-                corners = torch.cat(
-                    [
-                        rays[:, :3] + rays[:, 3:6] * near_plane_dists * self.world_to_nurec.target_scale,
-                        rays[:, :3] + rays[:, 3:6] * far_plane_dists * self.world_to_nurec.target_scale,
-                    ],
-                    dim=0,
-                )
-
-                yield (
-                    CameraFrustum(corners=corners),
-                    camera_sensor.get_frame_timestamp_us(camera_frame_index),
-                )
+            corners, timestamps_us = compute_camera_frustum_corners(
+                self.camera_sensors[camera_id],
+                self.camera_models[camera_id],
+                np.asarray(self.camera_frame_ranges[camera_id][::step_frame], dtype=np.int64),
+                self.world_to_nurec,
+                near_plane_depth,
+                far_plane_depth,
+            )
+            for frame_corners, timestamp_us in zip(corners, timestamps_us):
+                yield CameraFrustum(corners=frame_corners), int(timestamp_us)
 
     def get_semantic_classes_frame_masks(
         self, class_names: list[str], camera_semantics: bool, lidar_semantics: bool
@@ -5533,14 +5813,19 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
                 rig_world_edge.timestamps_us, msg="Rig-to-world pose requires to be dynamic"
             )
 
-            # rig poses restricted to the time range of interest
-            T_rig_world = T_rig_world[poses_range := self.time_range_us.cover_range(T_rig_world_timestamps_us)]
+            # Preserve original boundary support without selecting extra frames.
+            poses_range = _pose_interpolation_range(T_rig_world_timestamps_us, self.time_range_us)
+            T_rig_world = T_rig_world[poses_range]
             T_rig_world_timestamps_us = T_rig_world_timestamps_us[poses_range]
 
             # TODO: this pose resolution will differ for the current free-pose hacks that use different per-frame poses
             #       relative to the rig in V3 data - consider a to replicate a special case / config here as a fallback
-            cameras_frame_T_rig_worlds = {
-                camera_id: to_torch(
+            cameras_frame_T_rig_worlds = {}
+            for camera_id, camera_frame_range in self.camera_frame_ranges.items():
+                if not camera_frame_range:
+                    cameras_frame_T_rig_worlds[camera_id] = torch.empty((0, 2, 4, 4), dtype=torch.float64, device="cpu")
+                    continue
+                cameras_frame_T_rig_worlds[camera_id] = to_torch(
                     self.camera_sensors[camera_id].get_frames_T_source_target(
                         source_node="rig",
                         target_node="world",
@@ -5550,8 +5835,6 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
                     device="cpu",
                     dtype=torch.float64,
                 )
-                for camera_id, camera_frame_range in self.camera_frame_ranges.items()
-            }
 
             def get_sensor_frame_timestamps_us(sensor: ncore.data.SensorProtocol, frame_range: range) -> torch.Tensor:
                 return torch.tensor(
@@ -5644,7 +5927,7 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
                         unique_sensor_idx=unique_id.idx,  # unique sensor index
                         T_sensor_rig=to_torch(
                             unpack_optional(
-                                camera_sensor.T_sensor_rig, msg=f"Missing T_sensor_rig for camera {camera_id}"
+                                camera_sensor.get_T_sensor_rig(), msg=f"Missing T_sensor_rig for camera {camera_id}"
                             ),
                             device="cpu",
                         ),
@@ -5665,7 +5948,7 @@ class NCOREDataSource(BaseDataSource, RigTrajectoriesProvider):
                         unique_sensor_idx=unique_id.idx,  # unique sensor index
                         T_sensor_rig=to_torch(
                             unpack_optional(
-                                lidar_sensor.T_sensor_rig, msg=f"Missing T_sensor_rig for lidar {lidar_id}"
+                                lidar_sensor.get_T_sensor_rig(), msg=f"Missing T_sensor_rig for lidar {lidar_id}"
                             ),
                             device="cpu",
                         ),

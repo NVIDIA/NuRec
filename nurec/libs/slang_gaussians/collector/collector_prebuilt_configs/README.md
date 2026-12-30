@@ -20,7 +20,11 @@ A layer's configuration lists its collectors in a fixed order: positions/rotatio
 
 Layers with the same collectors share a configuration: in the `car2sim` family the `vehicle_lights` layer (rigid, no temporal appearance) matches the rigid fallback of `dynamic_deformables` and `cones` matches `road`, so six layers yield five configurations.
 
-A configuration that is not in this folder is compiled with `slangc` at runtime (tens of seconds, once per process). `//nurec/models/gaussians/collect:collector_prebuilt_configs_test` checks that the shipped presets are covered.
+## Geometry-only configurations
+
+`model.lidar_collect: geometry_only` (selected by `car2sim_15k`) runs the lidar collect on a second kernel set, whose configurations hold the geometry collectors only: positions, rotations, scales and densities, with the track poses (rigid layers) and deformations (deformable layers), and no extra-signal or spherical-features collector. They depend only on a layer's kind and activations, so every preset of the `car2sim` family yields the same three: a static layer, a rigid layer (also the deformable layer's rigid fallback) and a deformable layer. `apps__prod__Hyperion-8.1__car2sim_geometry_only.json` holds them.
+
+A configuration that is not in this folder is compiled with `slangc` at runtime (tens of seconds, once per process). `//nurec/models/gaussians/collect:collector_prebuilt_configs_test` checks that the shipped presets are covered, geometry-only configurations included.
 
 ## Closed-loop GRPO
 

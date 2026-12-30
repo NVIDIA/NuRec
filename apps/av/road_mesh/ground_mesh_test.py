@@ -113,6 +113,17 @@ def test_get_mesh_edges() -> None:
     assert np.all(edges == np.array([[0, 1], [0, 2], [1, 2], [1, 3], [2, 3]], dtype=np.int32))
 
 
+def test_get_mesh_edges_matches_row_unique() -> None:
+    rng = np.random.default_rng(0)
+    triangles = rng.integers(0, 500, size=(2000, 3), dtype=np.int32)
+    directed = np.concatenate([triangles[:, [0, 1]], triangles[:, [1, 2]], triangles[:, [2, 0]]])
+    expected = np.unique(np.sort(directed, axis=1), axis=0)
+    edges = get_mesh_edges(triangles)
+    assert edges.dtype == expected.dtype
+    np.testing.assert_array_equal(edges, expected)
+    assert get_mesh_edges(np.zeros((0, 3), np.int32)).shape == (0, 2)
+
+
 def test_calculate_edge_lengths() -> None:
     vertices = np.array([[0.0, 0.0, 0.0], [3.0, 4.0, 0.0], [0.0, 0.0, 12.0]], dtype=np.float32)
     edges = np.array([[0, 1], [0, 2], [1, 2]], dtype=np.int32)
@@ -344,6 +355,27 @@ def test_downsample_3d_points_on_2d_grid() -> None:
     assert downsampled_points.shape == (4, 3)
     assert downsampled_colors is None
     assert np.allclose(expected_points, downsampled_points, rtol=0.0, atol=1e-4)
+
+
+def test_downsample_median_matches_per_cell_np_median() -> None:
+    rng = np.random.default_rng(0)
+    points = rng.uniform(0.0, 6.0, size=(5000, 3)).astype(np.float32)
+    colors = rng.integers(0, 256, size=(5000, 3), dtype=np.uint8)
+    out_points, out_colors = downsample_3d_points_on_2d_grid(
+        points, cell_size=0.3, colors=colors, height_statistic="median", color_statistic="median"
+    )
+    # Per-cell np.median over the same stable cell order.
+    bbox_min = points[:, :2].min(axis=0)
+    counts = np.maximum(np.ceil((points[:, :2].max(axis=0) + 0.3 * 1e-4 - bbox_min) / 0.3), [1, 1]).astype(int)
+    cells = np.floor((1 / 0.3) * (points[:, :2] - bbox_min)).astype(int)
+    cell_ids = cells[:, 1] * counts[0] + cells[:, 0]
+    order = np.argsort(cell_ids, kind="stable")
+    groups = np.split(order, np.flatnonzero(np.diff(cell_ids[order])) + 1)
+    assert len({len(g) % 2 for g in groups}) == 2  # odd and even cell populations
+    np.testing.assert_array_equal(out_points[:, 2], np.array([np.median(points[g, 2]) for g in groups], np.float32))
+    expected_colors = np.array([np.median(colors[g].astype(np.float32), axis=0) for g in groups], dtype=np.uint8)
+    assert out_colors is not None
+    np.testing.assert_array_equal(out_colors, expected_colors, strict=True)
 
 
 def test_downsample_3d_points_on_2d_grid_no_clamp_averages_occupied_cells() -> None:
@@ -776,6 +808,7 @@ def test_build_mesh_grid_mean_uses_cuda_fast_path(monkeypatch: Any) -> None:
     fast_triangles = np.array([[0, 1, 2]], dtype=np.int32)
     fast_colors = np.array([[10, 20, 30], [40, 50, 60], [70, 80, 90]], dtype=np.uint8)
     calls: list[tuple[np.ndarray, np.ndarray | None, float, int, int]] = []
+    consolidations: list[bool] = []
 
     def fake_fast_path(
         in_points: np.ndarray,
@@ -785,8 +818,10 @@ def test_build_mesh_grid_mean_uses_cuda_fast_path(monkeypatch: Any) -> None:
         hole_fill_min_neighbors: int,
         smoothing_passes: int,
         elevation_axis: int,
+        consolidate_flat_blocks: bool = False,
     ) -> _GridMeshCudaResult:
         calls.append((in_points, colors, cell_size, min_points_per_cell, hole_fill_min_neighbors))
+        consolidations.append(consolidate_flat_blocks)
         return _GridMeshCudaResult(
             vertices=fast_vertices,
             triangles=fast_triangles,
@@ -813,6 +848,7 @@ def test_build_mesh_grid_mean_uses_cuda_fast_path(monkeypatch: Any) -> None:
     assert calls[0][2] == 1.0
     assert calls[0][3] == 1
     assert calls[0][4] == 6
+    assert consolidations == [True]
     np.testing.assert_array_equal(vertices, fast_vertices)
     np.testing.assert_array_equal(raw_vertices, fast_vertices)
     np.testing.assert_array_equal(triangles, fast_triangles)
@@ -842,9 +878,12 @@ def test_build_mesh_grid_cuda_fast_path_honors_local_plane_smoothing(monkeypatch
         hole_fill_min_neighbors: int,
         smoothing_passes: int,
         elevation_axis: int,
+        consolidate_flat_blocks: bool = False,
     ) -> _GridMeshCudaResult:
         del colors, cell_size, min_points_per_cell, hole_fill_min_neighbors, elevation_axis
         seen_smoothing_passes.append(smoothing_passes)
+        # Host local-plane smoothing still follows, so the GPU must not consolidate yet.
+        assert not consolidate_flat_blocks
         return _GridMeshCudaResult(
             vertices=in_points.copy(),
             triangles=triangles,
@@ -907,8 +946,11 @@ def test_build_mesh_grid_cuda_smoothing_recomputes_after_normal_filter(monkeypat
         hole_fill_min_neighbors: int,
         smoothing_passes: int,
         elevation_axis: int,
+        consolidate_flat_blocks: bool = False,
     ) -> _GridMeshCudaResult:
         del colors, cell_size, min_points_per_cell, hole_fill_min_neighbors, smoothing_passes, elevation_axis
+        # The host normal-angle filter still follows, so the GPU must not consolidate yet.
+        assert not consolidate_flat_blocks
         pre_smoothed = in_points.copy()
         pre_smoothed[:, 2] = 99.0
         return _GridMeshCudaResult(
@@ -1154,6 +1196,64 @@ def test_smoothing_uses_torch_path_when_extension_is_absent(monkeypatch: Any) ->
     np.testing.assert_allclose(smoothed, expected, atol=1e-6)
 
 
+def test_torch_smoothing_fallback_clamps_zero_length_edges(monkeypatch: Any) -> None:
+    """Coincident edges stay finite on the pure-PyTorch path, with the 1e-8 distance floor."""
+    probe = MagicMock(return_value=None)
+    monkeypatch.setattr(ground_mesh_module, "_try_load_ground_mesh_extension", probe)
+    vertices = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 4.0],
+        ],
+        dtype=np.float32,
+    )
+    edges = np.array([[0, 1], [0, 2]], dtype=np.int32)
+    smoothed = ground_mesh_module._smooth_mesh_along_axis_torch_cuda(
+        vertices,
+        edges,
+        axis=2,
+        smoothness=1.0,
+        num_passes=1,
+        device=torch.device("cpu"),
+    )
+
+    probe.assert_called_once()
+    assert np.isfinite(smoothed).all()
+    eps = np.float32(1.0e-8)
+    dist = np.linalg.norm(vertices[[1, 2]] - vertices[0], axis=1).astype(np.float32)
+    weights = np.float32(1.0) / np.maximum(dist, eps)
+    expected_height = np.sum(weights * vertices[[1, 2], 2]) / np.sum(weights)
+    np.testing.assert_allclose(smoothed[0, 2], expected_height, rtol=1e-5, atol=0.0)
+    np.testing.assert_allclose(smoothed[1, 2], 0.0, atol=0.0)
+    np.testing.assert_allclose(smoothed[2, 2], 0.0, atol=1e-6)
+    np.testing.assert_array_equal(smoothed[:, :2], vertices[:, :2])
+
+
+def test_numpy_smoothing_clamps_zero_length_edges() -> None:
+    """Coincident edges stay finite on the NumPy path and move only along the smoothed axis."""
+    vertices = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 4.0],
+        ],
+        dtype=np.float32,
+    )
+    edges = np.array([[0, 1], [0, 2]], dtype=np.int32)
+
+    smoothed = ground_mesh_module._smooth_mesh_along_axis_numpy(vertices, edges, 2, 1.0, 1)
+
+    assert smoothed.dtype == np.float32
+    assert np.isfinite(smoothed).all()
+    eps = np.float32(1.0e-8)
+    dist = np.linalg.norm(vertices[[1, 2]] - vertices[0], axis=1).astype(np.float32)
+    weights = np.float32(1.0) / np.maximum(dist, eps)
+    expected_height = np.sum(weights * vertices[[1, 2], 2]) / np.sum(weights)
+    np.testing.assert_allclose(smoothed[0, 2], expected_height, rtol=1e-5, atol=0.0)
+    np.testing.assert_array_equal(smoothed[:, :2], vertices[:, :2])
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_smoothing_without_extension_is_repeatable_on_cuda(monkeypatch: Any) -> None:
     monkeypatch.setattr(ground_mesh_module, "_try_load_ground_mesh_extension", lambda: None)
@@ -1315,6 +1415,82 @@ def test_build_mesh_neighbor_average_smoothing_is_repeatable_with_auto_device(mo
     assert np.isfinite(first).all()
 
 
+def test_patch_and_densify_postdensify_smoothing_uses_torch_elevation_average() -> None:
+    """Post-densify smoothing follows the torch elevation average.
+
+    ``patch_and_densify_ground_mesh`` calls ``smooth_mesh_along_axis_torch`` with smoothness
+    1 along the elevation axis for the requested pass count. This test checks that wiring.
+    Against five passes of ``mesh_smoothing_along_axis``, heights on this mesh must agree
+    within 1e-5 m (0.01 mm). That tolerance is a numeric bound, not float32 identity.
+    """
+    vertices = np.array(
+        [
+            [0.0, 0.0, 0.5],
+            [1.0, 0.0, 4.0],
+            [0.0, 2.0, -1.5],
+            [1.0, 2.0, 2.25],
+            [50.0, 50.0, 99.0],
+        ],
+        dtype=np.float32,
+    )
+    triangles = np.array([[0, 1, 2], [1, 3, 2]], dtype=np.int32)
+    colors = np.arange(15, dtype=np.uint8).reshape(5, 3)
+    neighbors, distances = get_vertex_neighbors(vertices, triangles)
+    numpy_reference = vertices
+    for _ in range(5):
+        numpy_reference = mesh_smoothing_along_axis(
+            numpy_reference,
+            neighbors,
+            distances,
+            axis=2,
+            method="neighbor_average",
+        )
+    torch_reference = smooth_mesh_along_axis_torch(
+        vertices,
+        triangles,
+        axis=2,
+        smoothness=1.0,
+        num_passes=5,
+    )
+
+    actual_vertices, actual_triangles, actual_colors = ground_mesh_module.patch_and_densify_ground_mesh(
+        vertices,
+        triangles,
+        colors,
+        drop_floating_components=False,
+        fill_interior_holes=False,
+        densify_max_edge_length=None,
+        postdensify_smooth_passes=5,
+        elevation_axis=2,
+    )
+
+    assert actual_vertices.shape == vertices.shape
+    assert actual_vertices.dtype == np.float32
+    np.testing.assert_array_equal(actual_vertices, torch_reference)
+    # Elevation only: horizontal coordinates stay put, including the isolated vertex.
+    np.testing.assert_array_equal(actual_vertices[:, :2], vertices[:, :2])
+    assert actual_vertices[4, 2] == np.float32(99.0)
+    assert np.isfinite(actual_vertices).all()
+    # Stated bound versus the 1e-8-clamped NumPy average. This is not a float32 identity check.
+    np.testing.assert_allclose(actual_vertices[:, 2], numpy_reference[:, 2], rtol=0.0, atol=1e-5)
+    np.testing.assert_array_equal(actual_triangles, triangles)
+    assert actual_colors is not None
+    np.testing.assert_array_equal(actual_colors, colors)
+
+    vertices_y = vertices[:, [0, 2, 1]]
+    actual_y, _, _ = ground_mesh_module.patch_and_densify_ground_mesh(
+        vertices_y,
+        triangles,
+        colors,
+        drop_floating_components=False,
+        fill_interior_holes=False,
+        densify_max_edge_length=None,
+        postdensify_smooth_passes=5,
+        elevation_axis=1,
+    )
+    np.testing.assert_allclose(actual_y[:, 1], actual_vertices[:, 2], rtol=0.0, atol=1e-6)
+
+
 def test_smooth_mesh_along_axis_isolated_vertex_preserves_height() -> None:
     """A vertex with no neighbors keeps its original height under smoothing."""
     vertices = np.array(
@@ -1442,7 +1618,7 @@ def _make_mock_datasource(sensor_height: float) -> MagicMock:
     T_sensor_rig[2, 3] = sensor_height  # lidar Z in rig frame
 
     lidar_sensor = MagicMock()
-    lidar_sensor.T_sensor_rig = T_sensor_rig
+    lidar_sensor.get_T_sensor_rig.return_value = T_sensor_rig
 
     datasource = MagicMock()
     datasource.lidar_sensors = {"lidar_top": lidar_sensor}
@@ -1519,7 +1695,7 @@ def test_get_nominal_ground_point_under_lidar_non_affine_raises() -> None:
     T_bad[3, 0] = 1.0  # break affine assumption
 
     lidar_sensor = MagicMock()
-    lidar_sensor.T_sensor_rig = T_bad
+    lidar_sensor.get_T_sensor_rig.return_value = T_bad
 
     datasource = MagicMock()
     datasource.lidar_sensors = {"lidar_top": lidar_sensor}

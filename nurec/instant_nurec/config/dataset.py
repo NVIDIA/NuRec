@@ -384,6 +384,18 @@ class BaseNCoreInstantNuRecDatasetConfig(BaseConfigSchema):
         default=True,
         description="Open consolidated Zarr metadata when available.",
     )
+    motion_compensation_method: Literal["exact", "interpolated"] = Field(
+        default="interpolated",
+        description="How lidar / radar point clouds are motion-compensated: 'interpolated' interpolates the per-point "
+        "transformations on an adaptive grid within 1e-5 m of the exact ones (~5x faster), 'exact' evaluates the poses "
+        "at each point timestamp",
+    )
+    motion_compensation_interpolation_tolerance_m: Optional[float] = Field(
+        default=None,
+        gt=0.0,
+        description="Maximum deviation of the 'interpolated' motion compensation from the exact one, in meters "
+        "(ignored for 'exact'); null for NCore's default (1e-5 m)",
+    )
     camera_max_fov_deg: float = Field(
         default=190.0,
         description="For FTheta and OpenCVFishEye camera models, this is used to control the max camera angle, such that "

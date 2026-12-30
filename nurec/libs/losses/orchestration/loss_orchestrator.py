@@ -42,4 +42,11 @@ class LossOrchestrator(Protocol):
         primitive: BaseInstantNuRecPrimitive | None = None,
         supervision_pack: BaseInstantNuRecSupervisionPack | None = None,
         context: DataAndRenderingBatch | None = None,
-    ) -> LossResult: ...
+        camera_views: int = 1,
+    ) -> LossResult:
+        """Compute the losses of one step.
+
+        ``camera_views`` is the number of camera views that the step renders as one camera batch.
+        It is 1 for every other step. The total follows ``camera_view_total``.
+        """
+        ...

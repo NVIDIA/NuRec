@@ -12,13 +12,14 @@ import numpy as np
 from numpy.typing import NDArray
 from PIL import Image as PILImage
 
-from apps.av.aux_gen.device_frame import DeviceFrameContext
+from apps.av.aux_gen.device_frame import CameraImageConditionRequests, DeviceFrameContext
 from apps.av.aux_gen.device_frame_service import (
     DeviceFrameSharedArrayDescriptor,
     PendingDeviceFrame,
     ResolvedDeviceFrame,
     SharedDeviceFrameClient,
 )
+from apps.av.aux_gen.profiling import profile_scope
 from apps.av.aux_gen.segmentation_device_pipeline import (
     MASK2FORMER_PROCESSOR,
     SEMANTIC_LABELS_OUTPUT,
@@ -28,6 +29,13 @@ from apps.av.aux_gen.segmentation_device_pipeline import (
 from apps.av.aux_gen.segmentation_presentation import (
     labels_to_paletted_image,
     save_mask2former_visualization,
+)
+from nurec.utils.pixel_mask_rle import (
+    PIXEL_MASK_SUFFIXES,
+    RLE_MASK_SUFFIX,
+    PixelMaskFormat,
+    save_pixel_mask_rle,
+    write_mask_file_atomically,
 )
 
 
@@ -95,8 +103,11 @@ class AuxiliarySegmentationOutputs:
         processor_name: Device-pipeline processor key enabled for sampled
             frames.
         mask_output: Output-buffer key holding the ``uint8[H, W]`` mask stored
-            as a grayscale PNG.
-        mask_root: Root directory receiving ``<camera_id>/<frame>.png`` masks.
+            in ``mask_format``.
+        mask_root: Root directory receiving ``<camera_id>/<frame>.png`` or
+            ``<camera_id>/<frame>.rle.npz`` masks.
+        mask_format: ``png`` stores grayscale PNGs, ``rle`` stores run-length
+            encoded ``.rle.npz`` files.
         statistics_output: Optional output-buffer key holding per-frame
             counters.
         create_statistics: Optional per-camera counter accumulator factory.
@@ -117,6 +128,7 @@ class AuxiliarySegmentationOutputs:
     processor_name: str
     mask_output: str
     mask_root: Path
+    mask_format: PixelMaskFormat = "png"
     statistics_output: str | None = None
     create_statistics: Callable[[], AuxiliaryFrameStatistics] | None = None
     mask_frames: Mapping[str, frozenset[int]] | None = None
@@ -128,6 +140,11 @@ class AuxiliarySegmentationOutputs:
     instance_dataset_name: str = ""
     instance_method: str = ""
     instance_colors: Mapping[int, tuple[int, int, int]] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        """Reject an unknown mask format before any frame is processed."""
+        if self.mask_format not in PIXEL_MASK_SUFFIXES:
+            raise ValueError(f"mask_format must be one of {tuple(PIXEL_MASK_SUFFIXES)}, got {self.mask_format!r}")
 
 
 class AuxiliarySegmentationOutputHandler(Protocol):
@@ -175,25 +192,29 @@ class SegmentationFrameOutput:
     auxiliary_mask_path: Path | None = None
 
 
+@profile_scope("aux_gen/shared_segmentation:save_auxiliary_mask")
 def save_auxiliary_mask(mask_path: Path, mask: NDArray[np.uint8]) -> None:
-    """Atomically encode and write one auxiliary mask as a grayscale PNG.
+    """Atomically encode and write one auxiliary mask in the format its suffix names.
 
     Args:
-        mask_path: Final PNG destination, which must not already exist.
+        mask_path: Final ``.png`` or ``.rle.npz`` destination, which must not
+            already exist.
         mask: Single-channel uint8 mask to encode.
 
     Raises:
         FileExistsError: If ``mask_path`` already exists.
-        RuntimeError: If Pillow cannot encode or store the temporary PNG.
+        RuntimeError: If the mask cannot be encoded or stored.
+        ValueError: If an RLE mask is not a nonempty 2D uint8 image.
     """
     mask_path.parent.mkdir(parents=True, exist_ok=True)
-    # Existing masks imply stale or mixed output; never silently clobber them.
-    if mask_path.exists():
-        raise FileExistsError(mask_path)
-    temporary = mask_path.with_name(f".{mask_path.stem}.tmp{mask_path.suffix}")
     try:
-        PILImage.fromarray(mask).save(temporary, format="PNG")
-        temporary.replace(mask_path)
+        if mask_path.name.endswith(RLE_MASK_SUFFIX):
+            save_pixel_mask_rle(mask_path, mask)
+        else:
+            write_mask_file_atomically(mask_path, lambda stream: PILImage.fromarray(mask).save(stream, format="PNG"))
+    # Existing masks imply stale or mixed output; never silently clobber them.
+    except FileExistsError:
+        raise
     except OSError as error:
         raise RuntimeError(f"Could not write auxiliary mask: {mask_path}") from error
 
@@ -218,6 +239,7 @@ class SharedSegmentationFrameProcessor:
     auxiliary_sample_indices: frozenset[int] = frozenset()
     camera_id: str | None = None
     camera_frame_range_start: int = 0
+    image_conditions: CameraImageConditionRequests | None = None
     _auxiliary_statistics: AuxiliaryFrameStatistics | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -236,11 +258,20 @@ class SharedSegmentationFrameProcessor:
         enabled_processors = {MASK2FORMER_PROCESSOR} if self.include_mask2former else set()
         if self.auxiliary_outputs is not None and request_id in self.auxiliary_sample_indices:
             enabled_processors.add(self.auxiliary_outputs.processor_name)
+        condition_inputs = (
+            self.image_conditions.inputs.get(self.camera_frame_range_start + request_id)
+            if self.image_conditions is not None
+            else None
+        )
+        if condition_inputs is not None:
+            assert self.image_conditions is not None
+            enabled_processors.add(self.image_conditions.processor_name)
         pending_frame = self.client.submit(
             request_id=request_id,
             enabled_processors=frozenset(enabled_processors),
             image=decoded_image,
             processor_inputs=self.processor_inputs,
+            request_inputs=condition_inputs,
             frame=DeviceFrameContext(
                 self.client.worker_id,
                 request_id,
@@ -311,7 +342,8 @@ class SharedSegmentationFrameProcessor:
             if self.camera_id is None:
                 raise RuntimeError("Auxiliary mask output received without a camera ID")
             source_frame_index = self.camera_frame_range_start + pending_frame.device_frame.request.request_id
-            auxiliary_mask_path = self.auxiliary_outputs.mask_root / self.camera_id / f"{source_frame_index:06d}.png"
+            mask_name = f"{source_frame_index:06d}{PIXEL_MASK_SUFFIXES[self.auxiliary_outputs.mask_format]}"
+            auxiliary_mask_path = self.auxiliary_outputs.mask_root / self.camera_id / mask_name
             self._accumulate_auxiliary_statistics(resolved.outputs)
             if (
                 self.auxiliary_outputs.mask_frames is not None

@@ -129,12 +129,12 @@ def test_projection_handles_scalar_indices_and_checks_float_bounds(monkeypatch: 
 
     import torch
 
-    from ncore.sensors import CameraModel
+    import ncore.sensors
 
     projection = SimpleNamespace(image_points=torch.tensor([xy]), valid_indices=torch.tensor(0))
     monkeypatch.setattr(
-        CameraModel,
-        "from_parameters",
+        ncore.sensors,
+        "camera_model_from_parameters",
         lambda *args, **kwargs: SimpleNamespace(
             world_points_to_image_points_shutter_pose=lambda *args, **kwargs: projection
         ),

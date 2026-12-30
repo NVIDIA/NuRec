@@ -1248,3 +1248,130 @@ class TestComputeActiveTileMaskMatchesMaxPoolReference:
             compute_active_tile_mask(flags_4d, tile_width=8, tile_height=8),
             _reference_active_tile_mask_via_maxpool(flags_4d, tile_width=8, tile_height=8),
         )
+
+
+def _boolean_mask_stamp_reference(
+    ray_flags: torch.Tensor, active_tile_mask: torch.Tensor, mapping: CameraToLidarTileMapping
+) -> torch.Tensor:
+    """The historical stamp, a boolean-mask gather, OR and scatter (``ray_flags[stamp] |= INVALID``), on a copy.
+
+    Kept here as the reference the bit-or stamp must equal bit for bit."""
+    flags = ray_flags.clone()
+    b = active_tile_mask.shape[0]
+    element_to_tile = mapping.element_to_tile
+    per_pixel_active = active_tile_mask.reshape(b, -1)[:, element_to_tile.clamp(min=0)]
+    inactive_rays = (element_to_tile >= 0).unsqueeze(0) & ~per_pixel_active
+    stamp = inactive_rays.unsqueeze(-1) if flags.ndim == 4 else inactive_rays.squeeze(0)
+    flags[stamp] |= RayFlags.INVALID.value
+    return flags
+
+
+class TestBitOrStamping:
+    """The stamp ORs ``INVALID * inactive`` into every flag; OR with 0 keeps a flag, so it must agree with the
+    historical boolean-mask stamp on every bit, including flags that already carry INVALID, other bits, and the sign
+    bit, and it reads nothing back from the GPU."""
+
+    @staticmethod
+    def _random_case(
+        generator: torch.Generator, b: int, h: int, w: int, n_az: int, n_el: int, active_fraction: float
+    ) -> tuple[torch.Tensor, torch.Tensor, CameraToLidarTileMapping]:
+        n_tiles = n_az * n_el
+        # -1 marks unassigned pixels, which must never be stamped.
+        element_to_tile = torch.randint(-1, n_tiles, (h, w), generator=generator, dtype=torch.int64)
+        mapping = _make_mapping(element_to_tile, n_az, n_el)
+        mask = torch.rand((b, n_el, n_az), generator=generator) < active_fraction
+        # Full int32 range: INVALID already set on some rays, every other bit (sign included) random.
+        flags = torch.randint(-(2**31), 2**31 - 1, (b, h, w, 1), generator=generator, dtype=torch.int32)
+        return flags, mask, mapping
+
+    @pytest.mark.parametrize("rank", [2, 4])
+    @pytest.mark.parametrize("b", [1, 2, 3])
+    @pytest.mark.parametrize("active_fraction", [0.0, 0.3, 0.7, 1.0])
+    def test_matches_the_boolean_mask_stamp_bit_for_bit(self, rank: int, b: int, active_fraction: float) -> None:
+        """Random masks, including all tiles inactive (0.0) and all tiles active (1.0), on 4-D and 2-D flags."""
+        if rank == 2 and b != 1:
+            pytest.skip("2-D flags take one frame")
+        generator = torch.Generator().manual_seed(1000 * b + int(100 * active_fraction) + rank)
+        flags, mask, mapping = self._random_case(generator, b, 7, 11, 3, 2, active_fraction)
+        if rank == 2:
+            flags = flags[0, ..., 0].contiguous()  # (H, W)
+        reference = _boolean_mask_stamp_reference(flags, mask, mapping)
+        stamped = flags.clone()
+        _stamp_inactive_lidar_tile_rays_inplace(stamped, mask, mapping)
+
+        assert stamped.dtype == torch.int32 and stamped.shape == flags.shape
+        assert torch.equal(stamped, reference)
+        if active_fraction == 1.0:
+            assert torch.equal(stamped, flags), "an all-active mask must leave every flag unchanged"
+        if active_fraction == 0.0 and rank == 4:
+            assigned = (mapping.element_to_tile >= 0).expand(b, -1, -1).unsqueeze(-1)
+            assert bool(((stamped & RayFlags.INVALID.value) != 0)[assigned].all()), (
+                "an all-inactive mask must stamp INVALID on every assigned ray"
+            )
+            assert torch.equal(stamped[~assigned], flags[~assigned]), "unassigned rays must be untouched"
+
+    def test_in_place_and_existing_bits_kept(self) -> None:
+        element_to_tile = torch.tensor([[0, 1, -1], [2, 3, -1]], dtype=torch.int64)
+        mapping = _make_mapping(element_to_tile, 2, 2)
+        base = (RayFlags.RGB_LABEL | RayFlags.SKY_SEMANTIC | RayFlags.INVALID).value
+        ray_flags = torch.full((1, 2, 3, 1), base, dtype=torch.int32)
+        ray_flags[0, 0, 0, 0] = RayFlags.RGB_LABEL.value  # one ray without INVALID yet
+        storage = ray_flags.data_ptr()
+        mask = torch.zeros((1, 2, 2), dtype=torch.bool)  # every tile inactive
+        _stamp_inactive_lidar_tile_rays_inplace(ray_flags, mask, mapping)
+        assert ray_flags.data_ptr() == storage, "the stamp must write into the caller's tensor"
+        assert ray_flags[0, 0, 0, 0].item() == (RayFlags.RGB_LABEL | RayFlags.INVALID).value
+        assert ray_flags[0, 1, 1, 0].item() == base  # already INVALID: unchanged
+
+    def test_batch_mismatch_rejected_not_broadcast(self) -> None:
+        """A B == 1 mask on B == 2 flags is refused, as a boolean index refuses it; the bit-or must not broadcast."""
+        element_to_tile = torch.tensor([[0, 1, -1], [2, 3, -1]], dtype=torch.int64)
+        mapping = _make_mapping(element_to_tile, 2, 2)
+        mask = torch.zeros((1, 2, 2), dtype=torch.bool)
+        flags = torch.zeros((2, 2, 3, 1), dtype=torch.int32)
+        untouched = flags.clone()
+        with pytest.raises(ValueError, match="does not match ray_flags shape"):
+            _stamp_inactive_lidar_tile_rays_inplace(untouched, mask, mapping)
+        assert torch.equal(untouched, flags)
+
+    def test_2d_rejects_batched_mask(self) -> None:
+        element_to_tile = torch.tensor([[0, 1, -1], [2, 3, -1]], dtype=torch.int64)
+        mapping = _make_mapping(element_to_tile, 2, 2)
+        with pytest.raises(ValueError, match="2D ray_flags require B == 1"):
+            _stamp_inactive_lidar_tile_rays_inplace(
+                torch.zeros((2, 3), dtype=torch.int32),
+                torch.zeros((2, 2, 2), dtype=torch.bool),
+                mapping,
+            )
+
+    def test_public_entry_point_stamps_and_drops_caches(self) -> None:
+        generator = torch.Generator().manual_seed(5)
+        flags, mask, mapping = self._random_case(generator, 2, 6, 8, 2, 3, 0.5)
+        labels = LidarFrameLabels(flags=flags.clone())
+        _ = labels.n_valid_lidar, labels.n_valid_raydrop
+        mark_inactive_lidar_tile_rays_inplace(labels, mask, mapping)
+        assert labels._n_valid_lidar is None and labels._n_valid_raydrop is None
+        assert labels.flags is not None
+        assert torch.equal(labels.flags, _boolean_mask_stamp_reference(flags, mask, mapping))
+        reference = LidarFrameLabels(flags=_boolean_mask_stamp_reference(flags, mask, mapping))
+        assert labels.n_valid_lidar == reference.n_valid_lidar
+        assert labels.n_valid_raydrop == reference.n_valid_raydrop
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="the host-sync check needs a CUDA device")
+    def test_cuda_stamp_does_not_sync(self) -> None:
+        """Under ``set_sync_debug_mode("error")`` the stamp runs without a host sync (a boolean index would raise
+        there: it reads the selected-ray count back to the host), and it equals the boolean-mask stamp."""
+        generator = torch.Generator().manual_seed(11)
+        flags_cpu, mask_cpu, mapping_cpu = self._random_case(generator, 2, 32, 64, 4, 4, 0.5)
+        device = torch.device("cuda")
+        mapping = _make_mapping(mapping_cpu.element_to_tile.to(device), 4, 4)
+        mask = mask_cpu.to(device)
+        stamped = flags_cpu.to(device)
+        torch.cuda.synchronize()
+        previous_mode = torch.cuda.get_sync_debug_mode()
+        try:
+            torch.cuda.set_sync_debug_mode("error")
+            _stamp_inactive_lidar_tile_rays_inplace(stamped, mask, mapping)
+        finally:
+            torch.cuda.set_sync_debug_mode(previous_mode)
+        assert torch.equal(stamped.cpu(), _boolean_mask_stamp_reference(flags_cpu, mask_cpu, mapping_cpu))

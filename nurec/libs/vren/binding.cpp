@@ -266,6 +266,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("world_points_to_image_points_shutter_pose",
           &world_points_to_image_points_shutter_pose_cu);
 
+    m.def("generate_world_rays_shutter_pose_batch", &generate_world_rays_shutter_pose_batch_cu);
+    py::class_<CameraModelBatch>(m, "CameraModelBatch")
+        .def_readonly("storage", &CameraModelBatch::storage);
+    m.def("prepare_camera_models", &prepare_camera_models_cu);
+    m.def("generate_world_rays_from_camera_models", &generate_world_rays_from_camera_models_cu);
     m.def("image_points_to_world_points_shutter_pose",
           &image_points_to_world_points_shutter_pose_cu);
 

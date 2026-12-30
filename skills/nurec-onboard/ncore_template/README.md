@@ -59,23 +59,23 @@ When implementing your converter, use these as working references for the expect
 **1. NCore format documentation (structure of a V4 shard)**  
 The canonical description of the V4 component-store layout is in the NCore docs:
 
-- **[Data formats](https://nvidia.github.io/ncore/data/formats.html)** (including [formats.rst](https://github.com/NVIDIA/ncore/blob/v19.8.5/docs/data/formats.rst) in the NCore repo): component group hierarchy, root-level `sequence_meta_data` and `sequence_timestamp_interval_us`, and the layout of each component type (Poses, Intrinsics, Camera, Lidar, Radar, Cuboids, Masks). It also describes the **itar** (single-file) vs **directory** store options.
+- **[Data formats](https://nvidia.github.io/ncore/data/formats.html)** (including [formats.rst](https://github.com/NVIDIA/ncore/blob/v20.1.0/docs/data/formats.rst) in the NCore repo): component group hierarchy, root-level `sequence_meta_data` and `sequence_timestamp_interval_us`, and the layout of each component type (Poses, Intrinsics, Camera, Lidar, Radar, Cuboids, Masks). It also describes the **itar** (single-file) vs **directory** store options.
 
 Use this to confirm directory structure, attribute names, and array shapes (e.g. poses as 4×4, timestamps in microseconds).
 
 **2. Example V4 data**
 
 - **Template output:** Running the skeleton converter produces minimal but valid V4 under your `--output-dir`. Inspect the resulting directory (or `.zarr.itar` file) and the `{sequence_id}.json` sequence meta to see a concrete example.
-- **NCore test-data-v4:** The NCore repo uses a **test-data-v4** archive (fetched from GitHub Packages in `MODULE.bazel`) as real V4 data in its tests. If you have access to the NCore repo and GitHub Packages (see [NCore CONTRIBUTING](https://github.com/NVIDIA/ncore/blob/v19.8.5/CONTRIBUTING.md)), you can use that archive as another reference.
-- **Reference converters:** The [Waymo](https://github.com/NVIDIA/ncore/blob/v19.8.5/tools/data_converter/waymo/converter.py), [PAI](https://github.com/NVIDIA/ncore/blob/v19.8.5/tools/data_converter/pai/converter.py), and [Colmap](https://github.com/NVIDIA/ncore/blob/v19.8.5/tools/data_converter/colmap/converter.py) converters in the NCore repo produce full V4 output (poses, cameras, lidar, etc.). Running one of them (when you have the source data) gives you a complete example shard to compare against.
+- **NCore test-data-v4:** The NCore repo uses a **test-data-v4** archive (fetched from GitHub Packages in `MODULE.bazel`) as real V4 data in its tests. If you have access to the NCore repo and GitHub Packages (see [NCore CONTRIBUTING](https://github.com/NVIDIA/ncore/blob/v20.1.0/CONTRIBUTING.md)), you can use that archive as another reference.
+- **Reference converters:** The [Waymo](https://github.com/NVIDIA/ncore/blob/v20.1.0/tools/data_converter/waymo/converter.py), [PAI](https://github.com/NVIDIA/ncore/blob/v20.1.0/tools/data_converter/pai/converter.py), and [Colmap](https://github.com/NVIDIA/ncore/blob/v20.1.0/tools/data_converter/colmap/converter.py) converters in the NCore repo produce full V4 output (poses, cameras, lidar, etc.). Running one of them (when you have the source data) gives you a complete example shard to compare against.
 
 **3. Code examples**
 
-- **[components_test.py](https://github.com/NVIDIA/ncore/blob/v19.8.5/ncore/impl/data/v4/components_test.py):** Full example of writing V4 data and extending it with a custom component (`TestDataNewComponent`). Useful for seeing the exact writer calls and store layout in code.
+- **[components_test.py](https://github.com/NVIDIA/ncore/blob/v20.1.0/ncore/impl/data/v4/components_test.py):** Full example of writing V4 data and extending it with a custom component (`TestDataNewComponent`). Useful for seeing the exact writer calls and store layout in code.
 
 ### Step 1: Add a Config subclass
 
-Copy and adapt from `ExampleConverterConfig` in [converter.py](ncore_example/converter.py). Extend `FileBasedDataConverterConfig` and add the same NCore-style options used by the existing NCore converters ([Waymo](https://github.com/NVIDIA/ncore/blob/v19.8.5/tools/data_converter/waymo/converter.py), [Colmap](https://github.com/NVIDIA/ncore/blob/v19.8.5/tools/data_converter/colmap/converter.py), [PAI](https://github.com/NVIDIA/ncore/blob/v19.8.5/tools/data_converter/pai/converter.py)):
+Copy and adapt from `ExampleConverterConfig` in [converter.py](ncore_example/converter.py). Extend `FileBasedDataConverterConfig` and add the same NCore-style options used by the existing NCore converters ([Waymo](https://github.com/NVIDIA/ncore/blob/v20.1.0/tools/data_converter/waymo/converter.py), [Colmap](https://github.com/NVIDIA/ncore/blob/v20.1.0/tools/data_converter/colmap/converter.py), [PAI](https://github.com/NVIDIA/ncore/blob/v20.1.0/tools/data_converter/pai/converter.py)):
 
 - `store_type`: `"itar"` | `"directory"` (default `"itar"`).
 - `component_group_profile`: `"default"` | `"separate-sensors"` | `"separate-all"` (default `"separate-sensors"`).
@@ -96,10 +96,10 @@ Subclass `FileBasedDataConverter` and implement (see `ExampleConverter` in [conv
 Follow the structure of `ExampleConverter.convert_sequence` in [converter.py](ncore_example/converter.py). For each sequence:
 
 1. **Create the writer**  
-   `SequenceComponentGroupsWriter(output_dir_path, store_base_name, sequence_id, sequence_timestamp_interval_us, store_type, generic_meta_data)`. (See the example's `store_writer` setup.)
+   `SequenceComponentGroupsWriter(output_dir_path, store_base_name, sequence_id, sequence_timestamp_interval_us, store_type, zarr_format, generic_meta_data)`. (See the example's `store_writer` setup.)
 
 2. **Component group layout**  
-   Use `ComponentGroupAssignments.create(camera_ids, lidar_ids, radar_ids, point_clouds_ids, camera_labels_ids, profile=...)` so the layout matches what NuRec expects (same pattern as the [Waymo V4 converter](https://github.com/NVIDIA/ncore/blob/v19.8.5/tools/data_converter/waymo/converter.py) and the [skeleton converter](ncore_example/converter.py)).
+   Use `ComponentGroupAssignments.create(camera_ids, lidar_ids, radar_ids, point_clouds_ids, camera_labels_ids, profile=...)` so the layout matches what NuRec expects (same pattern as the [Waymo V4 converter](https://github.com/NVIDIA/ncore/blob/v20.1.0/tools/data_converter/waymo/converter.py) and the [skeleton converter](ncore_example/converter.py)).
 
 3. **Register and use V4 component writers** from `ncore.data.v4` — each in its own `_write_*` method (see the skeleton for the full pattern):
 
@@ -110,7 +110,7 @@ Follow the structure of `ExampleConverter.convert_sequence` in [converter.py](nc
    - **LiDAR** (`_write_lidars`) — `LidarSensorComponent` with direction, distance, intensity, per-ray `timestamp_us`, and **`model_element`** `[N, 2]` `uint16` (row, col) aligned with `store_lidar_intrinsics`. See [LiDAR (spinning models)](#lidar-spinning-models).
    - **Radar** (`_write_radars`) — `RadarSensorComponent` with direction, distance, and timestamps per sweep (not required for NuRec).
    - **Cuboids** (`_write_cuboids`) — `CuboidsComponent` with `CuboidTrackObservation` and `BBox3`.  
-     The skeleton converter demonstrates all of the above with placeholder data. Prefer **`ncore.data.v4`** component writers and `ncore.data` model types for stable surface area; layout helpers such as `ComponentGroupAssignments` and `HalfClosedInterval` may come from **`ncore.impl`** (same as upstream NCore converters—**not** a semver-stable public API; pin `nvidia-ncore` and re-validate after upgrades). See [NCore shared utilities](#ncore-shared-utilities) and [data.v4 API](https://nvidia.github.io/ncore/apis/data.html).
+     The skeleton converter demonstrates all of the above with placeholder data. It imports only NCore's public packages: component writers and `ComponentGroupAssignments` from **`ncore.data.v4`**, model types from `ncore.data`, and `HalfClosedInterval` and the pose helpers from `ncore.geometry`. `ncore.impl` is internal to NCore; don't import from it. See [NCore shared utilities](#ncore-shared-utilities) and [data.v4 API](https://nvidia.github.io/ncore/apis/data.html).
 
 4. **Conventions** (see [NCore conventions](https://nvidia.github.io/ncore/data/conventions.html))
 
@@ -121,7 +121,7 @@ Follow the structure of `ExampleConverter.convert_sequence` in [converter.py](nc
    - First `T_rig_world` is conventionally identity (local world frame).
 
 5. **Timestamp constraints (important)**  
-   The NCore V4 writer enforces these at write time — violating them raises `AssertionError`:
+   The NCore V4 writer enforces these at write time — violating them raises `ValueError`:
 
    - **Sequence interval** – Derive the interval from the sensor that provides the rig trajectory (typically ego-pose or LiDAR timestamps). `HalfClosedInterval.from_start_end(start, end)` sets `stop = end + 1`, giving the half-closed range `[start, stop)`.
    - **Dynamic poses must span the interval** – The first dynamic pose timestamp must equal `interval.start` and the last must equal `interval.stop - 1` (the inclusive end). If other sensors (e.g. cameras) have timestamps slightly outside the pose range, clamp them when writing frames.
@@ -147,7 +147,9 @@ In [converter.py](ncore_example/converter.py)'s CLI section (the merged `cli` Cl
 2. Add subcommand options: `--store-type`, `--profile`, `--sequence-meta` / `--no-sequence-meta` (and any format-specific options).
 3. Build your Config from the shared group options plus subcommand options, then call `YourConverter.convert(config)`.
 
-Shared options (already on the group) include `--root-dir`, `--output-dir`, `--no-cameras`, `--camera-id`, `--no-lidars`, `--lidar-id`, `--no-radars`, `--radar-id`, `--verbose`, `--debug`, `--debug-port`.
+Shared options (already on the group) include `--root-dir`, `--output-dir`, `--no-cameras`, `--camera-id`, `--no-lidars`, `--lidar-id`, `--no-radars`, `--radar-id`, `--verbose`, `--debug`, `--debug-port`, `--zarr-format`.
+
+Keep the storage defaults for NuRec: `--store-type itar` (the recommended production format) and `--zarr-format 2`. Pass `--zarr-format 3` only when every consumer, including the selected NuRec release, uses NCore 20 or later with zarr-python 3.
 
 ### Sequence meta
 
@@ -272,7 +274,7 @@ Data Quality:
 ### Scope
 
 - **`validate`** (the NuRec Onboard platform validator) performs **structural** checks, **NuRec-oriented** readiness (including LiDAR **`model_element`** vs spinning grid), and **data-quality** heuristics. It does **not** replace NuRec's human-facing calibration guidance (see NuRec documentation, _Ensure data quality_) or subsume every training-dataloader invariant.
-- **Official interactive check:** NuRec documentation points to the **NCore Data Sanity Check** notebook (`data_sanity_check.ipynb`) shipped with NCore docs on NGC. Use that notebook **in addition to** this script when you need the full documented workflow.
+- **Official interactive check:** NCore's [Data Sanity Check tutorial](https://nvidia.github.io/ncore/tutorial/data_sanity_check.html) walks through the full documented workflow. Use it **in addition to** this script when you need that workflow.
 - **Pinning:** Ray-bundle field behavior and reader APIs follow the **`nvidia-ncore` version** declared under [deps/pip](deps/pip). After upgrading NCore, re-run `bazel test //...` and both `validate` and `eval` on your sequences.
 
 ### Validation tiers
@@ -286,7 +288,7 @@ The validator runs three tiers of checks and exits 0 on success, 1 on failure:
    - Dynamic pose timestamps strictly increasing
    - Pose coverage warning (first/last timestamps match interval boundaries)
 2. **NuRec Readiness:**
-   - `sequence_id` free of `.`, `/`, and whitespace — sanitize with `sanitize_sequence_id()`. NuRec finds auxiliary stores by truncating the data shard filename at its first `.`, so a dotted ID matches nothing and the reconstruction silently runs without aux data.
+   - `sequence_id` free of path separators and whitespace
    - At least one camera (with intrinsics, camera→rig poses, frame timestamps in interval)
    - Masks component present (NuRec requires it)
    - At least one LiDAR (with spinning intrinsics, lidar→rig poses, frame timestamps in interval, per-ray `model_element` `[N,2]` `uint16` within grid bounds); **`model_element` is always required** here (NCore V4 allows it to be optional; this template targets NuRec)
@@ -479,7 +481,13 @@ The sequence timestamp interval must be derived from the **same source** as the 
 
 ### NCore shared utilities
 
-The NCore repo provides transformation helpers (`ncore.impl.common.transformations`) and sensor model APIs (`ncore.sensors`) used by `validate.py`, `eval.py`, and the upstream Waymo/PAI converters. These live under **`ncore.impl`** (implementation namespace, not semver-stable) — **pin `nvidia-ncore`** and regression-test after upgrades. See [NCore API docs](https://nvidia.github.io/ncore/apis/data.html) and [sensor models](https://nvidia.github.io/ncore/data/sensor_models.html) for details.
+NCore's public packages provide the helpers that `validate.py`, `eval.py`, and the upstream Waymo/PAI converters use:
+
+- **`ncore.geometry`** — `se3_inverse`, `transform_point_cloud`, `transform_bbox`, `is_within_3d_bboxes`, `PoseInterpolator`, `PoseGraphInterpolator`, `MotionCompensator`, `HalfClosedInterval`, and `time_bounds`.
+- **`ncore.sensors`** — `camera_model_from_parameters`, `lidar_model_from_parameters`, and the concrete models such as `RowOffsetStructuredSpinningLidarModel`. Camera unprojections and all projections return a `valid_flag` per point or ray; values where the flag is false are undefined, so mask them out. Rays from row-offset spinning lidar elements are always valid.
+- **`ncore.data.v4`** — component writers and readers, `SequenceMeta`, `ComponentGroupAssignments`, and `SequenceLoaderV4`.
+
+NCore readers return read-only arrays (copy before modifying), pose accessors return the stored dtype, and parameter validation raises `ValueError`. Keep `nvidia-ncore` pinned in `deps/pip/requirements_3_13.in`. See [NCore API docs](https://nvidia.github.io/ncore/apis/data.html) and [sensor models](https://nvidia.github.io/ncore/data/sensor_models.html) for details.
 
 ### Verification checklist
 
@@ -521,4 +529,4 @@ For consistency with NCore:
 - Ruff, 120-char line length (configured in [pyproject.toml](pyproject.toml)).
 - Format: `bazel run //:format`.
 
-See [NCore CONTRIBUTING](https://github.com/NVIDIA/ncore/blob/v19.8.5/CONTRIBUTING.md).
+See [NCore CONTRIBUTING](https://github.com/NVIDIA/ncore/blob/v20.1.0/CONTRIBUTING.md).

@@ -385,11 +385,15 @@ Customer-facing export commands:
 - `export-camera-ground-mesh` uses Delaunay. Flags are `--input`,
   `--output`, `--road-class-id` (repeatable, default 0), and
   `--postprocess/--no-postprocess`.
-- `export-ground-mesh` defaults to Delaunay. `--grid-hole-fill-min-neighbors`
-  (default 6, range 0–8; `0` disables filling) applies when reconstruction uses
-  grid topology. A degenerate mesh (fewer than three vertices, or no triangles)
-  is an error rather than an empty PLY.
-- instant-nurec USDZ ground-mesh export pins Delaunay.
+- `export-ground-mesh` still defaults to Delaunay. Pass `--mesh-topology grid`
+  to opt into the occupied-cell mesh. `--grid-hole-fill-min-neighbors`
+  (default 6, range 0–8; `0` disables filling) applies to grid topology. A degenerate
+  mesh (fewer than three vertices, or no triangles) is an error rather than an empty PLY.
+- Checkpoint artifact ground meshes still default to Delaunay.
+  `checkpoint.artifact.mesh.ground.mesh_topology=grid` opts those into grid.
+  The instant-nurec USDZ ground plane also still defaults to Delaunay;
+  `predict.artifact.mesh.ground.mesh_topology=grid` opts that plane into grid.
+  With grid selected, the plane is a regular 10 m lattice over the same 1 km square.
 
 See [Customize NuRec Configuration](https://docs.nvidia.com/nurec/nurec/configs.html).
 Hosted NuRec links track the latest published docs and may differ from this

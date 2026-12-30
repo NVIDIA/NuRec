@@ -1,0 +1,60 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Free-pose calibration whose camera pose offsets are stepped by the Levenberg-Marquardt pose step (nurec/utils/optim.py
+# PoseLM, nurec/utils/pose_lm.py). Select it with model/calib=free_pose_lm; every argument is a leaf
+# (model.calib.optimizer.args.<name>=...). A copy of free_pose.yaml except the optimizer and lidar (PoseLM steps the
+# camera rows only), so no Adam argument (eps, betas, weight_decay) is merged into the PoseLM arguments.
+# The scheduler keeps free_pose's start gate (alpha 0 before start_global_step, then the warm-up ramp) but not its
+# cosine decay: alpha is flat afterwards. The LM step already shrinks with the residual gradient, and a frame is visited
+# only a few times per run, so a global-step decay would damp its last visits most and depend on the frame's place in
+# the visiting order. kappa 8 is the value of the shipped 15k recipe (car2sim_15k).
+name: free-pose-calib
+start_global_step: 250                     # freeze all estimated parameters until this global optimization step
+skip_first_pose_delta: true                # if enabled, make sure to fix the initial pose globally to maintain a potential geo-spatial map-alignment
+enable_torch_compile: true                 # enable torch.compile for calibration
+
+lidar:
+  enabled: false                           # PoseLM steps the camera pose offsets only
+camera:
+  enabled: true
+
+optimizer:
+  name: pose_lm
+  args:
+    lr: 0.7                                # alpha: fraction of the LM step taken, 0.01 to 1 (not a learning rate)
+    damping: 0.01                          # lambda
+    kappa: 8.0                             # the shipped recipe's value; larger values take shorter steps
+    prior_translation_m: 0.001             # sigma_t: the run-to-run floor, 0.1 cm (NuRec units = metres at target_scale 1)
+    prior_rotation_deg: 0.01               # sigma_r: the run-to-run floor
+    prior_loss_scale: 0.008                # 0.8 b / 3 with a colour residual scale b = 0.03
+    trust_region_px: 1.0                   # RMS pixel motion cap per step, in training pixels (subsampled images:
+                                           # one training pixel spans several full-resolution pixels)
+    trust_region_px_early: 0.5             # cap during a frame's first visit (the first coverage pass), training pixels
+    early_visits: 1
+    min_opacity: 0.5                       # pixels below this opacity have no surface (sky): left out
+    drop_sky: true
+scheduler:
+  name: SequentialLR
+  interval: step
+  milestones:
+    - ${...start_global_step}
+    - ${add:${...start_global_step},${system.warmup_steps}}
+
+  schedulers:
+    - name: ConstantLR # skip until `start_global_step`
+      args:
+        factor: 0.0
+        total_iters: ${.....start_global_step}
+    - name: LinearLR # linear warm-up in the first system.warmup_steps steps
+      interval: step
+      args:
+        start_factor: 0.01
+        end_factor: 1.0
+        total_iters: ${system.warmup_steps}
+    ## Flat alpha after the start gate (see the header): a constant factor of one for the rest of the run.
+    - name: ConstantLR
+      interval: step
+      args:
+        factor: 1.0
+        total_iters: 1

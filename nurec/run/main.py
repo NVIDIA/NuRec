@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2023-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import datetime
 import logging
 import os
 import platform
@@ -13,18 +14,23 @@ import click
 import pytorch_lightning as pl
 import torch
 
+from lightning_fabric import Fabric
+from lightning_fabric.strategies import DDPStrategy as FabricDDPStrategy
+from lightning_fabric.strategies.launchers.subprocess_script import _SubprocessScriptLauncher as FabricScriptLauncher
 from pytorch_lightning.plugins.precision.amp import MixedPrecision
-from pytorch_lightning.strategies import SingleDeviceStrategy, Strategy
+from pytorch_lightning.strategies import Strategy
+from pytorch_lightning.strategies.launchers.subprocess_script import _SubprocessScriptLauncher as TrainerScriptLauncher
 from torch.cuda.amp.grad_scaler import GradScaler
 
 import nurec.systems
 
 from apps.viewer.lightning_viewer import maybe_create_lightning_viewer
 from nurec import __version__
+from nurec.config.nighttime import select_nighttime_overrides
 from nurec.config.nurec import NuRecConfig
 from nurec.config.parse import assert_no_out_dir_override_in_resume, dump_config, parse_typed_config
 from nurec.models.gaussians.initialization_pipeline import configure_initialization, parallel_initialization_eligible
-from nurec.systems.base import BaseSystem, DDPStrategySO
+from nurec.systems.base import BaseSystem, DDPStrategySO, SingleDeviceStrategySO
 from nurec.systems.gaussians import InProcessInstantNuRecInitializer
 from nurec.utils.callbacks import PreemptionInterruptException, make_callbacks, make_logger
 from nurec.utils.glibc_malloc import tune_glibc_malloc
@@ -124,7 +130,7 @@ class _DevicePreservingStrategy(Strategy):
         self.checkpoint_io.teardown()
 
 
-class _SingleDeviceStrategySO(SingleDeviceStrategy, _DevicePreservingStrategy):
+class _SingleDeviceStrategySO(SingleDeviceStrategySO, _DevicePreservingStrategy):
     """Preserve model and optimizer devices for single-device runs."""
 
 
@@ -169,9 +175,7 @@ class MixedPrecisionNoCastPlugin(MixedPrecision):
 def cap_cpu_threads_per_rank(world_size: int, devices_per_node: int) -> None:
     """Split the CPUs evenly between the ranks on a node, unless OMP_NUM_THREADS is already set.
 
-    Lightning starts the other ranks after rank 0 has built the system, and each rank then builds its own at the same
-    time; uncapped, every rank's CPU thread pools span all cores and the ranks can miss the process-group timeout.
-    Ranks inherit the variable.
+    Uncapped CPU thread pools compete for all cores while the ranks build their scene and model.
     """
     if world_size <= 1 or "OMP_NUM_THREADS" in os.environ:
         return
@@ -180,7 +184,38 @@ def cap_cpu_threads_per_rank(world_size: int, devices_per_node: int) -> None:
     torch.set_num_threads(threads)
 
 
-def launch_trainer_loop(config: NuRecConfig, system: BaseSystem, logger: logging.Logger) -> None:
+@contextmanager
+def _launch_ncore_workers(config: NuRecConfig) -> Generator[FabricScriptLauncher | None, None, None]:
+    """Start NCore DDP before scene setup and terminate locally owned workers on an error."""
+    if config.dataset.name != "ncore" or config.trainer.world_size <= 1 or torch.distributed.is_initialized():
+        yield None
+        return
+
+    fabric = Fabric(
+        accelerator="cuda",
+        devices=unpack_optional(config.trainer.device_count),
+        num_nodes=config.trainer.num_nodes,
+        strategy=FabricDDPStrategy(timeout=datetime.timedelta(minutes=config.trainer.nccl_timeout_minutes)),
+    )
+    launcher = fabric.strategy.launcher
+    if not isinstance(launcher, FabricScriptLauncher):
+        raise RuntimeError("Early NCore DDP requires Lightning Fabric's subprocess launcher")
+    try:
+        fabric.launch()
+        yield launcher
+    except BaseException:
+        for process in launcher.procs:
+            # The worker may already be blocked in a CUDA collective.
+            process.kill()
+        raise
+
+
+def launch_trainer_loop(
+    config: NuRecConfig,
+    system: BaseSystem,
+    logger: logging.Logger,
+    early_launcher: FabricScriptLauncher | None,
+) -> None:
     pl_logger = make_logger(config.logger)
 
     # Make the pytorch lightning callback functions
@@ -206,8 +241,6 @@ def launch_trainer_loop(config: NuRecConfig, system: BaseSystem, logger: logging
     if config.trainer.world_size > 1:
         # Customize DDP strategy for Scene Optimization
         # TODO: We should not find unused parameters here. Check later if there is a way around it. Maybe by doing some dummy operation or setting LR to 0.
-        import datetime
-
         nccl_timeout = datetime.timedelta(minutes=config.trainer.nccl_timeout_minutes)
         strategy = _DDPDevicePreservingStrategySO(find_unused_parameters=True, timeout=nccl_timeout)  # type: ignore
     else:
@@ -234,6 +267,16 @@ def launch_trainer_loop(config: NuRecConfig, system: BaseSystem, logger: logging
         detect_anomaly=config.trainer.detect_anomaly,
     )
 
+    if early_launcher is not None:
+        launcher = trainer.strategy.launcher
+        if (
+            not isinstance(launcher, TrainerScriptLauncher)
+            or not launcher.cluster_environment.creates_processes_externally
+        ):
+            raise RuntimeError("Lightning Trainer must reuse the workers started for early NCore DDP")
+        # Lightning forwards signals through its own launcher's process list.
+        launcher.procs.extend(early_launcher.procs)
+
     if config.resume is not None and not os.path.exists(config.resume):
         raise FileNotFoundError(f"Checkpoint {config.resume=} to be resumed does not exist")
 
@@ -257,15 +300,23 @@ def launch_trainer_loop(config: NuRecConfig, system: BaseSystem, logger: logging
     required=True,
 )
 @click.argument("hydra-args", nargs=-1)
+@click.option(
+    "--night-config",
+    type=str,
+    default=None,
+    help="Opt into a configs/nighttime/ overlay using NCore GPS/UTC metadata; auto-resume retains saved settings. Omitted: keep the base config.",
+)
 def main(
     config_name: str,
     hydra_args: list[str],
+    night_config: str | None = None,
 ) -> None:
     """Main entry point for Neural Reconstruction Engine training, validation and testing"""
 
     # The mmap threshold only applies to later allocations, so set it before initialization starts allocating.
     tune_glibc_malloc()
     assert_no_out_dir_override_in_resume(hydra_args)
+    hydra_args = select_nighttime_overrides(config_name, hydra_args, night_config)
     config = parse_typed_config(config_name=config_name, hydra_args=hydra_args)
 
     # Check the resolved path before initialization, without changing export-only config parsing.
@@ -288,6 +339,15 @@ def main(
         if resources is not None:
             configure_initialization(resources, config)
         _run(config, in_process_instant_nurec_initializer=in_process_instant_nurec_initializer)
+
+
+def _require_final_checkpoint_path(n_actual_steps: int, interval: int, save_on_train_epoch_end: bool) -> None:
+    """Reject a rounded interval that cannot save the final training state."""
+    if n_actual_steps % interval != 0 and not save_on_train_epoch_end:
+        raise ValueError(
+            "The final training step is not divisible by the checkpoint interval; "
+            "checkpoint.save_on_train_epoch_end must be enabled to retain the final state."
+        )
 
 
 def _run(
@@ -332,11 +392,14 @@ def _run(
         logger.info(f"Number of training steps: {n_actual_steps}")
         logger.info(f"Checkpoint interval: {config.checkpoint.every_n_train_steps}")
 
+        _require_final_checkpoint_path(
+            n_actual_steps, config.checkpoint.every_n_train_steps, config.checkpoint.save_on_train_epoch_end
+        )
         if n_actual_steps % config.checkpoint.every_n_train_steps != 0:
-            raise ValueError(
-                f"The product of 'max_epochs' and 'n_samples_per_epoch' ({n_actual_steps}) is not divisible by "
-                f"'checkpoint.every_n_train_steps' ({config.checkpoint.every_n_train_steps}). This means no "
-                f"checkpoint will be saved at the end of training."
+            logger.info(
+                f"Final raw step {n_actual_steps} is not divisible by checkpoint interval "
+                f"{config.checkpoint.every_n_train_steps}; retain native interval rounding and "
+                "save_on_train_epoch_end/save_last for the final full-state checkpoint."
             )
         if config.checkpoint.every_n_train_steps > n_actual_steps:
             raise ValueError(
@@ -369,17 +432,17 @@ def _run(
 
     cap_cpu_threads_per_rank(config.trainer.world_size, unpack_optional(config.trainer.device_count))
 
-    # Make the system
-    checkpoint = None if (not config.resume_weights_only or not config.resume) else config.resume
-    system = nurec.systems.make(
-        config.system.name,
-        config,
-        load_from_checkpoint=checkpoint,
-        in_process_instant_nurec_initializer=in_process_instant_nurec_initializer,
-    )
-
     try:
-        launch_trainer_loop(config, system, logger)
+        with _launch_ncore_workers(config) as early_launcher:
+            # NCore loads the scene and shares cuboid tracks during system construction.
+            checkpoint = None if (not config.resume_weights_only or not config.resume) else config.resume
+            system = nurec.systems.make(
+                config.system.name,
+                config,
+                load_from_checkpoint=checkpoint,
+                in_process_instant_nurec_initializer=in_process_instant_nurec_initializer,
+            )
+            launch_trainer_loop(config, system, logger, early_launcher)
     except PreemptionInterruptException as e:
         rank_zero_info(f"Preemption detected: {e}. Exiting with code 1.")
         sys.exit(1)

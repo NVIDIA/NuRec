@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import warnings
 
-from collections.abc import Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
 import gsplat
@@ -23,6 +23,7 @@ from gsplat.strategy import (
     apply_plan,
     plan_addition,
     plan_relocation,
+    sample_mcmc_relocation,
 )
 
 from nurec.models.base import BaseModel
@@ -94,6 +95,56 @@ def perturb_positions(
     )
 
 
+def perturb_positions_layers(
+    *,
+    positions: Sequence[torch.Tensor],
+    quats: Sequence[torch.Tensor],
+    scales: Sequence[torch.Tensor],
+    opacities: Sequence[torch.Tensor],
+    noise_scales: Sequence[float],
+    generator: torch.Generator,
+    cuboid_dimensions: Sequence[torch.Tensor | None],
+) -> None:
+    """Add covariance-shaped noise to several layers' positions in place.
+
+    The noise is one draw of all layers' rows from ``generator``, given to the layers in list order.
+    """
+    import gsplat.strategy as gsplat_strategy
+
+    perturb_layers = getattr(gsplat_strategy, "perturb_positions_layers", None)
+    if perturb_layers is not None:
+        perturb_layers(
+            positions,
+            quats,
+            scales,
+            opacities,
+            noise_scales,
+            generator=generator,
+            cuboid_dimensions=cuboid_dimensions,
+            # A layer the native call cannot take, such as a strided checkpoint shard, is perturbed on its own.
+            on_ineligible="skip",
+        )
+        return
+    # This gsplat build perturbs one layer per call.
+    if not positions:
+        return
+    rows = sum(layer.shape[0] for layer in positions)
+    noise = torch.randn((rows, 3), device=positions[0].device, dtype=positions[0].dtype, generator=generator)
+    first_row = 0
+    for layer in range(len(positions)):
+        layer_rows = positions[layer].shape[0]
+        gsplat_strategy.perturb_positions(
+            positions=positions[layer],
+            quats=quats[layer],
+            scales=scales[layer],
+            opacities=opacities[layer],
+            noise_scale=noise_scales[layer],
+            noise=noise[first_row : first_row + layer_rows],
+            cuboid_dimensions=cuboid_dimensions[layer],
+        )
+        first_row += layer_rows
+
+
 def update_invisible_steps(
     counters: torch.Tensor,
     seen_mask: torch.Tensor,
@@ -157,6 +208,15 @@ def _build_owners(
         if row_parameters is None:
             raise RuntimeError(f"{layer_id} has unmaterialized MCMC row parameters")
         live_parameters = {_NUREC_TO_MCMC_SPLAT.get(name, name): value for name, value in row_parameters.items()}
+        # GaussianScene is not an nn.Module, so its structural tensors do not
+        # follow Lightning's later module-device transfer.  Rebind the cached
+        # scene after that transfer while preserving the exact live Parameter
+        # objects owned by NRE and its optimizers.
+        splat_device = live_parameters["means"].device
+        if scene.component_index.device != splat_device:
+            scene = model.refresh_mcmc_scene(layer_id)
+            if scene is None:
+                raise RuntimeError(f"{layer_id} has no materialized MCMC scene after device refresh")
         row_count = model.get_num_gaussians()
         if (
             scene.id != layer_id
@@ -220,6 +280,87 @@ def _build_owners(
     return tuple(owners), snapshots
 
 
+# Fresh `gaussian_unique_ids` minted during MCMC topology updates: a flag bit above every initial id (those are
+# global row indices), then the allocation generation, the training step, the rank, and a per-(step, rank)
+# counter. Ids are unique across ranks and steps without any collective, so topology updates stay rank-local (a
+# rank with nothing to relocate simply mints nothing). The generation advances on every checkpoint load: a
+# weights-only restart replays the step schedule from 0, and without it would re-mint ids that Gaussians saved
+# in the checkpoint still hold. The ids are sparse; AnchorLoss resolves them by sorted search, not a dense table.
+_FRESH_ID_FLAG = 1 << 62
+_FRESH_ID_GENERATION_BITS = 8
+_FRESH_ID_STEP_BITS = 20
+_FRESH_ID_RANK_BITS = 10
+_FRESH_ID_COUNTER_BITS = 24
+FRESH_UNIQUE_ID_GENERATION_CHECKPOINT_KEY = "system.checkpoint.fresh_unique_id_generation"
+
+
+def fresh_unique_id_generation(models: Iterable[BaseGaussianModel]) -> int:
+    """Return the allocation generation to save in a checkpoint of ``models``."""
+    return max((model.fresh_unique_id_generation for model in models), default=0)
+
+
+def checkpointed_fresh_unique_id_generation(state_dict: Mapping[str, torch.Tensor]) -> int:
+    """Return the highest generation field among the fresh ids ``state_dict`` holds or references, 0 if none.
+
+    Ids minted before the generation field existed (24 step bits above a 28-bit counter) decode to a generation
+    field of ``step >> 16``, so moving past this field keeps new ids clear of them as well.
+    """
+    generation = 0
+    for name, ids in state_dict.items():
+        if not name.endswith(("gaussian_unique_ids", "gaussian_anchor_ids")) or ids.dtype != torch.int64:
+            continue
+        fresh_ids = ids[ids >= _FRESH_ID_FLAG]
+        if fresh_ids.numel():
+            fields = (fresh_ids >> (_FRESH_ID_STEP_BITS + _FRESH_ID_RANK_BITS + _FRESH_ID_COUNTER_BITS)) & (
+                (1 << _FRESH_ID_GENERATION_BITS) - 1
+            )
+            generation = max(generation, int(fields.max()))
+    return generation
+
+
+def restore_fresh_unique_id_generation(models: Iterable[BaseGaussianModel], saved_generation: int | None) -> None:
+    """Move ``models`` to the generation after the checkpoint's, so ids minted from now on cannot repeat its ids.
+
+    Checkpoints without the key predate the generation field; their ids decode as generation 0.
+    """
+    generation = (saved_generation or 0) + 1
+    if generation >= 1 << _FRESH_ID_GENERATION_BITS:
+        raise ValueError(
+            f"cannot restore unique Gaussian id generation {generation}: more than "
+            f"{(1 << _FRESH_ID_GENERATION_BITS) - 1} checkpoint loads in one lineage"
+        )
+    for model in models:
+        model.fresh_unique_id_generation = generation
+        model.fresh_unique_id_cursor = (-1, 0)
+
+
+def _mint_unique_ids(model: BaseGaussianModel, count: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+    """Return ``count`` unique ids for rows of ``model`` copied from another row at ``model.fresh_unique_id_step``."""
+    generation = model.fresh_unique_id_generation
+    step = model.fresh_unique_id_step
+    rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+    cursor_step, next_counter = model.fresh_unique_id_cursor
+    if cursor_step != step:
+        next_counter = 0
+    if (
+        not 0 <= generation < 1 << _FRESH_ID_GENERATION_BITS
+        or not 0 <= step < 1 << _FRESH_ID_STEP_BITS
+        or rank >= 1 << _FRESH_ID_RANK_BITS
+    ):
+        raise ValueError(f"cannot mint unique Gaussian ids in generation {generation} at step {step} on rank {rank}")
+    if next_counter + count > 1 << _FRESH_ID_COUNTER_BITS:
+        raise ValueError(f"more than {1 << _FRESH_ID_COUNTER_BITS} unique Gaussian ids minted at step {step}")
+    first = (
+        _FRESH_ID_FLAG
+        | generation << (_FRESH_ID_STEP_BITS + _FRESH_ID_RANK_BITS + _FRESH_ID_COUNTER_BITS)
+        | step << (_FRESH_ID_RANK_BITS + _FRESH_ID_COUNTER_BITS)
+        | rank << _FRESH_ID_COUNTER_BITS
+        | next_counter
+    )
+    model.fresh_unique_id_cursor = (step, next_counter + count)
+    return torch.arange(first, first + count, dtype=dtype, device=device)
+
+
 def _publish_owner_updates(
     owner_updates: tuple[MCMCOwnerUpdate, ...],
     snapshots: Mapping[str, _OwnerSnapshot],
@@ -242,6 +383,30 @@ def _publish_owner_updates(
 
         for name, old_buffer in snapshot.buffers.items():
             replacement_buffer = old_buffer[update.source_row_map].detach()
+            if name == "gaussian_unique_ids":
+                # A cloned/sampled Gaussian must NOT inherit its source's unique id: the generic
+                # old_buffer[source_row_map] gather copies the source id into every row that COPIES another
+                # row, making gaussian_unique_ids non-unique after densification. AnchorLoss's id lookup then
+                # resolves a duplicated id to an arbitrary one of its rows, anchoring camera Gaussians to the
+                # wrong position -- silently, with no error, just worse results.
+                #
+                # A row needs a fresh id exactly when it SHARES its source row with another row: within each
+                # group of rows gathering the same source, one row keeps the original id and the rest are
+                # copies. This covers both densification paths:
+                #   - sample_add:  an appended row copies a source that the source row itself also retains.
+                #   - relocation:  a dead row is overwritten in place from an alive source. The row count is
+                #                  unchanged, so an `index >= retained_count` test sees nothing appended and
+                #                  would leave the duplicate id in place.
+                # A pure move/compaction (every source gathered exactly once) keeps its ids, as it must.
+                sources = update.source_row_map.to(replacement_buffer.device)
+                sorted_sources, order = torch.sort(sources, stable=True)
+                needs_fresh_id = torch.zeros(sources.shape[0], dtype=torch.bool, device=replacement_buffer.device)
+                if sources.numel() > 1:
+                    needs_fresh_id[order[1:]] = sorted_sources[1:] == sorted_sources[:-1]
+                if needs_fresh_id.any():
+                    replacement_buffer[needs_fresh_id] = _mint_unique_ids(
+                        model, int(needs_fresh_id.sum()), replacement_buffer.dtype, replacement_buffer.device
+                    )
             if BaseModel.is_sharded(old_buffer):
                 BaseModel.mark_as_sharded(replacement_buffer)
             setattr(model, name, replacement_buffer)
@@ -279,7 +444,14 @@ def _apply_and_publish(
     # it must not latch the publication-failure guard used for partial writes.
     for layer_id in selected.layer_ids:
         recycled_rows = None if recycled_rows_by_owner is None else recycled_rows_by_owner.get(layer_id)
-        selected.gaussians_nodes[layer_id].validate_mcmc_row_update(recycled_rows)
+        if recycled_rows is not None:
+            if len(owners) != 1:
+                raise ValueError("recycled-slot relocation requires one owner")
+            selected.gaussians_nodes[layer_id].validate_mcmc_row_update(
+                recycled_rows, source_row_map=plan.replacement_rows, retained_count=int(plan.keep.sum().item())
+            )
+        else:
+            selected.gaussians_nodes[layer_id].validate_mcmc_row_update(None)
 
     try:
         owner_updates = apply_plan(owners, plan)
@@ -509,6 +681,7 @@ def _relocate_gaussians_impl(
     invisible_steps: torch.nn.ParameterDict | None,
     source_weights_by_owner: Mapping[str, torch.Tensor] | None = None,
     reindex_values_by_owner: Mapping[str, torch.Tensor] | None = None,
+    on_applied: Callable[[MCMCRowPlan], None] | None = None,
 ) -> tuple[bool, dict[str, torch.Tensor] | None]:
     """Plan, apply, and publish one stateless multi-owner relocation."""
     owners, snapshots = _build_owners(selected, invisible_steps)
@@ -541,6 +714,8 @@ def _relocate_gaussians_impl(
     owner_updates = _apply_and_publish(selected, owners, snapshots, plan, invisible_steps)
     if reindex_values is not None:
         reindex_values = _reindex_values(reindex_values, owner_updates)
+    if on_applied is not None:
+        on_applied(plan)
     return True, reindex_values
 
 
@@ -555,8 +730,15 @@ def relocate_gaussians(
     generator: torch.Generator,
     invisible_steps: torch.nn.ParameterDict | None,
     source_weights_by_owner: Mapping[str, torch.Tensor] | None = None,
+    on_applied: Callable[[MCMCRowPlan], None] | None = None,
 ) -> bool:
-    """Plan, apply, and publish one stateless multi-owner relocation."""
+    """Plan, apply, and publish one stateless multi-owner relocation.
+
+    ``source_weights_by_owner`` (None by default) samples the replacement donors by NRE's TamingGS-inspired proxy
+    score instead of gsplat's opacity-proportional planner.
+    ``on_applied`` (off by default) is handed the applied plan once it is published, so per-row state held outside the
+    layers can follow the plan's keep mask; it is not called when there is no plan.
+    """
     changed, _ = _relocate_gaussians_impl(
         selected,
         dead_by_owner=dead_by_owner,
@@ -566,6 +748,7 @@ def relocate_gaussians(
         generator=generator,
         invisible_steps=invisible_steps,
         source_weights_by_owner=source_weights_by_owner,
+        on_applied=on_applied,
     )
     return changed
 
@@ -582,8 +765,12 @@ def relocate_gaussians_and_reindex(
     invisible_steps: torch.nn.ParameterDict | None,
     source_weights_by_owner: Mapping[str, torch.Tensor],
     reindex_values_by_owner: Mapping[str, torch.Tensor],
+    on_applied: Callable[[MCMCRowPlan], None] | None = None,
 ) -> tuple[bool, dict[str, torch.Tensor]]:
-    """Relocate and reindex caller sidecars through gsplat's published row maps."""
+    """Relocate and reindex caller sidecars through gsplat's published row maps.
+
+    ``on_applied`` as in :func:`relocate_gaussians`.
+    """
     changed, reindexed = _relocate_gaussians_impl(
         selected,
         dead_by_owner=dead_by_owner,
@@ -594,6 +781,7 @@ def relocate_gaussians_and_reindex(
         invisible_steps=invisible_steps,
         source_weights_by_owner=source_weights_by_owner,
         reindex_values_by_owner=reindex_values_by_owner,
+        on_applied=on_applied,
     )
     assert reindexed is not None
     return changed, reindexed
@@ -608,8 +796,12 @@ def relocate_gaussians_grouped(
     min_opacity: float,
     generator: torch.Generator,
     invisible_steps: torch.nn.ParameterDict | None,
+    on_applied: Callable[[MCMCRowPlan], None] | None = None,
 ) -> int:
-    """Sample each donor group independently, then publish one owner update."""
+    """Sample each donor group independently, then publish one owner update.
+
+    ``on_applied`` (off by default) is handed the combined plan once it is published, as in ``relocate_gaussians``.
+    """
     owners, snapshots = _build_owners(selected, invisible_steps)
     if len(owners) != 1:
         raise ValueError("grouped relocation requires exactly one MCMC owner")
@@ -674,6 +866,8 @@ def relocate_gaussians_grouped(
         invisible_steps,
         recycled_rows_by_owner={layer_id: torch.cat(recycled_rows)},
     )
+    if on_applied is not None:
+        on_applied(combined_plan)
     return int(combined_dead_mask.sum().item())
 
 
@@ -687,12 +881,15 @@ def add_gaussians(
     generator: torch.Generator,
     invisible_steps: torch.nn.ParameterDict | None,
     source_weights_by_owner: Mapping[str, torch.Tensor] | None = None,
-) -> bool:
+) -> MCMCRowPlan | None:
     """Plan, apply, and publish one stateless multi-owner addition.
 
     ``source_weights_by_owner=None`` deliberately uses gsplat's original
     opacity-proportional path. Supplying weights enables NRE's opt-in TamingGS-inspired proxy
     parent score while preserving gsplat's row-plan application contract.
+
+    Returns the applied plan, or None when there was nothing to add. The plan's ``source_indices`` are the parents of
+    the appended rows, as positions in the pooled row order of ``selected.layer_ids``.
     """
     owners, snapshots = _build_owners(selected, invisible_steps)
     if source_weights_by_owner is None:
@@ -715,6 +912,109 @@ def add_gaussians(
             generator=generator,
         )
     if plan is None:
-        return False
+        return None
     _apply_and_publish(selected, owners, snapshots, plan, invisible_steps)
-    return True
+    return plan
+
+
+def pooled_sampling_inputs(owners: tuple[MCMCOwner, ...]) -> tuple[torch.Tensor, torch.Tensor]:
+    """The activated opacities ``(P,)`` and scales ``(P, 3)`` gsplat's addition planner samples from.
+
+    This copies gsplat's private preparation exactly: the owners' opacity logits and log scales concatenated in owner
+    order, then the sigmoid of the logits and the exponential of the log scales clamped below at the dtype's ``tiny``.
+    ``mcmc_donor_eligibility_test`` checks that a candidate set holding every row reproduces gsplat's own addition
+    (with a stand-in sampler on both sides).
+    """
+    opacity_logits = torch.cat([owner.scene.splats["opacities"].detach().reshape(-1) for owner in owners])
+    log_scales = torch.cat([owner.scene.splats["scales"].detach() for owner in owners])
+    activated_scales = torch.exp(log_scales)
+    activated_scales.clamp_min_(torch.finfo(activated_scales.dtype).tiny)
+    return torch.sigmoid(opacity_logits), activated_scales
+
+
+@torch.no_grad()
+def build_candidate_addition_plan(
+    opacities: torch.Tensor,
+    scales: torch.Tensor,
+    *,
+    candidates: torch.Tensor,
+    count: int,
+    binoms: torch.Tensor,
+    min_opacity: float,
+    generator: torch.Generator | None,
+) -> MCMCRowPlan | None:
+    """Draw ``count`` parents from the pooled rows ``candidates`` marks with gsplat's own sampler (opacity-weighted,
+    with replacement) and build one addition plan (every row kept). One draw holds every occurrence, so each parent's
+    revised opacity and scale come from its whole count.
+
+    Returns None when nothing can be drawn anywhere (count 0 or no opacity in the pool), as gsplat's planner does.
+    Refuses a candidate set without opacity while the pool has some: the caller keeps the donor pool non-empty.
+    """
+    pool_rows = int(opacities.shape[0])
+    if candidates.shape != (pool_rows,) or candidates.dtype != torch.bool or candidates.device != opacities.device:
+        raise ValueError(f"candidates must be a bool ({pool_rows},) tensor on {opacities.device}")
+    if count == 0 or not bool(opacities.any().item()):
+        return None
+    candidate_indices = torch.where(candidates)[0]
+    if candidate_indices.numel() == 0 or not bool(opacities[candidate_indices].any().item()):
+        raise RuntimeError(
+            f"candidate addition: {candidate_indices.numel()} candidate parents of {pool_rows} rows and none with "
+            "opacity; the donor pool must never be empty"
+        )
+    drawn = sample_mcmc_relocation(
+        opacities=opacities,
+        scales=scales,
+        num_samples=count,
+        binoms=binoms,
+        candidate_indices=candidate_indices,
+        min_opacity=min_opacity,
+        generator=generator,
+    )
+    if drawn.sampled_indices.numel() != count:
+        raise RuntimeError(f"candidate addition: the sampler returned {drawn.sampled_indices.numel()} of {count} draws")
+    return MCMCRowPlan(
+        operation=MCMCOperation.ADDITION,
+        keep=torch.ones(pool_rows, dtype=torch.bool, device=opacities.device),
+        source_indices=drawn.sampled_indices,
+        revised_opacities=drawn.revised_opacities,
+        revised_scales=drawn.revised_scales,
+        storage_min_opacity=float(min_opacity),
+    )
+
+
+@torch.no_grad()
+def add_gaussians_from_candidates(
+    selected: SelectedGaussianNodes,
+    *,
+    count: int,
+    candidates: torch.Tensor,
+    binoms: torch.Tensor,
+    min_opacity: float,
+    generator: torch.Generator,
+    invisible_steps: torch.nn.ParameterDict | None,
+) -> MCMCRowPlan | None:
+    """:func:`add_gaussians` with the parents drawn only from the pooled rows ``candidates`` marks (over the rows of
+    ``selected.layer_ids`` in that order). Returns the applied plan, or None when nothing was added."""
+    owners, snapshots = _build_owners(selected, invisible_steps)
+    expected_rows = sum(selected.layer_num_gaussians[layer_id] for layer_id in selected.layer_ids)
+    opacities, scales = pooled_sampling_inputs(owners)
+    if int(opacities.shape[0]) != expected_rows:
+        raise RuntimeError(
+            f"candidate addition: the pooled owners hold {int(opacities.shape[0])} rows, the selected layers "
+            f"{expected_rows}"
+        )
+    if candidates.shape != (expected_rows,):
+        raise ValueError(f"candidates cover {tuple(candidates.shape)} rows, the selected layers {expected_rows}")
+    plan = build_candidate_addition_plan(
+        opacities,
+        scales,
+        candidates=candidates.to(device=opacities.device),
+        count=count,
+        binoms=binoms,
+        min_opacity=min_opacity,
+        generator=generator,
+    )
+    if plan is None:
+        return None
+    _apply_and_publish(selected, owners, snapshots, plan, invisible_steps)
+    return plan

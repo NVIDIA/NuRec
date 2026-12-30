@@ -40,7 +40,9 @@ def _probed_horizontal_half_fov_rad(params: FThetaCameraModelParameters) -> floa
     camera_model = camera_model_from_parameters(params, device="cpu")
     cy = float(params.principal_point[1])
     image_points = torch.tensor([[0.0, cy], [float(params.resolution[0]), cy]])
-    rays = torch.nn.functional.normalize(camera_model.image_points_to_camera_rays(image_points.float()), dim=-1)
+    rays = torch.nn.functional.normalize(
+        camera_model.image_points_to_camera_rays(image_points.float()).camera_rays, dim=-1
+    )
     return float(torch.min(torch.arccos(rays[:, 2])).item())
 
 

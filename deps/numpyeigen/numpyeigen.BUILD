@@ -26,7 +26,7 @@ cc_library(
     includes = ["src"],
     deps = [
         "@eigen",
-        "@numpyeigen_pybind11//:pybind11",
+        "@pybind11//:pybind11",
         "@nurec_pip_deps//numpy:numpy_headers",
     ],
 )

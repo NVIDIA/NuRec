@@ -35,6 +35,7 @@ from nurec.instant_nurec.predict.export_ply import build_ply_gaussian_loader
 from nurec.instant_nurec.predict.prediction_runner import InstantNuRecPredictionRunner
 from nurec.models.gaussians.utils import PLYGaussianLoader
 from nurec.utils.batch import InstantNuRecDataBatch
+from nurec.utils.checkpoint_strategy import checkpoint_load_strategy
 
 
 log = logging.getLogger(__name__)
@@ -149,7 +150,7 @@ def _generate(config: InstantNuRecConfig, datasource: NCOREDataSource) -> PLYGau
             fabric = Fabric(
                 accelerator="cuda",
                 devices=[device.index],
-                strategy="auto",
+                strategy=checkpoint_load_strategy(device),
                 precision=precision,
             )
             datamodule = InstantNuRecPredictDataModule(config, seed=config.seed)

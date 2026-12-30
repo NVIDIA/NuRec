@@ -24,6 +24,7 @@ py_library(
     deps = [
         "//nurec/config:pylib",
         "//nurec/utils:pylib",
+        "//nurec/utils:pylib_checkpoint_transfer",
         "//nurec/utils:pylib_schedulers",
         "//nurec/utils:pylib_types",
         "@harmonizer//:pylib",

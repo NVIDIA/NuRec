@@ -235,6 +235,31 @@ class TestExportKelvinPly:
         assert result.road_mask is None
         assert result.sky_mask is None
 
+    @pytest.mark.parametrize("fusion_mode", ["average", "kl_optimal"])
+    def test_voxelized_semantic_ties_export_first_source_masks(self, fusion_mode):
+        primitives = self._make_kelvin_primitive_with_semantics(6)
+        layer = primitives.static_layer
+        layer.positions = torch.tensor([[0.0, 0, 0], [0.0, 0, 0], [1.0, 0, 0], [1.0, 0, 0], [2.0, 0, 0], [2.0, 0, 0]])
+        layer.semantic_class = torch.tensor(
+            [
+                KelvinSemanticClass.ROAD,
+                KelvinSemanticClass.SKY,
+                KelvinSemanticClass.SKY,
+                KelvinSemanticClass.ROAD,
+                KelvinSemanticClass.OTHERS,
+                KelvinSemanticClass.ROAD,
+            ],
+            dtype=torch.uint8,
+        ).unsqueeze(-1)
+        primitives.static_layer = layer.voxelize(1.0, fusion_mode=fusion_mode)
+
+        result = export_kelvin_ply(_make_default_export_config(), primitives)
+
+        assert result.road_mask is not None
+        assert result.sky_mask is not None
+        assert result.road_mask.tolist() == [1, 0, 0]
+        assert result.sky_mask.tolist() == [0.0, 1.0, 0.0]
+
     def test_road_mask_from_semantic_class(self):
         """road_mask is derived from semantic_class == ROAD."""
         primitives = self._make_kelvin_primitive_with_semantics(5)

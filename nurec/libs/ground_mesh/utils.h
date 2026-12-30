@@ -26,6 +26,19 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> build_grid_mesh_mean_cu(
     const int min_points_per_cell,
     const int hole_fill_min_neighbors);
 
+// Replaces flat, fully occupied 4x4 and 2x2 blocks of a grid mesh with center fans.
+//
+// The fan of every merged block stays within a tenth of a cell of the input surface everywhere,
+// and the XY footprint is unchanged.
+//
+// Returns:
+//   keep_ids:  (V',) int64 CUDA tensor of input vertex indices to keep, ascending.
+//   triangles: (T', 3) int32 CUDA tensor indexing the kept vertices.
+std::tuple<torch::Tensor, torch::Tensor> consolidate_flat_grid_mesh_cu(
+    const torch::Tensor& vertices,
+    const torch::Tensor& triangles,
+    const double cell_size);
+
 torch::Tensor smooth_mesh_along_axis_cu(
     const torch::Tensor& vertices,
     const torch::Tensor& edges,

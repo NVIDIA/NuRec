@@ -113,6 +113,16 @@ normal:
   reduce:
     name: mean
   lambda_: 0.0  # disabled by default - suggested default weight is 0.1 when enabled 
+depth_normal_consistency:
+  fn: normal_cosine
+  reduce:
+    name: mean
+  lambda_: 0.0  # Requires the new gsplat loss API and camera normal/distance outputs.
+  start_step: 7000
+  depth_normal_min_opacity: 0.5
+  depth_normal_max_relative_depth_jump: 0.1
+  depth_normal_detach_depth: false
+  semantic_classes: null  # DN: null selects all eligible pixels; [] selects none.
 gaussian_flatten:
   fn: abs
   reduce:

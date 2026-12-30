@@ -6,10 +6,11 @@ from enum import Enum
 from typing import Annotated, Any, Literal, Optional, Self
 
 from omegaconf import DictConfig, open_dict
-from pydantic import ConfigDict, model_validator
+from pydantic import ConfigDict, field_validator, model_validator
 
 from nurec.config.base_schema import BaseConfigSchema, Field, PerSensor
-from nurec.config.optim import OptimizerConfig, SchedulerConfig
+from nurec.config.component_only import BACKGROUND_LAYER_ID
+from nurec.config.optim import OptimizerConfig, PoseLMOptimizerConfig, SchedulerConfig
 
 
 class RendererBackend(Enum):
@@ -70,9 +71,22 @@ class CalibConfig(BaseConfigSchema):
     rig_trajectory: RigTrajectoryCalibConfig | None = None
     camera_extrinsics: CameraExtrinsicsCalibConfig | None = None
 
-    # Optimizer and scheduler configs
-    optimizer: OptimizerConfig | None = None
+    # Optimizer and scheduler configs. ``name: pose_lm`` selects the Levenberg-Marquardt pose step
+    # (configs/model/calib/free_pose_lm.yaml), whose arguments are typed and refuse unknown leaves.
+    optimizer: Annotated[OptimizerConfig | PoseLMOptimizerConfig, Field(discriminator="name")] | None = None
     scheduler: SchedulerConfig | None = None
+
+    @model_validator(mode="after")
+    def _validate_pose_lm(self) -> "CalibConfig":
+        if isinstance(self.optimizer, PoseLMOptimizerConfig):
+            if self.name not in ("free-pose-calib", "skip-calib"):
+                raise ValueError(f"calib.optimizer.name=pose_lm steps free-pose offsets; calib.name is {self.name!r}")
+            if self.lidar.enabled:
+                raise ValueError(
+                    "calib.optimizer.name=pose_lm steps the camera pose offsets only: set "
+                    "model.calib.lidar.enabled=false"
+                )
+        return self
 
     @model_validator(mode="after")
     def _validate_rig_calib_components_and_sensors(self) -> "CalibConfig":
@@ -341,6 +355,20 @@ class TileSizeStrategy(Enum):
     RESOLUTION = "resolution"
     CUSTOM = "custom"
 
+
+# The leaves a run that steps off the car2sim_15k recipe (another strategy, several processes, a distilled run) sets
+# together. Every refusal such a run meets names all of them, so the user learns the set from the first failed run
+# instead of one leaf per run. The start count goes with the cull: without it the background keeps the 5.2 M-row start,
+# above add.max_n_gaussians, and no addition adds a row (850,000 is background_init_points/850000's start).
+OFF_RECIPE_CULL_LEAVES = (
+    "model.strategy.warmup_cull.enabled=false (the warm-up cull), system.convergence_tracker.enabled=false (the "
+    "tracker that ranks the culled rows; its tag donor gate, donor_from_step, goes with it) and "
+    "model.layers.background.initialization.num_point_cloud_points=850000 (a background start below "
+    "add.max_n_gaussians, which the cull no longer shrinks)"
+)
+# The pose-LM calibration's remedy: Adam calibration (free_pose), which runs on several processes and under a gradient
+# scaler.
+OFF_RECIPE_CALIB = "model/calib=free_pose (Adam calibration instead of the pose-LM step)"
 
 _GSPLAT_SUPPORTED_TILE_SIZES = (8, 16)
 _EXPLICIT_TILE_FIELDS = (
@@ -614,10 +642,81 @@ class BaseRendererConfig(BaseConfigSchema):
     antialiasing: AntialiasingConfig = Field(default_factory=AntialiasingConfig)
 
 
+class Thin3DGUTConfig(BaseConfigSchema):
+    """Thin-volume constraint for approximating surface Gaussians.
+
+    Gaussian scale index 2 is the canonical local z axis; the quaternion rotates
+    that axis into the world-space surface normal.  Keeping it positive is
+    important because Eval3D constructs a precision matrix and rejects
+    near-zero scales.
+    """
+
+    enabled: bool = Field(
+        default=False,
+        description="Project actual log-scales during initialization, training and serialization.",
+    )
+    layer_names: list[str] | None = Field(
+        default=None,
+        description="Gaussian layers to constrain: None selects all, [] selects none.",
+    )
+    thickness_ratio: float = Field(
+        default=0.01,
+        gt=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        description="Maximum local-z scale as a fraction of the smaller local x/y scale.",
+    )
+    min_thickness: float = Field(
+        default=1.0e-6,
+        gt=0.0,
+        allow_inf_nan=False,
+        description="Positive lower bound for the local-z scale, in scene units.",
+    )
+
+
+CameraTilingMode = Literal["plain", "macro-auto", "macro-8"]
+
+
 class GSplatRendererConfig(BaseRendererConfig):
     """GSplat renderer configuration."""
 
     name: Literal["3dgs-gsplat", "3dgut-gsplat"]
+
+    distance_mode_camera: Literal["expected", "accumulated"] = Field(
+        default="accumulated",
+        description=(
+            "3DGUT camera hit-distance output: expected = sum(w_i * t_i) / sum(w_i); "
+            "accumulated = sum(w_i * t_i). Does not affect RGB, opacity, extra signals "
+            "or legacy 3DGS z-depth."
+        ),
+    )
+    distance_mode_lidar: Literal["auto", "expected", "accumulated"] = Field(
+        default="auto",
+        description=(
+            "3DGUT LiDAR hit-distance output. auto preserves the historical estimator "
+            "per sensor: accumulated for structured, expected for unstructured. "
+            "An explicit expected/accumulated override applies to both LiDAR paths."
+        ),
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def migrate_distance_mode(cls, config: dict[str, Any] | DictConfig):
+        """Migrate explicit shared modes in experimental checkpoints without mutating input."""
+        if "distance_mode" in config:
+            config = dict(config)
+            mode = config.pop("distance_mode")
+            if mode not in ("expected", "accumulated"):
+                raise ValueError(f"Invalid legacy distance_mode: {mode!r}")
+            config.setdefault("distance_mode_camera", mode)
+            config.setdefault("distance_mode_lidar", mode)
+        return config
+
+    def lidar_distance_mode(self, *, unstructured: bool) -> Literal["expected", "accumulated"]:
+        """Resolve auto for the current sensor's rendering path, not the whole dataset."""
+        if self.distance_mode_lidar == "auto":
+            return "expected" if unstructured else "accumulated"
+        return self.distance_mode_lidar
 
     tiling: CameraLidarTilingConfig = Field(default_factory=CameraLidarTilingConfig)  # type: ignore[assignment]
     max_camera_tensor_cache_entries: int = Field(
@@ -626,9 +725,9 @@ class GSplatRendererConfig(BaseRendererConfig):
         description=(
             "Maximum gsplat camera-tensor cache entries. Entries are keyed by values, device, and "
             "inference mode. For a conservative capacity, multiply the number of devices and modes "
-            "by (3 * distinct pinhole calibrations + 2 * distinct fisheye calibrations + distinct "
-            "FTheta calibrations + transformed-intrinsics K variants). Count normal and inference "
-            "as separate modes when both are used."
+            "by (3 * stable pinhole calibrations + 2 * stable fisheye calibrations + stable FTheta calibrations). "
+            "Transformed/unknown per-frame K values allocate outside this pool. "
+            "Count normal and inference as separate modes when both are used."
         ),
     )
     max_lidar_geometry_cache_entries: int = Field(
@@ -652,6 +751,14 @@ class GSplatRendererConfig(BaseRendererConfig):
     )
 
     rasterize_mode: Literal["classic", "antialiased"] = "classic"
+    camera_tiling_mode: CameraTilingMode = Field(
+        default="plain",
+        description=(
+            "Camera tiling, qualified for single-process gsplat serving. macro-auto preserves the "
+            "configured tile-size strategy; macro-8 uses 8x8 tiles. LiDAR tiling is unchanged. "
+            "Macro modes do not support active camera masks."
+        ),
+    )
 
     log_level: int | str = 3  # type: ignore[assignment]
     sparse_grad: bool = False
@@ -668,7 +775,14 @@ class GSplatRendererConfig(BaseRendererConfig):
         description="Render through gsplat's gaussian-segments draw list instead of the dense path.",
     )
     radius_clip: float = 0.0
-    use_rays: bool = False
+    use_rays: bool = Field(
+        default=False,
+        description=(
+            "Supply NRE rays to GSplat when true; generate raster rays inside GSplat from lens/shutter "
+            "parameters when false. Defaults to true for 3dgut-gsplat when omitted. Other NRE stages "
+            "still retain their ray inputs; this setting selects the rasterizer's ray source."
+        ),
+    )
     lidar_unstructured: PerSensor[bool] = Field(
         default=False,
         description=(
@@ -689,6 +803,7 @@ class GSplatRendererConfig(BaseRendererConfig):
         description="Output dtype of features_albedo / features_specular from the Slang collector.",
     )
     renderer_config: Literal["mixed_batch", "parallel_batch"] = "mixed_batch"
+    thin_3dgut: Thin3DGUTConfig = Field(default_factory=Thin3DGUTConfig)
 
     @model_validator(mode="before")
     @classmethod
@@ -717,11 +832,18 @@ class GSplatRendererConfig(BaseRendererConfig):
 
     @model_validator(mode="after")
     def validate_renderer_config_compat(self) -> "GSplatRendererConfig":
+        # Saved artifacts may enable masking, but unlabelled inference builds no mask.
+        # Reject macro modes when mask geometry is requested, not while loading the config.
         if self.name == "3dgs-gsplat" and self.renderer_config == "parallel_batch":
             raise ValueError(
                 "3dgs-gsplat does not support renderer_config='parallel_batch': "
                 "parallel_batch requires with_eval3d=True (3DGUT path). "
                 "Use renderer_config='mixed_batch' for 3dgs-gsplat."
+            )
+        if self.name == "3dgs-gsplat" and self.camera_tiling_mode != "plain" and (self.packed or self.sparse_grad):
+            raise ValueError(
+                "Macro camera tiling with 3dgs-gsplat requires packed=false and sparse_grad=false. "
+                "Set both to false or use camera_tiling_mode='plain'."
             )
         return self
 
@@ -742,6 +864,11 @@ class GSplatRendererConfig(BaseRendererConfig):
             return self
         if self.name != "3dgut-gsplat":
             raise ValueError(f"sparse_segments requires the 3dgut-gsplat renderer, not {self.name!r}.")
+        if self.cache_static_gaussians and self.camera_tiling_mode != "plain":
+            raise ValueError(
+                "sparse_segments with cache_static_gaussians=true requires camera_tiling_mode='plain'. "
+                "Use plain tiling or set sparse_segments=false."
+            )
         lidar_unstructured = self.lidar_unstructured
         unsupported = [
             ("packed rendering", "packed", self.packed),
@@ -759,6 +886,15 @@ class GSplatRendererConfig(BaseRendererConfig):
             raise ValueError(
                 f"sparse_segments does not support {', '.join(rejected)}. "
                 "Turn the listed settings off, or set sparse_segments=false."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def validate_thin_3dgut_compat(self) -> "GSplatRendererConfig":
+        if self.thin_3dgut.enabled and self.name != "3dgut-gsplat":
+            raise ValueError(
+                "thin_3dgut.enabled=True requires name='3dgut-gsplat': "
+                "the approximation relies on both UT projection and Eval3D ray evaluation."
             )
         return self
 
@@ -970,6 +1106,12 @@ class BaseMCMCStrategyConfig(BaseStrategyConfig):
             description="Per-layer position trust-region radius around each Gaussian's MCMC anchor, in meters.",
         )
 
+        visible_only_layer_ids: list[str] = Field(
+            default_factory=list,
+            description="Layers whose position noise only moves Gaussians visible in the current optimizer step, "
+            "using the cross-GPU render visibility that SelectiveAdam uses (after active tile masking).",
+        )
+
     class MCMCRelocationConfig(BaseConfigSchema):
         """Configuration settings of MCMC relocation"""
 
@@ -995,6 +1137,13 @@ class BaseMCMCStrategyConfig(BaseStrategyConfig):
         same_track_layer_ids: list[str] = Field(
             default_factory=list,
             description="Rigid layers whose dead Gaussians may only use donors from the same cuboid track.",
+        )
+        opacity_only_layer_ids: list[str] = Field(
+            default_factory=list,
+            description=(
+                "Layers relocated by opacity only: their invisible-step counters never advance, so Gaussians that "
+                "are merely out of view (e.g. on objects off-screen for long stretches) are not marked dead."
+            ),
         )
         min_gaussians_per_track: dict[str, Annotated[int, Field(ge=1)]] = Field(
             default_factory=dict,
@@ -1096,6 +1245,62 @@ class BaseMCMCStrategyConfig(BaseStrategyConfig):
                 )
             return self
 
+    class MCMCWarmupCullConfig(BaseConfigSchema):
+        """Train static layers from a large start during a warm-up, then cull them to the rows that contributed most.
+
+        Off by default; with ``enabled`` false nothing is built and no hook runs. When enabled, at the batch end of
+        ``cull_step``, before that step's relocation and addition, each layer in ``layers`` keeps its ``keep_n``
+        judged rows with the highest convergence-tracker contribution average (``system.convergence_tracker`` must be
+        enabled and track the layers). A row is judged when its contribution average is finite and positive, that is
+        when it was visible in at least one camera render since it was born; every other row is culled. Rows are
+        deleted with their parameters, optimizer state and per-row state, not recycled.
+
+        Step unit: every step leaf here is a config step (30k scale, divided by trainer.training_step_scaling_factor
+        and the world size at construction, as ``relocate.start_iteration`` is); the strategy compares the result with
+        the trainer step (the optimizer step the trainer counts, unscaled). At a scaling factor of 2 in one process,
+        ``cull_step: 3564`` culls at trainer step 1782.
+        """
+
+        # Unknown keys are refused, so a misspelled or removed leaf fails at parse time instead of being ignored.
+        model_config = ConfigDict(extra="forbid")
+
+        enabled: bool = Field(default=False, description="Cull the layers at cull_step; off by default.")
+        layers: list[str] = Field(default_factory=lambda: ["background"], description="The static layers culled.")
+        cull_step: Optional[int] = Field(
+            default=None,
+            ge=1,
+            description=(
+                "Config step (30k scale, divided by training_step_scaling_factor) at whose batch end the layers are "
+                "culled (before that step's relocation and addition); required when enabled. Config step 3564 is "
+                "trainer step (optimizer step, unscaled) 1782 at a scaling factor of 2 in one process."
+            ),
+        )
+        keep_n: int = Field(
+            default=850_000,
+            ge=1,
+            description=(
+                "Judged rows kept per layer: those with the highest convergence-tracker contribution average (opacity "
+                "x pixel radius^2 while visible, exponentially averaged), ties to the earlier row. A row without a "
+                "positive average (never seen visible, or born in the cull's own batch end) is culled."
+            ),
+        )
+
+        @model_validator(mode="after")
+        def validate_enabled_block(self) -> Self:
+            duplicates = sorted(layer_id for layer_id in set(self.layers) if self.layers.count(layer_id) > 1)
+            if duplicates:
+                raise ValueError(f"model.strategy.warmup_cull.layers lists a layer twice: {duplicates}")
+            if not self.enabled:
+                return self
+            if not self.layers:
+                raise ValueError("model.strategy.warmup_cull.enabled needs at least one layer in layers")
+            if self.cull_step is None:
+                raise ValueError(
+                    "model.strategy.warmup_cull.enabled needs cull_step (a config step, 30k scale, divided by "
+                    "training_step_scaling_factor)"
+                )
+            return self
+
     binom_n_max: int = Field(
         default=51,
         description=(
@@ -1142,6 +1347,40 @@ class BaseMCMCStrategyConfig(BaseStrategyConfig):
         default_factory=list,
         description="Single-GPU static barrier layers with same-cuboid MCMC donors and equal growth-cap shares.",
     )
+
+    warmup_cull: MCMCWarmupCullConfig = Field(
+        default_factory=MCMCWarmupCullConfig,
+        description="Cull static layers to their highest-contribution rows after a warm-up (off by default).",
+    )
+
+    @model_validator(mode="after")
+    def validate_warmup_cull_layers_take_part_in_the_strategy(self) -> Self:
+        """A culled layer is a layer of the shared pool: not excluded, not track-local, not independent or grouped."""
+        cull = self.warmup_cull
+        if not cull.enabled:
+            return self
+        for leaf, named in (
+            ("exclude_layer_ids", set(self.exclude_layer_ids)),
+            ("relocate.same_track_layer_ids", set(self.relocate.same_track_layer_ids)),
+            ("independent_layer_max_n_gaussians", set(self.independent_layer_max_n_gaussians)),
+            ("cuboid_grouped_layer_ids", set(self.cuboid_grouped_layer_ids)),
+        ):
+            overlap = sorted(set(cull.layers) & named)
+            if overlap:
+                raise ValueError(f"model.strategy.warmup_cull.layers names {overlap}, which {leaf} lists: refused")
+        # The culled layers are in the shared pool, so kept at the cap or above they fill it alone: every later
+        # addition event would add nothing. A floor, not a headroom guarantee: the pool's other layers (the dynamic
+        # rows of a clip with actors) share the cap and depend on the clip, which the at-cap log line reports.
+        kept = len(cull.layers) * cull.keep_n
+        if kept >= self.add.max_n_gaussians:
+            layers = f"{len(cull.layers)} layer{'s' if len(cull.layers) > 1 else ''}"
+            raise ValueError(
+                f"model.strategy.warmup_cull keeps {kept} rows ({layers} x keep_n {cull.keep_n}), "
+                f"at or above add.max_n_gaussians {self.add.max_n_gaussians}: the culled layers alone fill the shared "
+                "pool's cap and no addition after the cull adds a row; lower keep_n or raise add.max_n_gaussians. "
+                "Passing this check does not guarantee headroom: the pool's other layers share the cap"
+            )
+        return self
 
 
 class MCMCStrategyConfig(BaseMCMCStrategyConfig):
@@ -1232,6 +1471,17 @@ class TamingGSMCMCStrategyConfig(BaseMCMCStrategyConfig):
         description="Gaussian addition settings for the TamingGS MCMC strategy.",
     )
 
+    @model_validator(mode="after")
+    def validate_no_warmup_cull(self) -> Self:
+        """The warm-up cull ranks rows by the convergence tracker, which follows the classic strategy's rows only."""
+        if self.warmup_cull.enabled:
+            raise ValueError(
+                "model.strategy.warmup_cull needs the classic MCMC strategy (model.strategy.name: mcmc); the "
+                "convergence tracker that ranks the culled rows does not follow the TamingGS strategy. To train with "
+                f"TamingGS set {OFF_RECIPE_CULL_LEAVES}"
+            )
+        return self
+
 
 # Discriminated union of all strategy types
 StrategyConfigType = GsplatStrategyConfig | MCMCStrategyConfig | TamingGSMCMCStrategyConfig
@@ -1257,6 +1507,52 @@ class BilateralGridPostProcessingConfig(BasePostProcessingConfig):
     width: int
     height: int
     depth: int
+
+
+class PPISPTemporalFilterConfig(BaseConfigSchema):
+    """A one-shot temporal filter of the fitted per-frame PPISP parameters.
+
+    After the optimizer update that leaves k updates in the run, for each k in ``steps_before_end``, the per-frame
+    log-exposure and the eight per-frame colour offsets are replaced by their sliding-window ``median`` (or ``mean``)
+    over ``window`` neighbouring training frames of the same camera; training then continues from the filtered values.
+    k = 0 filters after the last update, so the saved parameters are the filtered ones. It is a schedule step, not a
+    loss term: a short run leaves frame-to-frame jitter in these parameters, and a smoothing gradient on Adam-updated
+    per-frame parameters that each frame visits only a few times turns into a random walk instead of removing it.
+
+    The entries count each process's optimizer updates back from the end of the run (``trainer.max_steps``, which
+    includes any PPISP controller distillation steps): 0 is the run's last update whatever its length, step scaling or
+    world size; k > 0 is k updates before it, an earlier share of a run with fewer updates per process.
+    """
+
+    # Unknown keys are refused, so a misspelled leaf fails at parse time instead of being ignored.
+    model_config = ConfigDict(extra="forbid")
+
+    steps_before_end: list[int] = Field(
+        default_factory=lambda: [0],
+        description=(
+            "Optimizer updates left in the run after each application: [2000, 0] filters after 13,000 updates and "
+            "after the last one of a 15,000-update run."
+        ),
+    )
+    window: int = Field(default=5, ge=3, description="Odd number of neighbouring training frames of one camera.")
+    kind: Literal["median", "mean"] = Field(default="median", description="The sliding-window statistic.")
+    apply_to: Literal["exposure", "color", "both"] = Field(
+        default="both", description="Which per-frame parameters are filtered."
+    )
+
+    @model_validator(mode="after")
+    def _check(self) -> Self:
+        if self.window % 2 == 0:
+            raise ValueError(
+                f"temporal_filter.window must be odd so a window is centred on its frame, got {self.window}"
+            )
+        steps = self.steps_before_end
+        if not steps or any(k < 0 for k in steps) or len(set(steps)) != len(steps):
+            raise ValueError(
+                "temporal_filter.steps_before_end must be distinct non-negative update counts, at least one, "
+                f"got {steps}"
+            )
+        return self
 
 
 class PPISPPostProcessingConfig(BasePostProcessingConfig):
@@ -1296,6 +1592,9 @@ class PPISPPostProcessingConfig(BasePostProcessingConfig):
     scheduler_start_factor: float = 0.01
     scheduler_decay_max_steps: int = 30000
     scheduler_final_factor: float = 0.01
+
+    # One-shot temporal filter of the per-frame exposure and colour parameters; None (the default) never filters.
+    temporal_filter: PPISPTemporalFilterConfig | None = None
 
 
 class PPISPLegacyPostProcessingConfig(BasePostProcessingConfig):
@@ -1361,6 +1660,25 @@ class BaseLayerConfig(BaseConfigSchema):
     class_labels: list[str] | None = None
     ignore_classes_from_layers: list[str] | None = None
     use_slang: bool = False
+
+    # --- Simuli anchor architecture (all default OFF -> no effect on stock configs) ---
+    # When set, this layer's Gaussians are anchored to the named LiDAR-depth layer: their
+    # positions are periodically pulled toward the K nearest anchor Gaussians of that layer.
+    anchor_layer: str | None = None
+    anchors_per_gaussian: int = Field(default=50, gt=0)
+    anchor_update_frequency: int = Field(default=1000, gt=0)
+    create_unique_gaussian_ids: bool = False
+    depth_twin_of: str | None = Field(
+        default=None,
+        description="Simuli: this layer is the LiDAR-depth twin of the named camera layer. It is built together "
+        "with that parent from the parent's initialization and tracks, and follows the parent's component_only "
+        "entry.",
+    )
+    extends_background: bool = Field(
+        default=False,
+        description="Simuli: a camera layer that extends background's residual region (the far field split out "
+        "of background). Under component_only it follows background's entry and owns no camera mask region.",
+    )
 
 
 class SHGaussiansLayerConfig(BaseLayerConfig):
@@ -1465,6 +1783,30 @@ class DeformableGaussiansLayerConfig(RigidGaussiansLayerConfig):
     smoothness_frame_steps: int
 
 
+class MotionBasisConfig(BaseConfigSchema):
+    """Shape-of-Motion residual basis settings for one deformable layer."""
+
+    num_bases: int = Field(default=12, ge=1)
+    knot_period_us: int = Field(default=100_000, gt=0)
+    regularization_enabled: bool = False
+    start_iteration: int = Field(default=0, ge=0)
+    coefficient_temperature: float = Field(default=4.0, gt=0.0)
+    rigidity_num_samples: int = Field(default=512, ge=2)
+    rigidity_num_neighbors: int = Field(default=4, ge=1)
+    rigidity_frame_steps: int = Field(default=5, ge=1)
+    coefficient_optimizer: Any
+    basis_optimizer: Any
+
+
+class MotionBasisDeformableGaussiansLayerConfig(RigidGaussiansLayerConfig):
+    """Tracked deformables with object-local Shape-of-Motion SE(3) bases."""
+
+    name: Literal["motion-basis-deformable-gaussians"]  # type: ignore[assignment]
+    representation_mode: Literal["shape-of-motion"] = "shape-of-motion"
+    cuboid_tracks_expand: float = Field(default=0.05, ge=0.0)
+    motion_basis: MotionBasisConfig
+
+
 class InterpolatedDeformationTableConfig(BaseConfigSchema):
     """Configuration for per-Gaussian temporal deformation control points."""
 
@@ -1520,9 +1862,27 @@ LayerConfigType = (
     | RigidGaussiansLayerConfig
     | VehicleLightRigidGaussiansLayerConfig
     | DeformableGaussiansLayerConfig
+    | MotionBasisDeformableGaussiansLayerConfig
     | InterpolatedTableDeformableGaussiansLayerConfig
     | ElasticLoadedAHLayerConfig
 )
+
+
+class LidarCollectMode(str, Enum):
+    """Which collect the lidar render reads its Gaussian parameters from (``model.lidar_collect``).
+
+    The ``str`` mixin is the same serialization contract as on ``ActiveTileMaskStrategy``; see
+    ``ModelConfig._normalize_lidar_collect`` for the reload direction.
+
+    FULL:
+        The lidar collect gathers every field, appearance included, as the camera collect does.
+    GEOMETRY_ONLY:
+        The lidar collect runs the collector's geometry-only kernels and hands the lidar render
+        stand-ins for the appearance fields (see the ``lidar_collect`` leaf).
+    """
+
+    FULL = "full"
+    GEOMETRY_ONLY = "geometry_only"
 
 
 class ModelConfig(BaseConfigSchema):
@@ -1586,6 +1946,34 @@ class ModelConfig(BaseConfigSchema):
         ),
     )
 
+    lidar_collect: LidarCollectMode = Field(
+        default=LidarCollectMode.FULL,
+        description=(
+            "Which collect the lidar render reads. full gathers every field, as the camera collect does. "
+            "geometry_only runs the collector's geometry-only kernels (positions, rotations, scales and densities, "
+            "with the track poses and deformations of the rigid and deformable layers) and hands the lidar renderer "
+            "stand-ins of the right shapes for the appearance fields (albedo and specular features, extra "
+            "signals), which the depth-only lidar render never reads. That removes most of the lidar collect's "
+            "per-row memory traffic and its appearance backward. The outputs equal the full collect's, and the "
+            "gradients match within the parity rule collect_test enforces and documents. The appearance inputs get "
+            "the camera collect's gradient alone. geometry_only applies only to a forward whose camera collect "
+            "shares the graph or that takes no gradient; a lidar-only training forward and a debug_viz run keep "
+            "the full collect. It is refused when the lidar render would read appearance "
+            "(renderer.outputs.lidar.enable_features, a common extra signal with enable_extended_features, a lidar "
+            "extra signal with enable_sensor_features, or a renderer other than gsplat) and when a layer has a "
+            "post_process the geometry-only collect cannot skip."
+        ),
+    )
+
+    @field_validator("lidar_collect", mode="before")
+    @classmethod
+    def _normalize_lidar_collect(cls, value: Any) -> Any:
+        """Accept OmegaConf's ``.name`` form ("GEOMETRY_ONLY") as well as the value ("geometry_only"), so the
+        leaf reloads from a saved parsed.yaml in either form (as ``ActiveTileMaskConfig._normalize_strategy``)."""
+        if isinstance(value, str) and value in LidarCollectMode.__members__:
+            return LidarCollectMode[value].value
+        return value
+
     calib: CalibConfig | None = Field(default=None, description="Calibration component configuration")
 
     background: BackgroundConfigType | None = Field(
@@ -1602,3 +1990,76 @@ class ModelConfig(BaseConfigSchema):
         default=None,
         description="Post-processing modules (bilateral grids, PPISP, DINOv2 PE, etc.)",
     )
+
+    # Simuli: names of the LiDAR-depth anchor layers that render LiDAR (e.g. ["background_depth"]).
+    # None (default) preserves stock behavior where all layers participate in LiDAR rendering.
+    lidar_layers: list[str] | None = Field(
+        default=None,
+        description="Simuli anchor arch: subset of layers used for LiDAR rendering (depth-anchor layers).",
+    )
+
+    @model_validator(mode="after")
+    def _validate_layer_relations(self) -> "ModelConfig":
+        if self.lidar_layers is not None:
+            unknown = set(self.lidar_layers) - self.layers.keys()
+            if unknown:
+                raise ValueError(f"model.lidar_layers contains unknown layers: {sorted(unknown)}")
+        twins_by_parent: dict[str, str] = {}
+        for layer_id, layer in self.layers.items():
+            anchor_id = layer.anchor_layer
+            if anchor_id is not None:
+                if anchor_id == layer_id or anchor_id not in self.layers:
+                    raise ValueError(f"layers.{layer_id}.anchor_layer: '{anchor_id}' is not another layer")
+                if not self.layers[anchor_id].create_unique_gaussian_ids:
+                    raise ValueError(
+                        f"layers.{layer_id}.anchor_layer: '{anchor_id}' must enable create_unique_gaussian_ids"
+                    )
+            parent_id = layer.depth_twin_of
+            if parent_id is not None:
+                if parent_id == layer_id or parent_id not in self.layers:
+                    raise ValueError(f"layers.{layer_id}.depth_twin_of: '{parent_id}' is not another layer")
+                if self.layers[parent_id].depth_twin_of is not None:
+                    raise ValueError(f"layers.{layer_id}.depth_twin_of: '{parent_id}' is itself a depth twin")
+                if parent_id in twins_by_parent:
+                    raise ValueError(
+                        f"layers.{layer_id}.depth_twin_of: '{parent_id}' already has the depth twin "
+                        f"'{twins_by_parent[parent_id]}'"
+                    )
+                twins_by_parent[parent_id] = layer_id
+            if layer.extends_background and (
+                layer_id == BACKGROUND_LAYER_ID or BACKGROUND_LAYER_ID not in self.layers or parent_id is not None
+            ):
+                raise ValueError(
+                    f"layers.{layer_id}.extends_background: requires a '{BACKGROUND_LAYER_ID}' layer to extend, "
+                    f"on a layer other than it that is not a depth twin"
+                )
+        return self
+
+    @model_validator(mode="after")
+    def validate_thin_3dgut_layers(self) -> Self:
+        if isinstance(self.renderer, GSplatRendererConfig):
+            selected = self.renderer.thin_3dgut.layer_names
+            unknown = set(selected or ()) - self.layers.keys()
+            if unknown:
+                raise ValueError(f"thin_3dgut.layer_names contains unknown layers: {sorted(unknown)}")
+        return self
+
+    @model_validator(mode="after")
+    def validate_warmup_cull_layers_exist(self) -> Self:
+        """The warm-up cull's layers must be static layers of this model."""
+        strategy = self.strategy
+        if not isinstance(strategy, MCMCStrategyConfig) or not strategy.warmup_cull.enabled:
+            return self
+        for layer_id in strategy.warmup_cull.layers:
+            layer = self.layers.get(layer_id)
+            if layer is None:
+                raise ValueError(
+                    f"model.strategy.warmup_cull.layers names {layer_id!r}, which model.layers does not have "
+                    f"({sorted(self.layers)})"
+                )
+            if isinstance(layer, RigidGaussiansLayerConfig):
+                raise ValueError(
+                    f"model.strategy.warmup_cull.layers names {layer_id!r}, a {type(layer).__name__}; only static "
+                    "layers are culled"
+                )
+        return self

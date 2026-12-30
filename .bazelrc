@@ -85,7 +85,8 @@ build --@rules_cuda//cuda:archs=compute_80:sm_80;compute_86:sm_86;compute_89:sm_
 #   - LOSSES: fused SSIM loss (Alpasim config)
 #   - RELOC: gsplat-backed MCMC relocation and addition sampling
 build --@gsplat//bazel:kernel_families=3DGS,3DGUT,ADAM,LOSSES,RELOC
-# num_channels: camera {4, 24}, lidar {1, 2, 4} in prod; 20, 32 reserved for future.
+# num_channels: camera {3, 4, 24} (colour, + distance, + 20 semantic classes), lidar {1, 2, 4}
+# in prod; 20, 32 reserved for future.
 # 2 is required by the model-free unstructured LiDAR path: the raydrop extra
 # signal is 2-wide, so the kernel needs a 2-channel instantiation.
 build --@gsplat//bazel:num_channels=1,2,3,4,20,24,32
@@ -115,9 +116,6 @@ build:cuda_100 --@rules_cuda//cuda:archs=compute_100:sm_100
 #? --config=cuda_120           Build kernels for compute-capability 120 only
 build:cuda_120 --@rules_cuda//cuda:archs=compute_120:sm_120;compute_120:compute_120
 
-#? --config=ci_test_timeout    Increased the CI test timeouts [default 60,300,900,14400 for short, moderate, long, eternal]
-build:ci_test_timeout --test_timeout=60,300,1300,14400
-
 #? --config=local_gsplat      Use the local gsplat checkout instead of the pinned remote module
 build:local_gsplat --override_module=gsplat=%workspace%/deps/gsplat
 
@@ -129,8 +127,8 @@ build --action_env=CCACHE_DIR
 # Show outputs of failing tests by default
 test --test_output=errors
 
-# Bazel's default test timeouts, with "eternal" raised to fit the full-mode SQA tests
-test --test_timeout=60,300,900,14400
+# Allow longer runs for long tests and full-mode SQA tests.
+test --test_timeout=60,300,1300,14400
 
 # Only build test targets when executing tests
 test --build_tests_only
@@ -144,7 +142,7 @@ build --@mypy_integration//:mypy_config=//bazel/typing:mypy.ini
 build --incompatible_default_to_explicit_init_py
 
 # Code coverage measurement (Python/C++ only)
-coverage --test_timeout=180,900,3900,43200 # Triple of CI test timeouts to account for coverage collection overhead
+coverage --test_timeout=180,900,3900,43200 # Triple the test timeouts to account for coverage collection overhead
 coverage --instrument_test_targets
 coverage --instrumentation_filter="^//"
 
@@ -160,4 +158,5 @@ common --repo_env=OCI_ENABLE_OAUTH2_SUPPORT=1
 ## Allow for optional user-specific overwrites https://docs.bazel.build/versions/main/best-practices.html#using-the-bazelrc-file
 try-import %workspace%/.bazelrc.user
 build --override_repository=nurec_run_image_oci=/opt/nvidia/nurec-build-deps/run-image-base-alias
-build --override_repository=nurec_run_image_oci_linux_amd64=/opt/nvidia/nurec-build-deps/run-image-base
+build --override_repository=nurec_run_image_oci_linux_amd64=/opt/nvidia/nurec-build-deps/run-image-base-amd64
+build --override_repository=nurec_run_image_oci_linux_arm64=/opt/nvidia/nurec-build-deps/run-image-base-arm64

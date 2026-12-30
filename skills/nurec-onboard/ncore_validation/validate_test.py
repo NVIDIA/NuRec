@@ -79,10 +79,14 @@ from ncore.data import (
     RowOffsetStructuredSpinningLidarModelParameters,
     ShutterType,
 )
-from ncore.impl.common.transformations import (
-    HalfClosedInterval,
-)  # no public re-export yet
-from ncore_validation.utils import WORLD_ANCHORED_CUBOID_FRAMES, LidarCoverageIndex, NcoreV4Context, sample_evenly
+from ncore.geometry import HalfClosedInterval
+from ncore_validation.utils import (
+    WORLD_ANCHORED_CUBOID_FRAMES,
+    LidarCoverageIndex,
+    NcoreV4Context,
+    cuboid_bbox_to_rig,
+    sample_evenly,
+)
 from ncore_validation.validate_cameras import (
     _parse_camera_direction_azimuth_rad,
     warn_camera_fisheye_max_angle_deviation,
@@ -717,6 +721,41 @@ def _identity_pose_ctx(
         },
         errors=[],
     )
+
+
+class TestCuboidBboxToRig(unittest.TestCase):
+    """World-anchored cuboids use the rig pose interpolated at the reference timestamp."""
+
+    def _ctx_and_trajectory(self) -> tuple[NcoreV4Context, np.ndarray, np.ndarray]:
+        """Rig yawing 0 -> 90 deg while moving 0 -> 20 m along +X over 100 ms."""
+        T_rig_worlds = np.tile(np.eye(4), (2, 1, 1))
+        T_rig_worlds[1, :3, :3] = Rotation.from_euler("z", 90, degrees=True).as_matrix()
+        T_rig_worlds[1, 0, 3] = 20.0
+        rig_ts = np.array([0, 100_000], dtype=np.uint64)
+        ctx = _fake_ctx(poses_readers={"default": _FakePoseReader(T_rig_worlds, rig_ts)}, errors=[])
+        return ctx, T_rig_worlds, rig_ts
+
+    def test_world_cuboid_between_waypoints_is_interpolated(self) -> None:
+        """Halfway between waypoints the rig is at 10 m with 45 deg yaw, not at either waypoint."""
+        ctx, T_rig_worlds, rig_ts = self._ctx_and_trajectory()
+        obs = _make_cuboid_obs((10.0, 5.0, 0.0), (4.0, 2.0, 1.5), ts=50_000, ref_frame="world")
+
+        bbox_rig = cuboid_bbox_to_rig(obs, ctx, T_rig_worlds, rig_ts)
+
+        assert bbox_rig is not None
+        np.testing.assert_allclose(bbox_rig[:3], [5.0 / np.sqrt(2), 5.0 / np.sqrt(2), 0.0], atol=1e-9)
+        np.testing.assert_allclose(bbox_rig[3:6], [4.0, 2.0, 1.5])
+        self.assertAlmostEqual(bbox_rig[8], -np.pi / 4)
+
+    def test_world_cuboid_outside_trajectory_uses_end_pose(self) -> None:
+        """Past the last waypoint the last pose is held."""
+        ctx, T_rig_worlds, rig_ts = self._ctx_and_trajectory()
+        obs = _make_cuboid_obs((20.0, 5.0, 0.0), (4.0, 2.0, 1.5), ts=150_000, ref_frame="world")
+
+        bbox_rig = cuboid_bbox_to_rig(obs, ctx, T_rig_worlds, rig_ts)
+
+        assert bbox_rig is not None
+        np.testing.assert_allclose(bbox_rig[:3], [5.0, 0.0, 0.0], atol=1e-9)
 
 
 class TestCheckCuboidLidarOverlap(unittest.TestCase):
@@ -1465,22 +1504,12 @@ class TestCheckSequenceIdNurecSafe(unittest.TestCase):
         )
 
     def test_accepts_filename_safe_sequence_id(self) -> None:
-        """Alphanumeric, underscore, and hyphen characters pass."""
-        ctx = self._make_ctx("nuro_20250103-00171")
+        """Alphanumeric, period, underscore, and hyphen characters pass."""
+        ctx = self._make_ctx("route.20250103_18544.0-18574.0")
 
         check_sequence_id_nurec_safe(ctx)
 
         self.assertEqual(ctx.errors, [])
-
-    def test_rejects_dotted_sequence_id_with_aux_data_context(self) -> None:
-        """A dot fails with an explanation of filename-prefix discovery."""
-        ctx = self._make_ctx("18544.0_18574.0")
-
-        check_sequence_id_nurec_safe(ctx)
-
-        self.assertEqual(len(ctx.errors), 1)
-        self.assertIn("truncates the prefix", ctx.errors[0])
-        self.assertIn("dataset.aux_data", ctx.errors[0])
 
     def test_rejects_path_separator_and_whitespace(self) -> None:
         """Path separators and whitespace fail."""
@@ -2436,6 +2465,38 @@ class TestValidateMainStaleSidecarOnDumpFailure(unittest.TestCase):
                 any("Validation passed" in m for m in messages),
                 msg=f"success banner must not be emitted when the sidecar write fails; got: {messages}",
             )
+
+
+class TestValidateMainRequiresAssertions(unittest.TestCase):
+    """``main`` refuses to validate when Python assertions are disabled."""
+
+    def test_optimized_interpreter_fails_before_opening_sequence(self) -> None:
+        """Under ``-O`` the sidecar records the failure and no sequence is opened."""
+        from ncore_validation import validate
+
+        callback = validate.main.callback
+        assert callback is not None
+        with tempfile.TemporaryDirectory() as td:
+            output = Path(td) / "validate_result.yaml"
+            with (
+                mock.patch.object(validate.sys, "flags", types.SimpleNamespace(optimize=1)),
+                mock.patch.object(validate, "open_context") as open_context,
+            ):
+                with self.assertRaises(SystemExit) as cm:
+                    callback(
+                        component_groups=(),
+                        open_consolidated=False,
+                        verbose=False,
+                        sample_frames=None,
+                        output_result=output,
+                    )
+            sidecar = yaml.safe_load(output.read_text())
+
+        self.assertEqual(cm.exception.code, 1)
+        open_context.assert_not_called()
+        self.assertFalse(sidecar["passed"])
+        self.assertEqual([check["name"] for check in sidecar["failed_checks"]], ["assertions enabled"])
+        self.assertIn("PYTHONOPTIMIZE", sidecar["failed_checks"][0]["message"])
 
 
 class _FakeTrackedCuboidObservation:

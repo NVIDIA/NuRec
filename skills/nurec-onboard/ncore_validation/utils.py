@@ -27,15 +27,9 @@ from ncore.data.v4 import (
     PosesComponent,
     RadarSensorComponent,
     SequenceComponentGroupsReader,
-)
-from ncore.impl.common.transformations import (
-    HalfClosedInterval,  # internal API; no public equivalent yet
-    se3_inverse,
-    transform_bbox,
-)
-from ncore.impl.data.v4.components import (
     SequenceMeta,
-)  # internal API; no public equivalent yet
+)
+from ncore.geometry import HalfClosedInterval, PoseInterpolator, se3_inverse, transform_bbox
 
 
 MAX_LIDAR_MODEL_ANGULAR_ERROR_DEG = 0.5
@@ -196,6 +190,24 @@ def _get_world_to_world_global(ctx: NcoreV4Context) -> np.ndarray | None:
     return None
 
 
+def _rig_to_world_at(T_rig_worlds: np.ndarray, rig_ts: np.ndarray, timestamp_us: int) -> np.ndarray:
+    """Interpolate the ``rig -> world`` pose at ``timestamp_us``, holding the end poses outside the trajectory.
+
+    Only the two waypoints bracketing ``timestamp_us`` are passed to
+    ``PoseInterpolator``; its piecewise interpolation makes that equal to
+    interpolating the full trajectory, without building it once per cuboid.
+    """
+    if timestamp_us <= int(rig_ts[0]):
+        return T_rig_worlds[0].astype(np.float64)
+    if timestamp_us >= int(rig_ts[-1]):
+        return T_rig_worlds[-1].astype(np.float64)
+    hi = int(np.searchsorted(rig_ts, timestamp_us))
+    bracket = PoseInterpolator(
+        T_rig_worlds[hi - 1 : hi + 1].astype(np.float64), rig_ts[hi - 1 : hi + 1].astype(np.int64)
+    )
+    return bracket.interpolate_to_timestamps(np.array([timestamp_us], dtype=np.int64), dtype=np.float64)[0]
+
+
 def cuboid_bbox_to_rig(
     obs: CuboidTrackObservation,
     ctx: NcoreV4Context,
@@ -209,8 +221,8 @@ def cuboid_bbox_to_rig(
     * ``"rig"`` -- returned as-is.
     * A sensor id (e.g. ``"lidar_top"``) -- looked up via sensor->rig
       static pose.
-    * ``"world"`` -- rig->world dynamic pose at the observation's
-      ``reference_frame_timestamp_us`` is inverted.
+    * ``"world"`` -- rig->world dynamic pose, interpolated at the
+      observation's ``reference_frame_timestamp_us``, is inverted.
     * ``"world_global"`` -- chained through the static
       ``world -> world_global`` edge and the rig->world dynamic pose.
 
@@ -250,13 +262,7 @@ def cuboid_bbox_to_rig(
     ref_ts = getattr(obs, "reference_frame_timestamp_us", None)
     if ref_ts is None:
         return None
-    # Find the pose waypoint closest to the cuboid's reference timestamp.
-    # searchsorted gives the first index >= ref_ts; check the left neighbor
-    # in case it's actually closer (e.g. ref_ts sits just below rig_ts[idx]).
-    idx = int(np.clip(np.searchsorted(rig_ts, ref_ts), 0, len(rig_ts) - 1))
-    if idx > 0 and abs(int(rig_ts[idx - 1]) - int(ref_ts)) < abs(int(rig_ts[idx]) - int(ref_ts)):
-        idx -= 1
-    T_world_rig = se3_inverse(T_rig_worlds[idx].astype(np.float64))
+    T_world_rig = se3_inverse(_rig_to_world_at(T_rig_worlds, rig_ts, int(ref_ts)))
 
     if ref_frame == "world":
         return transform_bbox(bbox_arr, T_world_rig)

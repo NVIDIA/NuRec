@@ -49,7 +49,7 @@ Use this when:
   Do **not** use this for:
 
 - One-off renders where Docker cold-start is irrelevant. Use
-  `nurec render` (covered by the main `nurec` skill and `../local-render.md`).
+  `nurec render` (covered by the main [`nurec`](../../SKILL.md) skill and `../local-render.md`).
 - Workflows that need rolling-shutter modeling, dynamic obstacle
   edits, or asset edits — the thin client uses instant-shutter framing
   and doesn't model dynamic actors / asset edits. The bundled
@@ -452,7 +452,7 @@ Set `NUREC_CLIENT_PYTHON` to its interpreter when generating the protobufs.
   - [`../../scripts/session_teardown.sh`](../../scripts/session_teardown.sh)
     — bundled session-scoped warm-server boot / teardown that wraps
     source build and launch with readiness checks and idempotency.
-- The `nurec` skill — the bundled `nurec render` and
+- The [`nurec`](../../SKILL.md) skill — the bundled `nurec render` and
   `nurec serve-grpc` / `nurec render-grpc` CLI reference for the matching source release. Use the CLIs for
   one-off renders, scenes that need rolling-shutter or actor edits,
   or any non-RGB workload. See

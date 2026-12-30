@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 import torch
 
-from nurec.utils.batch import _pixel_ray_angle, compute_pixel_footprint
+from nurec.utils.batch import RectSubsampled, _pixel_ray_angle, compute_pixel_footprint
 
 
 def _reference_footprint(rays, mode="cone", offset=10):
@@ -102,3 +102,16 @@ def test_pixel_footprint_numpy(mode):
     result = compute_pixel_footprint(rays.numpy(), mode=mode)
     assert isinstance(result, np.ndarray) and result.dtype == np.float32
     np.testing.assert_allclose(result, _reference_footprint(rays, mode=mode), atol=1e-6, rtol=0)
+
+
+def test_pixel_coordinates_are_the_pixel_centres_of_the_region() -> None:
+    """The grid of a 20 by 12 region at (3, 5): (x, y) pixel centres, 0.5 past each pixel index, in float32."""
+    crop = RectSubsampled.from_subsample(original_width=64, original_height=48, width=20, height=12, i=3, j=5)
+    grid = crop.pixel_coordinates()
+    assert grid.dtype == torch.float32 and grid.shape == (12, 20, 2)
+    assert float(grid[0, 0, 0]) == 3.5 and float(grid[0, 0, 1]) == 5.5
+    assert float(grid[-1, -1, 0]) == 22.5 and float(grid[-1, -1, 1]) == 16.5
+    expected_x = torch.arange(3, 23, dtype=torch.float32) + 0.5
+    expected_y = torch.arange(5, 17, dtype=torch.float32) + 0.5
+    assert torch.equal(grid[..., 0], expected_x.expand(12, 20))
+    assert torch.equal(grid[..., 1], expected_y.unsqueeze(1).expand(12, 20))

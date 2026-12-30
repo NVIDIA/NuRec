@@ -10,9 +10,9 @@ from typing import Union
 import numpy as np
 import torch
 
+from gsplat.geometry.functional.pose import se3pose_to_matrix
 from torch import Tensor
 
-from nurec.libs.geometry.kernels.pose import se3pose_to_matrix
 from nurec.libs.geometry.kernels.quaternion import quat_slerp_batched
 
 

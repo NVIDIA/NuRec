@@ -19,6 +19,11 @@ from nurec.utils.batch import FrameMeta
 
 
 class TestMetricResult(unittest.TestCase):
+    def test_to_replaces_stored_tensor(self):
+        result = MetricResult(values={"severity": torch.tensor([0.5])})
+        self.assertIs(result.to("meta"), result)
+        self.assertEqual(result["severity"].device.type, "meta")
+
     def test_metric_result_get_value(self):
         metric_result = MetricResult(values={"psnr": torch.tensor(25.5)})
         self.assertEqual(metric_result.get_value("psnr"), torch.tensor(25.5))

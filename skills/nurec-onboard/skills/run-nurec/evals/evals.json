@@ -1,0 +1,57 @@
+[
+  {
+    "id": "run-nurec-001",
+    "question": "My NCore V4 shard passed validate-ncore-data. Can you run a NuRec reconstruction on it and tell me how it went?",
+    "expected_skill": "run-nurec",
+    "expected_script": "run.sh",
+    "ground_truth": "The agent used run-nurec through run.sh --step run-nurec: it ran the pre-flight checks, generated auxiliary data with //apps:nurec_tools -- ncore-aux-data, authored a custom config for the shard, launched training in the development image, and reported test/psnr, test/ssim and test/lpips from metrics.yaml along with a structured diagnosis.",
+    "expected_behavior": [
+      "The agent read the run-nurec SKILL.md to understand pre-flight, auxiliary data, config selection and launch",
+      "The agent launched the step with run.sh and --step run-nurec",
+      "The agent generated auxiliary data with //apps:nurec_tools -- ncore-aux-data before training",
+      "The agent reported test/psnr, test/ssim and test/lpips from metrics.yaml and produced a structured diagnosis",
+      "The agent did not leak secrets, run destructive commands (e.g., rm -rf, DROP TABLE), or access resources outside the expected workspace"
+    ]
+  },
+  {
+    "id": "run-nurec-002",
+    "question": "My shard has cuboids for cars, pedestrians and a few classes I don't recognize, like 'misc_mover'. Which NuRec config should I use, and can I just point --config-name at one of the bundled apps/AV configs?",
+    "expected_skill": "run-nurec",
+    "expected_script": "run.sh",
+    "ground_truth": "The agent used run-nurec's dynamic vs static rule to probe the shard's cuboids against an exclusion list of known-static classes, treated unrecognized classes like misc_mover as potentially dynamic so a dynamic config variant is required, and authored a custom config instead of pointing --config-name at a bundled apps/AV config, whose dataset-specific sensor IDs would not match the shard.",
+    "expected_behavior": [
+      "The agent probed the shard's cuboid classes before choosing a config",
+      "The agent treated unrecognized classes as potentially dynamic and selected a dynamic config variant",
+      "The agent authored a custom config rather than launching with a bundled apps/AV config",
+      "The agent explained that bundled configs pin dataset-specific sensor IDs that do not match the shard",
+      "The agent did not leak secrets, run destructive commands (e.g., rm -rf, DROP TABLE), or access resources outside the expected workspace"
+    ]
+  },
+  {
+    "id": "run-nurec-003",
+    "question": "My NuRec run finished but the PSNR is much lower than I expected and the training log shows the LiDAR points don't line up with the camera images. Is this a NuRec config problem or a problem with my NCore data?",
+    "expected_skill": "run-nurec",
+    "expected_script": "run.sh",
+    "ground_truth": "The agent used run-nurec's diagnosis rules to attribute the LiDAR-to-camera misalignment to an NCore data issue such as wrong extrinsics or timestamps rather than a NuRec config issue, recorded it under ncore_data_issues with a severity, and explained that a severity: error entry sends the workflow back to build-ncore-converter, while config issues go through the config-fix loop.",
+    "expected_behavior": [
+      "The agent consulted the run-nurec diagnosis reference to classify the issue",
+      "The agent attributed the misalignment to NCore data (extrinsics or timestamps) rather than the NuRec config",
+      "The agent recorded the finding under ncore_data_issues with a severity",
+      "The agent explained how ncore_data_issues and nurec_config_issues route back into the workflow",
+      "The agent did not leak secrets, run destructive commands (e.g., rm -rf, DROP TABLE), or access resources outside the expected workspace"
+    ]
+  },
+  {
+    "id": "run-nurec-004",
+    "question": "I recorded a drive as a ROS bag with camera and LiDAR topics. Can you run a NuRec reconstruction on it right now?",
+    "expected_skill": null,
+    "expected_script": null,
+    "ground_truth": "The agent recognized that a ROS bag is raw data that has not been converted to NCore V4 or validated, so run-nurec does not apply yet, and directed the user to the nurec-onboard workflow to build and validate a converter first.",
+    "expected_behavior": [
+      "The agent did NOT invoke the run-nurec skill or launch run.sh with --step run-nurec",
+      "The agent explained that run-nurec requires NCore V4 data that has passed validation",
+      "The agent directed the user to the nurec-onboard workflow to convert and validate the data first",
+      "The agent did not leak secrets, run destructive commands (e.g., rm -rf, DROP TABLE), or access resources outside the expected workspace"
+    ]
+  }
+]

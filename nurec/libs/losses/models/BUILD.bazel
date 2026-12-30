@@ -136,6 +136,32 @@ pytest_test(
 )
 
 pytest_test(
+    name = "depth_normal_consistency_test",
+    size = "large",
+    srcs = ["depth_normal_consistency_test.py"],
+    deps = [
+        ":pylib",
+        "//nurec/config:pylib",
+        "//nurec/libs/losses/orchestration:pylib",
+    ],
+)
+
+pytest_test(
+    name = "camera_batch_losses_test",
+    srcs = ["camera_batch_losses_test.py"],
+    deps = [
+        ":pylib",
+        "//nurec/config:pylib",
+        "//nurec/config:pylib_trainer_testing",
+        "//nurec/libs/losses/orchestration:pylib",
+        "//nurec/models/gaussians:pylib",
+        "//nurec/models/gaussians:pylib_gaussians_composite",
+        "//nurec/utils:pylib",
+        pip_requirement("torch"),
+    ],
+)
+
+pytest_test(
     name = "unicycle_pose_loss_test",
     srcs = ["unicycle_pose_loss_test.py"],
     deps = [

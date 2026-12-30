@@ -9,6 +9,7 @@ from nurec.metrics.impl.fcs_adaptive import FCSAdaptiveMetric
 from nurec.metrics.impl.fid import FIDMetric
 from nurec.metrics.impl.higher_order_moments import HigherOrderMomentsMetric
 from nurec.metrics.impl.lidar_common import LIDARCommonMetrics
+from nurec.metrics.impl.lpas import LpasMetric
 from nurec.metrics.impl.lpips import LPIPSMetric
 from nurec.metrics.impl.ntd import NTDMetric
 from nurec.metrics.impl.object_level_perceptual import ObjectLevelPerceptualMetric
@@ -42,4 +43,5 @@ MetricFactory: dict[MetricType, Callable[..., BaseMetric]] = {
     MetricType.RLCF: RlcfMetric,
     MetricType.LM: LmMetric,
     MetricType.RMTF: RmtfMetric,
+    MetricType.LPAS: LpasMetric,
 }

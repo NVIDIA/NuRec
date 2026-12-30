@@ -772,17 +772,59 @@ def _prepared_visibility_worker(rank: int, init_file: str) -> None:
             # global-union/owner-compaction contract on CPU/Gloo here.
             torch.distributed.all_reduce(visibility, op=torch.distributed.ReduceOp.MAX)
             local_visibility = visibility[rank * 2 : rank * 2 + 2]
+            strategy.on_train_sample_start()
             if taminggs:
                 strategy.update_prepared_visibility(visibility=local_visibility, gaussians_nodes=nodes)
             else:
-                results = object()
-                strategy.update_visibility_counters(results=results, visibility=local_visibility, gaussians_nodes=nodes)
+                strategy.mark_visible(visibility=local_visibility, gaussians_nodes=nodes)
                 # Ordinary MCMC deduplicates repeated regularizers on the same render.
-                strategy.update_visibility_counters(results=results, visibility=torch.ones(2), gaussians_nodes=nodes)
+                strategy.mark_visible(visibility=torch.ones(2), gaussians_nodes=nodes)
+            # Pending until the (frozen) batch end, which applies it once.
+            torch.testing.assert_close(strategy.invisible_steps["background"], torch.ones(2, dtype=torch.int32))
             expected = torch.tensor([0, 2], dtype=torch.int32)
+            strategy.update_step_train_batch_end(0, 0, cast(Any, None), None, nodes)
             torch.testing.assert_close(strategy.invisible_steps["background"], expected)
             strategy.update_step_train_batch_end(0, 0, cast(Any, None), None, nodes)
             torch.testing.assert_close(strategy.invisible_steps["background"], expected)
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+class _OptimizerStateDDPStrategy(DDPStrategySO):
+    @property
+    def root_device(self) -> torch.device:
+        return torch.device("cpu")
+
+    def sharded_optimizer_state_indices(
+        self, optimizer: torch.optim.Optimizer, state_dict: dict[str, Any]
+    ) -> list[int]:
+        return self._present_sharded_optimizer_state_indices(optimizer, state_dict)
+
+
+def _optimizer_state_worker(rank: int, init_file: str) -> None:
+    torch.distributed.init_process_group(
+        backend="gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=_WORLD_SIZE,
+        timeout=timedelta(seconds=45),
+    )
+    try:
+        strategy = object.__new__(_OptimizerStateDDPStrategy)
+        strategy.gaussian_process_group = torch.distributed.group.WORLD
+        warm_rank_sets: tuple[tuple[int, ...], ...] = ((), (0,), (1,))
+        for warm_ranks in warm_rank_sets:
+            parameter = torch.nn.Parameter(torch.zeros(2, 3))
+            BaseModel.mark_as_sharded(parameter)
+            optimizer = torch.optim.Adam([{"params": [parameter], "name": "background.positions"}])
+            if rank in warm_ranks:
+                parameter.grad = torch.ones_like(parameter)
+                optimizer.step()
+            if warm_ranks:
+                with pytest.raises(ValueError, match=r"differs between ranks .*'0 \(background\.positions\)'"):
+                    strategy.optimizer_state(optimizer)
+            else:
+                assert strategy.optimizer_state(optimizer)["state"] == {}
     finally:
         torch.distributed.destroy_process_group()
 
@@ -969,8 +1011,14 @@ def test_two_rank_prepared_visibility_tracks_optimizer_steps(tmp_path: Path) -> 
     _run_checkpoint_workers(tmp_path / "prepared-visibility-init", worker_flag="--prepared-visibility-worker")
 
 
+def test_two_rank_optimizer_state_rejects_rank_dependent_sharded_state(tmp_path: Path) -> None:
+    _run_checkpoint_workers(tmp_path / "optimizer-state-init", worker_flag="--optimizer-state-worker")
+
+
 if __name__ == "__main__" and len(sys.argv) == 4:
     if sys.argv[1] == "--checkpoint-worker":
         _checkpoint_worker(int(sys.argv[2]), sys.argv[3])
     elif sys.argv[1] == "--prepared-visibility-worker":
         _prepared_visibility_worker(int(sys.argv[2]), sys.argv[3])
+    elif sys.argv[1] == "--optimizer-state-worker":
+        _optimizer_state_worker(int(sys.argv[2]), sys.argv[3])

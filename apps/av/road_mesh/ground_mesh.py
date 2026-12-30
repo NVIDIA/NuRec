@@ -1068,14 +1068,14 @@ class DominantPlaneRoadSegmenter:
         return PILImage.fromarray(image)
 
 
-def _grouped_height_medians(values: NDArray[np.float32], starts: NDArray[np.int64]) -> NDArray[np.float32]:
-    """Batch equally sized groups, preserving NumPy median arithmetic."""
+def _grouped_medians(values: NDArray[np.float32], starts: NDArray[np.int64]) -> NDArray[np.float32]:
+    """Per-group median along axis 0, batching equally sized groups and preserving NumPy median arithmetic."""
     counts = np.diff(np.r_[starts, len(values)])
     order = np.argsort(counts, kind="stable")
     sorted_counts = counts[order]
     sizes, offsets = np.unique(sorted_counts, return_index=True)
     groups = np.split(order, offsets[1:])
-    result = np.empty(len(starts), dtype=np.float32)
+    result = np.empty((len(starts), *values.shape[1:]), dtype=np.float32)
     for size, group in zip(sizes, groups):
         indices = starts[group, None] + np.arange(size)
         result[group] = np.median(values[indices], axis=1)
@@ -1146,7 +1146,7 @@ def downsample_3d_points_on_2d_grid(
         sorted_inverse = inverse[sorting_indices]
         sorted_points_z = points[sorting_indices, 2]
         group_start_indices = np.searchsorted(sorted_inverse, np.arange(num_groups))
-        z_per_group = _grouped_height_medians(sorted_points_z, group_start_indices)
+        z_per_group = _grouped_medians(sorted_points_z, group_start_indices)
 
     # Recover (col, row) cell indices from the linear ids (cell_id = row * W + col).
     width_cells = int(cell_counts[0])
@@ -1173,9 +1173,7 @@ def downsample_3d_points_on_2d_grid(
                 sorting_indices = np.argsort(cell_ids, kind="stable")
                 sorted_inverse = inverse[sorting_indices]
                 group_start_indices = np.searchsorted(sorted_inverse, np.arange(num_groups))
-            sorted_colors = colors_f[sorting_indices]
-            colors_per_group = np.split(sorted_colors, group_start_indices[1:], axis=0)
-            downsampled_colors = np.array([np.median(c, axis=0) for c in colors_per_group], dtype=np.uint8)
+            downsampled_colors = _grouped_medians(colors_f[sorting_indices], group_start_indices).astype(np.uint8)
 
     # Drop sparse cells. Default ``min_points_per_cell=1`` is a no-op.
     if min_points_per_cell > 1:
@@ -1688,8 +1686,13 @@ def _try_build_grid_mesh_mean_cuda(
     hole_fill_min_neighbors: int,
     smoothing_passes: int,
     elevation_axis: int,
+    consolidate_flat_blocks: bool = False,
 ) -> Optional[_GridMeshCudaResult]:
-    """Build mean-aggregated grid mesh via CUDA when the extension is available."""
+    """Build mean-aggregated grid mesh via CUDA when the extension is available.
+
+    ``consolidate_flat_blocks`` merges flat grid blocks on the GPU after smoothing, so callers must only
+    set it when these are the final heights and topology.
+    """
     if not torch.cuda.is_available():
         return None
     ext = _try_load_ground_mesh_extension()
@@ -1711,16 +1714,13 @@ def _try_build_grid_mesh_mean_cuda(
     )
     smooth_vertices_t = None
     if smoothing_passes > 0 and len(triangles_t) > 0 and hasattr(ext, "smooth_mesh_along_axis"):
-        edge_blocks = torch.cat(
-            (
-                triangles_t[:, [0, 1]],
-                triangles_t[:, [1, 2]],
-                triangles_t[:, [2, 0]],
-            ),
-            dim=0,
-        ).to(dtype=torch.int64)
-        edges_t = torch.sort(edge_blocks, dim=1).values
-        edges_t = torch.unique(edges_t, dim=0)
+        # One int64 key per undirected edge gives the same sorted unique edges as a row-wise unique.
+        n_vertices = len(vertices_t)
+        next_t = triangles_t[:, [1, 2, 0]]
+        keys = torch.minimum(triangles_t, next_t).to(dtype=torch.int64).mul_(n_vertices)
+        keys = torch.unique(keys.add_(torch.maximum(triangles_t, next_t)))
+        del next_t
+        edges_t = torch.stack((keys // n_vertices, keys % n_vertices), dim=1)
         smooth_vertices_t = ext.smooth_mesh_along_axis(
             vertices_t,
             edges_t,
@@ -1728,6 +1728,14 @@ def _try_build_grid_mesh_mean_cuda(
             smoothness=1.0,
             num_passes=int(smoothing_passes),
         )
+    if consolidate_flat_blocks and len(triangles_t) > 0:
+        surface_t = vertices_t if smooth_vertices_t is None else smooth_vertices_t
+        keep_t, triangles_t = ext.consolidate_flat_grid_mesh(surface_t, triangles_t, cell_size=float(cell_size))
+        vertices_t = vertices_t.index_select(0, keep_t)
+        if smooth_vertices_t is not None:
+            smooth_vertices_t = smooth_vertices_t.index_select(0, keep_t)
+        if vertex_colors_t is not None:
+            vertex_colors_t = vertex_colors_t.index_select(0, keep_t)
     vertices = vertices_t.detach().cpu().numpy().astype(np.float32, copy=False)
     smooth_vertices = (
         smooth_vertices_t.detach().cpu().numpy().astype(np.float32, copy=False)
@@ -1839,6 +1847,13 @@ class DelaunayElevationMeshingAlgorithm:
             hole_fill_min_neighbors=self.grid_hole_fill_min_neighbors,
             smoothing_passes=self.smoothing_passes if self.smoothing_method == "neighbor_average" else 0,
             elevation_axis=self.elevation_axis,
+            # Each kept vertex becomes a road Gaussian, so merge flat blocks when no host step follows
+            # that changes heights or topology.
+            consolidate_flat_blocks=(
+                self.smoothing_method == "neighbor_average"
+                and self.max_triangle_normal_angle_deg is None
+                and self.elevation_axis == 2
+            ),
         )
         elapsed_time = perf_counter() - start_time
         if cuda_grid_result is None:
@@ -2100,17 +2115,7 @@ def _save_image(image_path: str, image: PILImage.Image) -> None:
 
 def get_mesh_edges(triangles: NDArray[np.int32]) -> NDArray[np.int32]:
     """Return a unique list of undirected edges on a mesh"""
-    v0 = triangles[:, [0]]
-    v1 = triangles[:, [1]]
-    v2 = triangles[:, [2]]
-    edges = np.vstack([np.hstack([v0, v1]), np.hstack([v1, v2]), np.hstack([v2, v0])])
-    assert edges.shape == (3 * triangles.shape[0], 2)
-    assert edges.dtype == triangles.dtype
-    # Sort edges and make them unique
-    swap = edges[:, 0] > edges[:, 1]
-    edges[swap, :] = np.flip(edges[swap, :], axis=1)
-    edges = np.unique(edges, axis=0)
-    return edges
+    return _unique_undirected_edges(_triangle_edges(triangles))
 
 
 def calculate_edge_lengths(vertices: NDArray[np.float32], edges: NDArray[np.int32]) -> NDArray[np.float32]:
@@ -2275,7 +2280,7 @@ def _smooth_mesh_along_axis_numpy(
     # across all passes.
     diff = v[i] - v[j]
     dist = np.sqrt(np.sum(diff * diff, axis=1)).astype(np.float32)
-    w = (1.0 / dist).astype(np.float32)  # [E]
+    w = (1.0 / np.maximum(dist, 1.0e-8)).astype(np.float32)  # [E]
 
     # Symmetric scatter: each undirected edge contributes its weight at both endpoints.
     indices = np.concatenate([i, j])
@@ -2336,7 +2341,7 @@ def _smooth_mesh_along_axis_torch_cuda(
 
     diff = v_t[i] - v_t[j]
     dist = torch.linalg.norm(diff, dim=1)
-    w = 1.0 / dist
+    w = 1.0 / dist.clamp_min(1.0e-8)
 
     scatter_index = torch.cat([i, j])
     neighbors = torch.cat([j, i])
@@ -2422,7 +2427,7 @@ def get_nominal_ground_point_under_lidar(
     elif lidar_id not in datasource.lidar_sensors:
         raise ValueError(f"Unknown lidar id '{lidar_id}'")
     lidar_sensor = datasource.lidar_sensors[lidar_id]
-    sensor_to_rig_transf = unpack_optional(lidar_sensor.T_sensor_rig)
+    sensor_to_rig_transf = unpack_optional(lidar_sensor.get_T_sensor_rig())
     # The sensor position in the rig frame is in the last column if and only if the transformation is affine.
     if not np.allclose(sensor_to_rig_transf[3, 0:4], [0.0, 0.0, 0.0, 1.0]):
         raise ValueError("get_T_sensor_rig() does not return an affine transformation")
@@ -3169,12 +3174,21 @@ def reconstruct_ground_mesh_from_points(
     )
 
 
+def _unique_undirected_edges(edges: NDArray[np.int32]) -> NDArray[np.int32]:
+    """Same as ``np.unique(np.sort(edges, axis=1), axis=0)`` for vertex ids in [0, 2**31), via one int64 key per edge."""
+    lo = np.minimum(edges[:, 0], edges[:, 1]).astype(np.int64)
+    hi = np.maximum(edges[:, 0], edges[:, 1]).astype(np.int64)
+    keys = np.unique((lo << 32) | hi)
+    return np.stack((keys >> 32, keys & 0xFFFFFFFF), axis=1).astype(edges.dtype)
+
+
 def _triangle_edges(triangles: NDArray[np.int32]) -> NDArray[np.int32]:
     """Return all directed triangle edges as ``(3*T, 2)`` in (v0,v1),(v1,v2),(v2,v0) order.
 
     Row ``e * T + k`` is edge ``e`` of triangle ``k``, so the owning triangle index of every
     row is ``np.arange(3 * T) % T``. Shared by the connectivity, boundary and densification
-    passes; callers sort each row (``np.sort(..., axis=1)``) for an undirected edge key.
+    passes; callers sort each row (``np.sort(..., axis=1)``) or use ``_unique_undirected_edges`` for an
+    undirected edge key.
     """
     return np.concatenate([triangles[:, [0, 1]], triangles[:, [1, 2]], triangles[:, [2, 0]]], axis=0)
 
@@ -3492,9 +3506,8 @@ def densify_mesh_midpoint(
         logger.info(f"densify_mesh_midpoint iter {it}: {int(bad.sum())} tris > {max_edge_length}m")
 
         # Mark every edge of every bad triangle; one midpoint vertex is inserted per unique
-        # (sorted) marked edge. np.unique sorts lexically, so the marked-edge table is sorted.
-        bad_edges = np.sort(_triangle_edges(T[bad]), axis=1)
-        edge_list = np.unique(bad_edges, axis=0).astype(np.int64)
+        # (sorted) marked edge. The marked-edge table is sorted lexically.
+        edge_list = _unique_undirected_edges(_triangle_edges(T[bad])).astype(np.int64)
         if len(edge_list) == 0:
             break
 
@@ -3626,15 +3639,14 @@ def patch_and_densify_ground_mesh(
         logger.info(f"patch_and_densify_ground_mesh: post-densify {len(V)} verts, {len(T)} tris")
 
     if postdensify_smooth_passes > 0 and len(T) > 0:
-        vertex_neighbors, vertex_distances = get_vertex_neighbors(V, T)
-        for _ in range(postdensify_smooth_passes):
-            V = mesh_smoothing_along_axis(
-                V,
-                vertex_neighbors,
-                vertex_distances,
-                axis=elevation_axis,
-                method="neighbor_average",
-            )
+        # Elevation-only inverse-distance neighbor average with zero-length edges clamped.
+        V = smooth_mesh_along_axis_torch(
+            V,
+            T,
+            axis=elevation_axis,
+            smoothness=1.0,
+            num_passes=postdensify_smooth_passes,
+        )
         logger.info(f"patch_and_densify_ground_mesh: post-densify smoothing {postdensify_smooth_passes} passes")
 
     return V.astype(np.float32, copy=False), T.astype(np.int32, copy=False), C

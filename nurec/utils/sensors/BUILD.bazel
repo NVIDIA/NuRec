@@ -63,9 +63,9 @@ pytest_test(
         ":pylib",
         ":pylib_ncore_sensors_converters",
         "//nurec:pylib",
-        "//nurec/libs/geometry/kernels:pylib",
         "//nurec/libs/sensors:pylib_slang",
         "//nurec/utils:pylib",
         "//nurec/utils:pylib_prober",
+        "@gsplat//:pylib",
     ],
 )

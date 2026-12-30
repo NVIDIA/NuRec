@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 
 from contextlib import nullcontext
@@ -19,8 +20,25 @@ if TYPE_CHECKING:
     from pytorch_lightning import Trainer
 
 
+log = logging.getLogger(__name__)
+
+
 def _div_and_round_up(numerator: int, denominator: int | float) -> int:
     return int(math.ceil(numerator / denominator))
+
+
+def effective_batch_size(trainer_config: TrainerConfig) -> float:
+    """
+    Returns the number of camera views that one optimizer step consumes across all ranks.
+
+    V is the mean camera views per rank (``TrainerConfig.views_per_step``).
+    The loss scale targets Gaussian gradients, which sum across ranks. Dense gradients average
+    across ranks, so camera batching does not give an identical dense-parameter update. The step, gamma, learning-rate and beta adjustments below scale with this
+    number. The Gaussian-count and worker-count adjustments use the world size only.
+    Gradient accumulation instead averages sample objectives and does not change these adjustments.
+    Both modes update the optimizer and MCMC counters once per optimizer step.
+    """
+    return trainer_config.world_size * trainer_config.views_per_step
 
 
 def adjust_gaussian_count_for_world_size(trainer_config: TrainerConfig, count: int) -> int:
@@ -50,7 +68,7 @@ def adjust_gaussian_count_for_world_size(trainer_config: TrainerConfig, count: i
 
 def adjust_step_for_world_size(trainer_config: TrainerConfig, step: int) -> int:
     """
-    Adjusts a global step to account for world size.
+    Adjusts a global step to account for the effective batch size (world size * views per step).
 
     Args:
         trainer_config: The trainer configuration containing world size and relative schedule settings.
@@ -60,21 +78,24 @@ def adjust_step_for_world_size(trainer_config: TrainerConfig, step: int) -> int:
         int: The adjusted global step.
     """
     if trainer_config.relative_schedule and step >= 0:
-        return _div_and_round_up(step, trainer_config.world_size * trainer_config.training_step_scaling_factor)
+        return _div_and_round_up(
+            step, effective_batch_size(trainer_config) * trainer_config.training_step_scaling_factor
+        )
     else:
         return step
 
 
 def adjust_gamma_for_world_size(trainer_config: TrainerConfig, gamma: float) -> float:
     """
-    Adjusts an exponential learning-rate scheduler gamma for world size.
+    Adjusts an exponential learning-rate scheduler gamma for the effective batch size
+    (world size * views per step). It applies also when ``relative_schedule`` is false.
     """
-    return pow(gamma, trainer_config.world_size * trainer_config.training_step_scaling_factor)
+    return pow(gamma, effective_batch_size(trainer_config) * trainer_config.training_step_scaling_factor)
 
 
 def adjust_learning_rate_for_batch_size(trainer_config: TrainerConfig, learning_rate: float) -> float:
     """
-    Adjusts a learning rate to account for world size.
+    Adjusts a learning rate to account for the effective batch size (world size * views per step).
 
     Args:
         trainer_config: The trainer configuration containing world size and relative learning rate settings.
@@ -83,9 +104,7 @@ def adjust_learning_rate_for_batch_size(trainer_config: TrainerConfig, learning_
     Returns:
         float: The adjusted learning rate.
     """
-    BS = (
-        trainer_config.world_size * trainer_config.batch_size_scaling_factor
-    )  # FIXME: should also incorporate batch size
+    BS = effective_batch_size(trainer_config) * trainer_config.batch_size_scaling_factor
     if trainer_config.relative_lr:
         # Multiplying by the world size as recommended by this article:
         # Goyal, Priya et al - Accurate, Large Minibatch SGD: Training ImageNet in 1 Hour
@@ -100,11 +119,10 @@ def adjust_learning_rate_for_batch_size(trainer_config: TrainerConfig, learning_
 
 def adjust_betas_for_batch_size(trainer_config: TrainerConfig, betas: list[float]) -> list[float]:
     """
-    Adjusts a list of betas to account for world size.
+    Adjusts a list of betas to account for the effective batch size (world size * views per step).
+    It applies also when ``relative_lr`` is false.
     """
-    BS = (
-        trainer_config.world_size * trainer_config.batch_size_scaling_factor
-    )  # FIXME: should also incorporate batch size
+    BS = effective_batch_size(trainer_config) * trainer_config.batch_size_scaling_factor
     # - gsplat formula: https://github.com/nerfstudio-project/gsplat/blob/main/examples/simple_trainer.py#L295-L296
     # return [1 - BS * (1 - b) for b in betas]
     # - Follow Grendal paper: https://arxiv.org/abs/2406.18533
@@ -158,6 +176,20 @@ class BroadcastExceptions:
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         """Broadcast exception from one process to all others in DDP training."""
+
+        # Emit the rank-local traceback before entering the synchronization
+        # below.  If the exception was raised before a rank-conditional
+        # collective, peers may already be blocked in that collective and the
+        # decision reduction cannot complete.  Logging first preserves the
+        # primary failure instead of leaving only the later communication
+        # timeout in the job output.
+        if exc_val is not None:
+            log.error(
+                "Rank-local exception before distributed exception synchronization (global_rank=%s, global_step=%s)",
+                getattr(self.trainer, "global_rank", "unknown"),
+                getattr(self.trainer, "global_step", "unknown"),
+                exc_info=(exc_type, exc_val, exc_tb),
+            )
 
         some_process_raised_exception = self.trainer.strategy.reduce_boolean_decision(exc_val is not None, all=False)
 

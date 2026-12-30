@@ -424,12 +424,12 @@ def _missing_metric_head_diagnostics(nurec_summary: dict[str, Any]) -> list[str]
         if head not in metrics:
             diagnostics.append(
                 f"workflow_status='success' but {_NUREC_SUMMARY}.metrics.{head} is missing; "
-                f"read it from the aggregated_metrics 'test/{head}' key in metrics.yaml"
+                f"read it from aggregated_metrics['test/{head}']['value'] in metrics.yaml"
             )
         elif not is_finite_number(metrics[head]):
             diagnostics.append(
                 f"workflow_status='success' but {_NUREC_SUMMARY}.metrics.{head}={metrics[head]!r}; "
-                f"success requires a finite numeric value (the head was configured and reported nothing)"
+                "success requires a finite numeric value"
             )
     return diagnostics
 

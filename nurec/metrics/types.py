@@ -26,3 +26,4 @@ class MetricType(Enum):
     RLCF = auto()  # Road Local Contrast Fidelity
     LM = auto()  # Lane Markings detection
     RMTF = auto()  # Road Multi-scale Texture Fidelity
+    LPAS = auto()  # Learned Perceptual Artifact Score

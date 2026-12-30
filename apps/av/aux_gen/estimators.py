@@ -1,14 +1,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2023-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-import functools
+import ctypes
 import logging
 import math
 import platform
+import stat
 
 from contextlib import contextmanager
 from pathlib import Path
-from typing import List, Literal, Mapping, NamedTuple, Optional
+from threading import RLock, current_thread
+from typing import Callable, List, Literal, Mapping, NamedTuple, Optional
 
 # We are type-ignoring most 3rdparty as these
 # wheels are not part of the main toolchains requirement file
@@ -18,6 +20,7 @@ import point_cloud_utils as pcu
 import torch
 import torch.nn.functional as F
 
+from mmengine import Config
 from PIL import Image as PILImage
 from python.runfiles import runfiles
 from sam2.build_sam import build_sam2
@@ -33,7 +36,9 @@ from apps.av.aux_gen.device_frame import (
     DeviceFrameProcessorMetadata,
     process_device_frame_from_host,
 )
-from apps.av.aux_gen.mask2former.entropy import mask2former_postprocess
+from apps.av.aux_gen.mask2former.entropy import mask2former_postprocess, mask2former_postprocess_lowres
+from apps.av.aux_gen.mask2former.trt_plugins import register_mask2former_plugins
+from apps.av.aux_gen.profiling import profile_scope, scope
 from apps.av.aux_gen.segmentation_device_pipeline import (
     CAMERA_MASK_INPUT,
     MASK2FORMER_PROCESSOR,
@@ -54,16 +59,45 @@ from apps.av.aux_gen.segmentation_presentation import (
 from apps.av.aux_gen.segmentation_presentation import (
     save_mask2former_visualization as _save_mask2former_visualization,
 )
-from apps.av.aux_gen.trt_engine_selection import select_trt_checkpoint
+from apps.av.aux_gen.trt_engine_selection import select_trt_pack
 from apps.av.aux_gen.utils import LidarSpinMesh, plot_points_on_image_with_color
 from ncore.impl.common.transformations import transform_point_cloud
 from ncore.sensors import camera_model_from_parameters
+from nurec.libs.trt_engine_pack import PackedEngine
 from nurec.libs.vren.ensemble import ensemble_cuda, ensemble_numba  # type: ignore
+from nurec.utils.checkpoint_transfer import load_checkpoint_module, stage_checkpoint_module
 from nurec.utils.geometry import se3_matrix_inverse
 from nurec.utils.ncore_utils import AuxDataCameraSemSegProvider
+from nurec.utils.tf32 import enable_tf32
 
+
+CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75
+CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR = 76
 
 RUNFILES = runfiles.Create()
+
+
+def resolve_trt_pack_file(runfile: str) -> Path:
+    """Resolve an explicitly selected pack; never silently drop a missing dependency."""
+    resolved = RUNFILES.Rlocation(runfile) if RUNFILES is not None else None
+    for path in ([Path(resolved)] if resolved else []) + [Path("..") / runfile]:
+        try:
+            mode = path.stat().st_mode
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(mode):
+            raise ValueError(f"TensorRT pack is not a file: {path}")
+        return path
+    raise FileNotFoundError(f"TensorRT pack is missing: {runfile}")
+
+
+def trt_pack_file_available(runfile: str) -> bool:
+    """Probe optional pack presence; invalid present archives still fail on load."""
+    try:
+        resolve_trt_pack_file(runfile)
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def find_network_file_path(filename: str, search_roots: Optional[List[Path]] = None) -> Path:
@@ -74,13 +108,8 @@ def find_network_file_path(filename: str, search_roots: Optional[List[Path]] = N
     for search_path in [
         "mmseg_repo/configs/dinov2_sam",
         "mask2former_weights/file",
-        "trt_engine_sm80_x86_64/file",
-        "trt_engine_sm86_x86_64/file",
-        "trt_engine_sm89_x86_64/file",
-        "trt_engine_sm90_x86_64/file",
-        "trt_engine_sm103_aarch64/file",
-        "trt_engine_ampereplus_x86_64/file",
-        "trt_engine_ampereplus_aarch64/file",
+        "trt_engine_pack_x86_64/file",
+        "trt_engine_pack_aarch64/file",
         "sam2_egomask_weights/file",
     ]:
         # Add runfiles-based search-roots
@@ -106,8 +135,8 @@ def find_network_file_path(filename: str, search_roots: Optional[List[Path]] = N
     raise FileNotFoundError(f"Could not find file: {filename} in {default_search_roots}")
 
 
-def get_compute_capability() -> str | None:
-    """Return the current CUDA device compute capability.
+def get_physical_compute_capability() -> str | None:
+    """Return the current device's physical capability, unaffected by JIT compatibility shims.
 
     Returns:
         The active device compute capability as ``major.minor``, or
@@ -115,9 +144,21 @@ def get_compute_capability() -> str | None:
     """
     if not torch.cuda.is_available():
         return None
-    device_id = torch.cuda.current_device()
-    capability = torch.cuda.get_device_capability(device_id)
-    return f"{capability[0]}.{capability[1]}"
+    driver = ctypes.CDLL("libcuda.so.1")
+    driver.cuDeviceGet.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+    driver.cuDeviceGetAttribute.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int]
+    device = ctypes.c_int()
+    if driver.cuDeviceGet(ctypes.byref(device), torch.cuda.current_device()) != 0:
+        raise RuntimeError("Cannot resolve the current CUDA driver device")
+    capability = [ctypes.c_int(), ctypes.c_int()]
+    for value, attribute in zip(
+        capability,
+        (CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR),
+        strict=True,
+    ):
+        if driver.cuDeviceGetAttribute(ctypes.byref(value), attribute, device.value) != 0:
+            raise RuntimeError("Cannot query the physical CUDA compute capability")
+    return f"{capability[0].value}.{capability[1].value}"
 
 
 class SegmentationReturn(NamedTuple):
@@ -127,15 +168,26 @@ class SegmentationReturn(NamedTuple):
     instance_seg: Optional[dict[str, np.ndarray]]
 
 
+_TORCH_LOAD_OVERRIDE_LOCK = RLock()
+
+
 @contextmanager
 def temporary_torch_load_override():
-    """Helper function for applying local override to the torch.load() API"""
-    original_load = torch.load
-    torch.load = functools.partial(torch.load, weights_only=False)
-    try:
-        yield
-    finally:
-        torch.load = original_load
+    """Default full-object loading only in this thread; restore the loader on exit."""
+    with _TORCH_LOAD_OVERRIDE_LOCK:
+        original_load, owner = torch.load, current_thread()
+
+        def load(*args, **kwargs):
+            """Forward args and kwargs, preserving other threads' loading defaults."""
+            if current_thread() is owner:
+                kwargs.setdefault("weights_only", False)
+            return original_load(*args, **kwargs)
+
+        torch.load = load
+        try:
+            yield
+        finally:
+            torch.load = original_load
 
 
 class Mask2FormerSegmentationEstimator(DeviceFrameProcessor):
@@ -145,6 +197,7 @@ class Mask2FormerSegmentationEstimator(DeviceFrameProcessor):
 
     name = MASK2FORMER_PROCESSOR
 
+    @profile_scope("aux_gen/estimators:Mask2FormerSegmentationEstimator.__init__")
     def __init__(
         self,
         resolution: list,
@@ -156,6 +209,9 @@ class Mask2FormerSegmentationEstimator(DeviceFrameProcessor):
         backbone_feats_dim: int = -1,
         enable_trt: bool = True,
         output_uncertainty_mask: bool = False,
+        on_dataset_meta: Callable[[dict], None] | None = None,
+        trt_pack_manifests: tuple[str, ...] = (),
+        trt_attention_backend: str = "auto",
     ) -> None:
         """Initialize a CUDA Mask2Former estimator.
 
@@ -175,6 +231,13 @@ class Mask2FormerSegmentationEstimator(DeviceFrameProcessor):
                 replace the PyTorch model.
             output_uncertainty_mask: Whether device-processor outputs include
                 the semantic uncertainty mask used by visualization.
+            trt_pack_manifests: Supplemental inventories supplied by an extending
+                entrypoint; absent optional packs are skipped, while a selected
+                pack and all its bases must resolve in runfiles.
+            trt_attention_backend: Select a qualified FA3 engine when available
+                (auto), always use native TensorRT (native), or require FA3 (fa3).
+            on_dataset_meta: Called when TensorRT checkpoint metadata is ready,
+                before the TensorRT engine is initialized.
 
         Raises:
             FileNotFoundError: If the config, checkpoint, or selected engine
@@ -196,11 +259,22 @@ class Mask2FormerSegmentationEstimator(DeviceFrameProcessor):
         checkpoint_path = find_network_file_path(pretrained_checkpoint)
 
         machine = platform.machine()
-        sm_version = get_compute_capability()
+        sm_version = get_physical_compute_capability()
         gpu_name = torch.cuda.get_device_name() if enable_trt and torch.cuda.is_available() else None
-        trt_checkpoint = select_trt_checkpoint(sm_version, machine, gpu_name) if enable_trt else None
+        selected = (
+            select_trt_pack(
+                sm_version,
+                machine,
+                gpu_name,
+                trt_pack_manifests,
+                trt_pack_file_available,
+                attention_backend=trt_attention_backend,
+            )
+            if enable_trt
+            else None
+        )
 
-        if trt_checkpoint is None:
+        if selected is None:
             if enable_trt:
                 logging.warning(
                     "TensorRT requested but no precompiled engine available for "
@@ -208,36 +282,33 @@ class Mask2FormerSegmentationEstimator(DeviceFrameProcessor):
                     sm_version,
                     machine,
                 )
-            trt_checkpoint_path = None
+            packed_engine = None
         else:
-            trt_checkpoint_path = find_network_file_path(trt_checkpoint)
-
-        args = {
-            # config path
-            "config": str(config_path),
-            # ckpt path
-            "checkpoint": str(checkpoint_path),
-            "device": "cuda",
-            "cfg_options": {"model.inference_backbone_feats_dim": backbone_feats_dim},
-            "trt_checkpoint": trt_checkpoint_path,
-            "resolution": resolution if trt_checkpoint_path else None,
-        }
-
-        # Set torch.load(weights_only=False) to allow loading the full
-        # checkpoint including HistoryBuffer. Minimise scope of this overload
-        # with save/restore of original torch.load() function.
-        with temporary_torch_load_override():
-            self.predictor = mmseg.apis.init_model(
-                args["config"],
-                args["checkpoint"],
-                device=args["device"],
-                cfg_options=args["cfg_options"],
-                resolution=args["resolution"],
-                trt_checkpoint=args["trt_checkpoint"],
+            engine_name, archive, bases = selected
+            packed_engine = PackedEngine(
+                resolve_trt_pack_file(archive), engine_name, tuple(resolve_trt_pack_file(base) for base in bases)
             )
 
-        self.pretrained_checkpoint = args["checkpoint"]
-        self.trt_checkpoint: Path | None = trt_checkpoint_path
+        # Mirror mmseg/apis/inference.py:init_model's TRT guard, including PyTorch fallback.
+        use_trt = packed_engine is not None and "trt_settings" in Config.fromfile(config_path)
+        if use_trt:
+            register_mask2former_plugins()
+        engine_source = packed_engine.open_reader() if use_trt and packed_engine is not None else None
+        self.predictor = load_checkpoint_module(
+            mmseg.apis.init_model,
+            str(config_path),
+            str(checkpoint_path),
+            device="cuda",
+            allow_staging=not use_trt,
+            load_context=None if use_trt else temporary_torch_load_override(),
+            cfg_options={"model.inference_backbone_feats_dim": backbone_feats_dim},
+            resolution=resolution if packed_engine else None,
+            trt_checkpoint=engine_source,
+            on_dataset_meta=on_dataset_meta,
+        )
+
+        self.pretrained_checkpoint = str(checkpoint_path)
+        self.trt_engine: PackedEngine | None = packed_engine if use_trt else None
 
         # Get the semantic metadata
         self.stuff_classes = self.predictor.dataset_meta["classes"]
@@ -259,17 +330,20 @@ class Mask2FormerSegmentationEstimator(DeviceFrameProcessor):
         )
         return input_shape, input_dtype
 
+    @profile_scope("aux_gen/estimators:Mask2FormerSegmentationEstimator._post_process_device_tensors")
     def _post_process_device_tensors(
         self,
         logits_tensor: torch.Tensor,
-        pred_labels: torch.Tensor,
+        pred_labels: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Apply uncertainty filtering while keeping all tensors on CUDA.
 
         Args:
             logits_tensor: Class logits with shape ``[C, H, W]`` on CUDA.
                 The tensor is converted to ``float32`` for entropy processing.
-            pred_labels: Predicted labels with shape ``[1, H, W]`` on CUDA.
+            pred_labels: Predicted labels with shape ``[1, H, W]`` on CUDA, or
+                ``None`` when the backend omits them; labels then come from the
+                logits argmax.
 
         Returns:
             The filtered ``uint8[H, W]`` labels, ``float32[C, H, W]`` logits,
@@ -281,7 +355,7 @@ class Mask2FormerSegmentationEstimator(DeviceFrameProcessor):
             ValueError: If the configured class metadata has no ``building``
                 fallback class.
         """
-        if logits_tensor.device != pred_labels.device:
+        if pred_labels is not None and logits_tensor.device != pred_labels.device:
             raise ValueError(
                 f"Mask2Former logits are on {logits_tensor.device}, but labels are on {pred_labels.device}"
             )
@@ -292,12 +366,13 @@ class Mask2FormerSegmentationEstimator(DeviceFrameProcessor):
             self.estimate_logits,
         )
 
+    @profile_scope("aux_gen/estimators:Mask2FormerSegmentationEstimator.infer_device")
     def infer_device(
         self,
         image_bgr_nchw: torch.Tensor,
         ego_mask: torch.Tensor | None,
         stream: torch.cuda.Stream,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor]:
         """Run the common CUDA inference and semantic post-processing path.
 
         Args:
@@ -310,8 +385,9 @@ class Mask2FormerSegmentationEstimator(DeviceFrameProcessor):
                 post-processing.
 
         Returns:
-            Filtered ``uint8[H, W]`` labels, ``float32[C, H, W]`` logits,
-            optional CUDA DINO backbone features with the configured model
+            Filtered ``uint8[H, W]`` labels, ``float32[C, H, W]`` logits (None
+            without ``estimate_logits`` for engines exporting low-resolution
+            logits), optional CUDA DINO backbone features with the configured model
             shape and dtype, and ``bool[H, W]`` uncertainty. Backend outputs
             may alias TensorRT bindings and must be consumed or copied before
             the next inference on this estimator.
@@ -323,18 +399,28 @@ class Mask2FormerSegmentationEstimator(DeviceFrameProcessor):
                 output.
         """
         with torch.no_grad(), torch.cuda.stream(stream):
-            prediction = mmseg.apis.inference_model_device(self.predictor, image_bgr_nchw, stream)
-            logits_tensor = prediction.seg_logits.data
-            pred_labels = prediction.pred_sem_seg.data
+            with scope("aux_gen/mask2former/backend"):
+                prediction = mmseg.apis.inference_model_device(self.predictor, image_bgr_nchw, stream)
+            label_prediction = getattr(prediction, "pred_sem_seg", None)
+            pred_labels = label_prediction.data if label_prediction is not None else None
             backbone_prediction = getattr(prediction, "backbone_feats", None)
             backbone_feats = backbone_prediction.data if backbone_prediction is not None else None
-            labels_tensor, logits_tensor, uncertainty_mask = self._post_process_device_tensors(
-                logits_tensor, pred_labels
-            )
+            logits_tensor: torch.Tensor | None
+            if "seg_logits_lowres" in prediction:
+                labels_tensor, logits_tensor, uncertainty_mask = mask2former_postprocess_lowres(
+                    prediction.seg_logits_lowres.data,
+                    (image_bgr_nchw.shape[-2], image_bgr_nchw.shape[-1]),
+                    self.stuff_classes.index("building"),
+                    self.estimate_logits,
+                )
+            else:
+                labels_tensor, logits_tensor, uncertainty_mask = self._post_process_device_tensors(
+                    prediction.seg_logits.data, pred_labels
+                )
             if ego_mask is not None and "egocar" in self.stuff_classes:
                 ego_class_id = self.stuff_classes.index("egocar")
                 labels_tensor[ego_mask] = ego_class_id
-                if self.estimate_logits:
+                if self.estimate_logits and logits_tensor is not None:
                     logits_tensor[:, ego_mask] = 0
                     logits_tensor[ego_class_id, ego_mask] = 1
             return labels_tensor, logits_tensor, backbone_feats, uncertainty_mask
@@ -357,8 +443,8 @@ class Mask2FormerSegmentationEstimator(DeviceFrameProcessor):
                 "stuff_colors": self.stuff_colors,
             },
             backend={
-                "inference_backend": "tensorrt" if self.trt_checkpoint is not None else "pytorch",
-                "inference_engine": self.trt_checkpoint.name if self.trt_checkpoint is not None else None,
+                "inference_backend": "tensorrt" if self.trt_engine is not None else "pytorch",
+                "inference_engine": self.trt_engine.name if self.trt_engine is not None else None,
                 "device_input_dtype": str(input_dtype),
             },
         )
@@ -429,6 +515,7 @@ class Mask2FormerSegmentationEstimator(DeviceFrameProcessor):
                 semantic_seg_logits_out = outputs.get(SEMANTIC_LOGITS_OUTPUT)
                 if semantic_seg_logits_out is None:
                     raise RuntimeError("Mask2Former logits output buffer was not provided")
+                assert logits_tensor is not None
                 semantic_seg_logits_out.copy_(logits_tensor.permute(1, 2, 0), non_blocking=True)
             uncertainty_out = outputs.get(SEMANTIC_UNCERTAINTY_OUTPUT)
             if self.output_uncertainty_mask and uncertainty_out is None:
@@ -520,7 +607,9 @@ class Mask2FormerSegmentationEstimator(DeviceFrameProcessor):
 
         semantic_seg = _labels_to_paletted_image(labels_device.cpu().numpy())
         semantic_seg_logits = (
-            logits_device.permute(1, 2, 0).to(dtype=torch.float16).cpu().numpy() if self.estimate_logits else None
+            logits_device.permute(1, 2, 0).to(dtype=torch.float16).cpu().numpy()
+            if self.estimate_logits and logits_device is not None
+            else None
         )
         if self.estimate_dinov2_feats and backbone_feats_device is None:
             raise RuntimeError("Mask2Former backend did not return requested DINO backbone features")
@@ -559,13 +648,14 @@ class DINOv2Estimator:
 
     PATCH_SIZE = (14, 14)
 
+    @profile_scope("aux_gen/estimators:DINOv2Estimator.__init__")
     def __init__(self, resolution: list, backend: str, facet: Literal["token", "key"] = "token") -> None:
         self.backend = backend
         self.facet = facet
 
         if backend.startswith("dinov2"):
             self.model = torch.hub.load("facebookresearch/dinov2", backend)
-            self.model.eval().cuda()
+            stage_checkpoint_module(self.model.eval(), "cuda")
 
         elif backend == "nv_dinov2":
             # TODO [JH]: Figure out a more elegant way to load this model.
@@ -651,6 +741,7 @@ class DINOv2Estimator:
         self.last_extracted_facet = feature.moveaxis(3, 1)
 
     @torch.no_grad()
+    @profile_scope("aux_gen/estimators:DINOv2Estimator.predict")
     def predict(
         self, image: PILImage.Image, ego_mask: Optional[np.ndarray] = None
     ) -> tuple[np.ndarray, np.ndarray | None]:
@@ -692,6 +783,7 @@ class DINOv2Estimator:
 class LidarSegmentationByProjectEstimator:
     """Lidar semantic segmentation by projecting image segmentation results."""
 
+    @profile_scope("aux_gen/estimators:LidarSegmentationByProjectEstimator.__init__")
     def __init__(
         self,
         loader: ncore.data.SequenceLoaderProtocol,
@@ -746,6 +838,7 @@ class LidarSegmentationByProjectEstimator:
         # lidar-camera-visibility order
         self.lidar_camera_visibility_order = {camera_id: idx for idx, camera_id in enumerate(self.camera_ids)}
 
+    @profile_scope("aux_gen/estimators:LidarSegmentationByProjectEstimator.predict")
     def predict(
         self,
         lidar_sensor: ncore.data.LidarSensorProtocol,
@@ -854,7 +947,8 @@ class LidarSegmentationByProjectEstimator:
             ij = np.floor(projection.image_points.cpu().numpy()).astype(np.int32)
 
             assert projection.valid_indices is not None
-            valid_indices = projection.valid_indices.cpu()
+            # NCore's global-shutter projection squeezes a single valid index to 0-dim.
+            valid_indices = projection.valid_indices.cpu().reshape(-1)
             lidar_seg[valid_indices[non_occluded_points]] = image_seg[
                 ij[non_occluded_points, 1], ij[non_occluded_points, 0]
             ]
@@ -917,6 +1011,7 @@ class PromptlessSAM2EgoMaskEstimator(DeviceFrameProcessor):
 
     name = SAM2_PROCESSOR
 
+    @profile_scope("aux_gen/estimators:PromptlessSAM2EgoMaskEstimator.__init__")
     def __init__(
         self,
         model_cfg: str = "sam2_hiera_l",
@@ -945,8 +1040,9 @@ class PromptlessSAM2EgoMaskEstimator(DeviceFrameProcessor):
         self.pretrained_checkpoint = str(find_network_file_path(pretrained_checkpoint))
 
         # Image predictor
-        self.sam2_model = build_sam2(model_cfg, None, device=resolved_device)
-        self.sam2_model.load_state_dict(torch.load(self.pretrained_checkpoint, weights_only=True))
+        self.sam2_model = load_checkpoint_module(
+            build_sam2, model_cfg, None, device=resolved_device, state_dict_path=self.pretrained_checkpoint
+        )
         self.predictor = SAM2ImagePredictor(self.sam2_model)
 
     def metadata(self) -> DeviceFrameProcessorMetadata:
@@ -977,6 +1073,7 @@ class PromptlessSAM2EgoMaskEstimator(DeviceFrameProcessor):
         return _sam2_output_specs(resolution)
 
     @torch.no_grad()
+    @profile_scope("aux_gen/estimators:PromptlessSAM2EgoMaskEstimator.process_device")
     def process_device(
         self,
         image_bgr_nchw: torch.Tensor,
@@ -1025,43 +1122,49 @@ class PromptlessSAM2EgoMaskEstimator(DeviceFrameProcessor):
         if stream.device != image_bgr_nchw.device:
             raise ValueError(f"SAM2 stream is on {stream.device}, input is on {image_bgr_nchw.device}")
 
-        with torch.cuda.stream(stream):
+        with torch.cuda.stream(stream), enable_tf32(image_bgr_nchw.device):
             self.predictor.reset_predictor()
             self.predictor._orig_hw = [(height, width)]
 
             # The Mask2Former staging tensor is BGR uint8 NCHW. Convert it to
             # RGB float in [0, 1], then reuse SAM2's scripted resize and
             # normalization transforms directly on CUDA.
-            image_rgb = image_bgr_nchw.flip(1).to(dtype=torch.float32).div_(255.0)
-            input_image = self.predictor._transforms.transforms(image_rgb[0]).unsqueeze(0)
-            backbone_out = self.sam2_model.forward_image(input_image)
-            _, vision_feats, _, _ = self.sam2_model._prepare_backbone_features(backbone_out)
-            if self.sam2_model.directly_add_no_mem_embed:
-                vision_feats[-1] = vision_feats[-1] + self.sam2_model.no_mem_embed
+            with scope("aux_gen/sam2/preprocess"):
+                image_rgb = image_bgr_nchw.flip(1).to(dtype=torch.float32).div_(255.0)
+                input_image = self.predictor._transforms.transforms(image_rgb[0]).unsqueeze(0)
+            with scope("aux_gen/sam2/backbone"):
+                backbone_out = self.sam2_model.forward_image(input_image)
+            with scope("aux_gen/sam2/prepare_features"):
+                _, vision_feats, _, _ = self.sam2_model._prepare_backbone_features(backbone_out)
+                if self.sam2_model.directly_add_no_mem_embed:
+                    vision_feats[-1] = vision_feats[-1] + self.sam2_model.no_mem_embed
 
-            features = [
-                feat.permute(1, 2, 0).view(1, -1, *feat_size)
-                for feat, feat_size in zip(vision_feats[::-1], self.predictor._bb_feat_sizes[::-1])
-            ][::-1]
-            self.predictor._features = {"image_embed": features[-1], "high_res_feats": features[:-1]}
-            self.predictor._is_image_set = True
-            self.predictor._is_batch = False
+                features = [
+                    feat.permute(1, 2, 0).view(1, -1, *feat_size)
+                    for feat, feat_size in zip(vision_feats[::-1], self.predictor._bb_feat_sizes[::-1])
+                ][::-1]
+                self.predictor._features = {"image_embed": features[-1], "high_res_feats": features[:-1]}
+                self.predictor._is_image_set = True
+                self.predictor._is_batch = False
 
             prompt_coords = torch.zeros((1, 1, 2), dtype=torch.float32, device=image_bgr_nchw.device)
             prompt_labels = -torch.ones((1, 1), dtype=torch.int32, device=image_bgr_nchw.device)
             # SAM2ImagePredictor._predict is its PyTorch tensor interface. The
             # public predict() wrapper converts inputs and outputs through NumPy.
-            masks, scores, _ = self.predictor._predict(
-                prompt_coords,
-                prompt_labels,
-                multimask_output=True,
-                return_logits=False,
-            )
+            with scope("aux_gen/sam2/mask_decoder"):
+                masks, scores, _ = self.predictor._predict(
+                    prompt_coords,
+                    prompt_labels,
+                    multimask_output=True,
+                    return_logits=False,
+                )
             if masks.numel() == 0:
                 raise ValueError("No masks predicted by Estimator")
-            best_mask_index = scores.argmax(dim=1)
-            best_mask = masks[0].index_select(0, best_mask_index)[0]
-            ego_mask_out.copy_(self._post_process_device_mask(best_mask), non_blocking=True)
+            with scope("aux_gen/sam2/postprocess"):
+                with scope("aux_gen/sam2/select_best_mask"):
+                    best_mask_index = scores.argmax(dim=1)
+                    best_mask = masks[0].index_select(0, best_mask_index)[0]
+                ego_mask_out.copy_(self._post_process_device_mask(best_mask), non_blocking=True)
 
     @staticmethod
     def _post_process_device_mask(mask: torch.Tensor) -> torch.Tensor:
@@ -1087,14 +1190,16 @@ class PromptlessSAM2EgoMaskEstimator(DeviceFrameProcessor):
 
         # torchvision's symmetric mode repeats edge pixels, matching
         # scipy.ndimage's half-sample-symmetric ``reflect`` mode.
-        mask_float = transforms.functional.pad(
-            mask_float,
-            [median_radius] * 4,
-            padding_mode="symmetric",
-        )
-        median_mask = F.avg_pool2d(mask_float, kernel_size=15, stride=1) >= 0.5
-        dilated_mask = F.max_pool2d(median_mask.to(dtype=torch.float32), kernel_size=11, stride=1, padding=5)
-        return dilated_mask[0, 0].to(dtype=torch.uint8)
+        with scope("aux_gen/sam2/median_filter"):
+            mask_float = transforms.functional.pad(
+                mask_float,
+                [median_radius] * 4,
+                padding_mode="symmetric",
+            )
+            median_mask = F.avg_pool2d(mask_float, kernel_size=15, stride=1) >= 0.5
+        with scope("aux_gen/sam2/dilate"):
+            dilated_mask = F.max_pool2d(median_mask.to(dtype=torch.float32), kernel_size=11, stride=1, padding=5)
+            return dilated_mask[0, 0].to(dtype=torch.uint8)
 
     def predict(
         self,

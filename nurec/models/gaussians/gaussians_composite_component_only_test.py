@@ -36,13 +36,18 @@ from nurec.config.component_only import (
     MaskSource,
     ScopeRegion,
 )
+from nurec.config.model import GSplatRendererConfig
 from nurec.datasets import vehicle_light as vehicle_light_module
 from nurec.datasets.tracks import CuboidTracks, TrackFlags
 from nurec.models.background import BaseBackground
 from nurec.models.calib import BaseCalib
 from nurec.models.gaussians.gaussians_composite import GaussiansComposite, _make_row_grad_hook
 from nurec.models.gaussians.gaussians_model import BaseGaussianModel, DeformableGaussianModel, RigidGaussianModel
-from nurec.models.gaussians.initializations import BaseInitialization, NoPointsFoundException
+from nurec.models.gaussians.initializations import (
+    BaseInitialization,
+    DynamicTracksInitialization,
+    NoPointsFoundException,
+)
 from nurec.models.gaussians.renderers import BaseGaussianRenderer
 from nurec.models.gaussians.strategies import BaseGaussianStrategy
 from nurec.models.nn_extensions import TypedModuleDict
@@ -111,12 +116,13 @@ def _bare(component_only: Optional[ComponentOnlyConfig] = None) -> GaussiansComp
     model.register_load_state_dict_post_hook(model._refresh_mcmc_runtime_state_after_load)
     model.register_load_state_dict_post_hook(model._invalidate_derived_render_caches_after_load)
     model.register_state_dict_pre_hook(model._raise_if_publication_failed_before_state_dict)
-    model.config = _ns(strategy=_ns(name="gsplat"))
+    model.config = cast(
+        Any, _ns(strategy=_ns(name="gsplat"), layers={}, renderer=GSplatRendererConfig(name="3dgut-gsplat"))
+    )
     model.gaussians_strategy = _ns(refresh_runtime_scenes=lambda gaussians_nodes: None)
     model._fused_gather_generation_plan = None
     model._pending_fused_gather_generation_plan_refresh = None
     model.component_only = component_only
-    model.config = cast(Any, _ns(layers={}))
     model._component_only_layer_tracks = {}
     model._component_only_track_states = {}
     model._component_only_track_expanded = {}
@@ -128,6 +134,7 @@ def _bare(component_only: Optional[ComponentOnlyConfig] = None) -> GaussiansComp
     model._component_only_mask_spec = None
     model._component_only_viewpoints = (torch.zeros((0, 3)), torch.zeros((0,), dtype=torch.int64))
     model._cam_to_lidar_tile_mappings = {}
+    model._dynamic_track_initializations = []
     return model
 
 
@@ -282,6 +289,24 @@ class TestComponentState(unittest.TestCase):
                     )
                 )
                 self.assertEqual(model._component_state("background"), expected)
+
+    def test_lidar_depth_twin_takes_its_parents_state(self) -> None:
+        # background's state comes from its scope; the twin's entry carries the same scope, not a state.
+        scope = {ScopeRegion.residual: ComponentState.frozen}
+        model = _bare(
+            _enabled_config(
+                background=ComponentOnlyLayerConfig(scope=scope),
+                background_depth=ComponentOnlyLayerConfig(scope=scope),
+            )
+        )
+        model.config = cast(Any, _ns(layers={"background": _ns(), "background_depth": _ns(depth_twin_of="background")}))
+        self.assertEqual(model._component_state("background_depth"), ComponentState.frozen)
+
+    def test_background_far_takes_backgrounds_state(self) -> None:
+        # Even without its own entry, so a frozen background never leaves its far field training.
+        model = _bare(_enabled_config(background=ComponentOnlyLayerConfig(state=ComponentState.frozen)))
+        model.config = cast(Any, _ns(layers={"background": _ns(), "background_far": _ns(extends_background=True)}))
+        self.assertEqual(model._component_state("background_far"), ComponentState.frozen)
 
     def test_per_track_population_beats_layer_default(self) -> None:
         # disabled layer + enabled track -> the layer exists.
@@ -880,6 +905,40 @@ class TestBuildBboxMasks(_MaskHarness):
         self.assertTrue(bool(masks[pseudo].mask[0, 0, 0]))
         self.assertAlmostEqual(float(masks[pseudo].nearest_depth[0, 0, 0]), 9.0)
 
+    def test_registering_a_depth_twin_leaves_the_loss_mask_unchanged(self) -> None:
+        # The twin shares its parent's track registries (for the frozen-track hooks); the regions it then adds
+        # coincide with the parent's, so the camera loss mask is the same as without the twin's registration.
+        entry = ComponentOnlyLayerConfig(
+            masks=[MaskSource.bbox], tracks={"t_far": ComponentOnlyTrackConfig(state=ComponentState.disabled)}
+        )
+        config = _enabled_config(dynamic_rigids=entry, dynamic_rigids_depth=entry)
+        layers = _model_layers_ns()
+        layers["dynamic_rigids_depth"] = _ns(**vars(layers["dynamic_rigids"]), depth_twin_of="dynamic_rigids")
+        # Pixel 0 sees the supervised t_near, pixel 1 the disabled t_far, pixel 2 neither.
+        camera = _rendering_cam([[0.0, 1.0, 0.0], [0.57735, 0.57735, 0.57735], [-1.0, 0.0, 0.0]])
+        loss_masks = []
+        for register_twin in (False, True):
+            model = _bare(config)
+            model.config = _ns(layers=layers)
+            tracks = _rigids_tracks(device=_DEVICE)
+            model._component_only_layer_tracks = {"dynamic_rigids": tracks}
+            _resolve_and_store(model, "dynamic_rigids", tracks)
+            if register_twin:
+                model._component_only_layer_tracks["dynamic_rigids_depth"] = tracks
+                model._component_only_track_states["dynamic_rigids_depth"] = model._component_only_track_states[
+                    "dynamic_rigids"
+                ]
+                model._component_only_track_expanded["dynamic_rigids_depth"] = model._component_only_track_expanded[
+                    "dynamic_rigids"
+                ]
+            model._component_only_globally_rendered_track_ids = model._resolve_component_only_rendered_track_ids()
+            spec = build_mask_spec(config, layers, None, layer_track_states=model._component_only_track_states)
+            model._component_only_mask_spec = spec
+            regions = model.build_component_only_bbox_masks(cast(Any, camera))
+            loss_masks.append(build_camera_loss_mask(cast(Any, spec), None, regions))
+        self.assertEqual(loss_masks[0][0, 0].tolist(), [True, False, False])
+        self.assertTrue(torch.equal(loss_masks[0], loss_masks[1]))
+
     def test_semantic_only_layers_are_skipped(self) -> None:
         layers = {
             "background": _ns(class_labels=None, tracks=None),
@@ -1466,7 +1525,13 @@ class TestInitializeStrategyAppliesComponentOnly(unittest.TestCase):
                     else None
                 )
                 nodes[name] = node
-            model.config = cast(Any, _ns(layers={name: node.config for name, node in nodes.items()}))
+            model.config = cast(
+                Any,
+                _ns(
+                    layers={name: node.config for name, node in nodes.items()},
+                    renderer=GSplatRendererConfig(name="3dgut-gsplat"),
+                ),
+            )
             model.gaussians_nodes = TypedModuleDict(cast(Any, nodes))
             model.gaussians_strategy = cast(Any, strategy_factory("mcmc", None, None, False, nodes))
             model.register_load_state_dict_pre_hook(model._restore_initialization_skipped_layers)
@@ -1570,6 +1635,8 @@ class TestInitializeStrategyAppliesComponentOnly(unittest.TestCase):
 
     def test_initializes_nodes_and_applies_freezes(self) -> None:
         model = _bare(None)
+        datasource_summary = mock.MagicMock()
+        model._datasource_summary = datasource_summary
         node = _FakeRigidNode(_rigids_tracks())
         node.maybe_initialize_gaussians = cast(Any, mock.MagicMock())
         model.gaussians_nodes = TypedModuleDict({"dynamic_rigids": node})
@@ -1590,6 +1657,246 @@ class TestInitializeStrategyAppliesComponentOnly(unittest.TestCase):
         scope.assert_called_once()
         frozen.assert_called_once()
         freeze.assert_called_once()
+        datasource_summary.clear_track_point_cloud_cache.assert_called_once_with()
+
+    def test_track_point_cloud_cache_is_cleared_when_initialization_fails(self) -> None:
+        model = _bare(None)
+        datasource_summary = mock.MagicMock()
+        model._datasource_summary = datasource_summary
+        node = _FakeRigidNode(_rigids_tracks())
+        node.maybe_initialize_gaussians = cast(Any, mock.MagicMock(side_effect=RuntimeError("init failed")))
+        model.gaussians_nodes = TypedModuleDict({"dynamic_rigids": node})
+
+        with self.assertRaisesRegex(RuntimeError, "init failed"):
+            model.initialize_strategy_and_maybe_gaussians()
+
+        datasource_summary.clear_track_point_cloud_cache.assert_called_once_with()
+
+    def test_track_point_cloud_cache_is_released_after_the_dynamic_nodes(self) -> None:
+        model = _bare(None)
+        datasource_summary = mock.MagicMock()
+        model._datasource_summary = datasource_summary
+        before = _FakeRigidNode(_rigids_tracks())
+        dynamic = _FakeRigidNode(_rigids_tracks())
+        after = _FakeRigidNode(_rigids_tracks())
+        cleared_during: dict[str, bool] = {}
+
+        def record(name: str) -> None:
+            cleared_during[name] = datasource_summary.clear_track_point_cloud_cache.called
+
+        before.maybe_initialize_gaussians = cast(Any, mock.MagicMock(side_effect=lambda: record("before")))
+        dynamic.maybe_initialize_gaussians = cast(Any, mock.MagicMock(side_effect=lambda: record("dynamic")))
+        after.maybe_initialize_gaussians = cast(Any, mock.MagicMock(side_effect=lambda: record("after")))
+        model.gaussians_nodes = TypedModuleDict(
+            {"background": before, "dynamic_rigids": dynamic, "vehicle_lights": after}
+        )
+        initializer = mock.MagicMock(
+            CUBOID_DIM_SCALE_FACTOR=1.0,
+            RETURN_COLOR=False,
+            prepared_camera_clouds=None,
+            config=_ns(get=lambda _key, default: default, keep_all_track_poses=False),
+        )
+        initializer.resolve_sensor_ids.return_value = (None, None)
+        model._dynamic_track_initializations = [(cast(Any, initializer), dynamic.cuboid_tracks, dynamic)]
+        model.gaussians_strategy = _ns(
+            maybe_initialize_buffers=mock.MagicMock(),
+            refresh_runtime_scenes=mock.MagicMock(),
+        )
+        with (
+            mock.patch.object(_FakeRigidNode, "device", torch.device("cpu")),
+            mock.patch.object(model, "_apply_component_only_background_scope"),
+            mock.patch.object(model, "_apply_component_only_frozen_tracks"),
+            mock.patch.object(model, "_apply_component_only_freeze"),
+        ):
+            model.initialize_strategy_and_maybe_gaussians()
+
+        self.assertFalse(cleared_during["before"])
+        self.assertFalse(cleared_during["dynamic"])
+        self.assertTrue(cleared_during["after"])
+
+    def test_prepared_camera_nodes_are_outside_track_cache_lifetime(self) -> None:
+        model = _bare(None)
+        datasource_summary = mock.MagicMock()
+        model._datasource_summary = datasource_summary
+        leading = _FakeRigidNode(_rigids_tracks(_DEVICE))
+        first = _FakeRigidNode(_rigids_tracks(_DEVICE))
+        second = _FakeRigidNode(_rigids_tracks(_DEVICE))
+        trailing = _FakeRigidNode(_rigids_tracks(_DEVICE))
+        cached_during: dict[str, bool] = {}
+        cleared_during: dict[str, bool] = {}
+
+        def record(name: str) -> None:
+            cached_during[name] = datasource_summary.cache_track_point_clouds.called
+            cleared_during[name] = datasource_summary.clear_track_point_cloud_cache.called
+
+        leading.maybe_initialize_gaussians = cast(Any, mock.MagicMock(side_effect=lambda: record("leading")))
+        first.maybe_initialize_gaussians = cast(Any, mock.MagicMock(side_effect=lambda: record("first")))
+        second.maybe_initialize_gaussians = cast(Any, mock.MagicMock(side_effect=lambda: record("second")))
+        trailing.maybe_initialize_gaussians = cast(Any, mock.MagicMock(side_effect=lambda: record("trailing")))
+        model.gaussians_nodes = TypedModuleDict(
+            {
+                "camera_leading": leading,
+                "dynamic_a": first,
+                "dynamic_b": second,
+                "camera_trailing": trailing,
+            }
+        )
+
+        def track_initializer(*, prepared: bool) -> mock.MagicMock:
+            initializer = mock.MagicMock(
+                CUBOID_DIM_SCALE_FACTOR=1.0,
+                RETURN_COLOR=False,
+                prepared_camera_clouds=object() if prepared else None,
+                config=_ns(get=lambda _key, default: default, keep_all_track_poses=False),
+            )
+            initializer.resolve_sensor_ids.return_value = (None, None)
+            return initializer
+
+        prepared = track_initializer(prepared=True)
+        consuming = track_initializer(prepared=False)
+        model._dynamic_track_initializations = [
+            (cast(Any, prepared), leading.cuboid_tracks, leading),
+            (cast(Any, consuming), first.cuboid_tracks, first),
+            (cast(Any, consuming), second.cuboid_tracks, second),
+            (cast(Any, prepared), trailing.cuboid_tracks, trailing),
+        ]
+        model.gaussians_strategy = _ns(
+            maybe_initialize_buffers=mock.MagicMock(),
+            refresh_runtime_scenes=mock.MagicMock(),
+        )
+        with (
+            mock.patch.object(_FakeRigidNode, "device", _DEVICE),
+            mock.patch.object(model, "_apply_component_only_background_scope"),
+            mock.patch.object(model, "_apply_component_only_frozen_tracks"),
+            mock.patch.object(model, "_apply_component_only_freeze"),
+        ):
+            model.initialize_strategy_and_maybe_gaussians()
+
+        self.assertFalse(cached_during["leading"])
+        self.assertTrue(cached_during["first"])
+        self.assertFalse(cleared_during["second"])
+        self.assertTrue(cleared_during["trailing"])
+        datasource_summary.cache_track_point_clouds.assert_called_once()
+        datasource_summary.clear_track_point_cloud_cache.assert_called_once_with()
+
+    def test_dynamic_track_prefetch_uses_node_tracks(self) -> None:
+        model = _bare(None)
+        model._datasource_summary = mock.MagicMock()
+        model.cuboid_tracks = _rigids_tracks(_DEVICE)
+        fused_tracks = copy.deepcopy(model.cuboid_tracks)
+        fused_tracks.tracks_poses.data[:, 0] += 1
+        initializer = mock.MagicMock(
+            CUBOID_DIM_SCALE_FACTOR=1.0,
+            RETURN_COLOR=False,
+            prepared_camera_clouds=None,
+            config=_ns(get=lambda _key, default: default, keep_all_track_poses=False),
+        )
+        initializer.resolve_sensor_ids.return_value = (None, None)
+        # Pending-set membership requires hashable nodes (nn.Module in production).
+        nodes = [cast(Any, type("Node", (), {"device": _DEVICE})()) for _ in range(2)]
+        model._dynamic_track_initializations = [
+            (cast(Any, initializer), fused_tracks, cast(Any, node)) for node in nodes
+        ]
+
+        model._prefetch_shared_dynamic_track_point_clouds(set(nodes))
+
+        prefetched_tracks = model._datasource_summary.cache_track_point_clouds.call_args.args[0]
+        torch.testing.assert_close(prefetched_tracks.tracks_poses.data, fused_tracks.tracks_poses.data)
+        self.assertFalse(torch.equal(prefetched_tracks.tracks_poses.data, model.cuboid_tracks.tracks_poses.data))
+
+    def test_dynamic_track_prefetch_skips_prepared_camera_clouds(self) -> None:
+        model = _bare(None)
+        model._datasource_summary = mock.MagicMock()
+        initializer = mock.MagicMock(
+            CUBOID_DIM_SCALE_FACTOR=1.0,
+            RETURN_COLOR=False,
+            prepared_camera_clouds=object(),
+            config=_ns(get=lambda _key, default: default, keep_all_track_poses=False),
+        )
+        initializer.resolve_sensor_ids.return_value = (None, None)
+        nodes = [cast(Any, type("Node", (), {"device": _DEVICE})()) for _ in range(2)]
+        model._dynamic_track_initializations = [
+            (cast(Any, initializer), _rigids_tracks(_DEVICE), cast(Any, node)) for node in nodes
+        ]
+
+        # Prepared camera nodes are excluded from the pre-loop pending set.
+        model._prefetch_shared_dynamic_track_point_clouds(set())
+
+        model._datasource_summary.cache_track_point_clouds.assert_not_called()
+
+    def test_dynamic_track_prefetch_ignores_consumed_prepared_camera_clouds(self) -> None:
+        model = _bare(None)
+        datasource_summary = mock.MagicMock()
+        model._datasource_summary = datasource_summary
+        cam_a = _FakeRigidNode(_make_tracks([("cam_a", "automobile", (0.0, 10.0, 0.0))], device=_DEVICE))
+        cam_b = _FakeRigidNode(_make_tracks([("cam_b", "automobile", (5.0, 10.0, 0.0))], device=_DEVICE))
+        dyn_a = _FakeRigidNode(_make_tracks([("dyn_a", "automobile", (0.0, 20.0, 0.0))], device=_DEVICE))
+        dyn_b = _FakeRigidNode(_make_tracks([("dyn_b", "automobile", (5.0, 20.0, 0.0))], device=_DEVICE))
+        cached_during: dict[str, bool] = {}
+
+        def camera_initializer() -> mock.MagicMock:
+            initializer = mock.MagicMock(
+                CUBOID_DIM_SCALE_FACTOR=2.0,
+                RETURN_COLOR=False,
+                prepared_camera_clouds=object(),
+                config=_ns(get=lambda _key, default: default, keep_all_track_poses=False),
+            )
+            initializer.resolve_sensor_ids.return_value = (None, None)
+            return initializer
+
+        def pending_initializer() -> mock.MagicMock:
+            initializer = mock.MagicMock(
+                CUBOID_DIM_SCALE_FACTOR=1.0,
+                RETURN_COLOR=False,
+                prepared_camera_clouds=None,
+                config=_ns(get=lambda _key, default: default, keep_all_track_poses=False),
+            )
+            initializer.resolve_sensor_ids.return_value = (None, None)
+            return initializer
+
+        cam_a_init = camera_initializer()
+        cam_b_init = camera_initializer()
+        dyn_a_init = pending_initializer()
+        dyn_b_init = pending_initializer()
+
+        def consume(name: str, initializer: mock.MagicMock) -> None:
+            initializer.prepared_camera_clouds = None
+            cached_during[name] = datasource_summary.cache_track_point_clouds.called
+
+        def record(name: str) -> None:
+            cached_during[name] = datasource_summary.cache_track_point_clouds.called
+
+        cam_a.maybe_initialize_gaussians = cast(Any, mock.MagicMock(side_effect=lambda: consume("cam_a", cam_a_init)))
+        cam_b.maybe_initialize_gaussians = cast(Any, mock.MagicMock(side_effect=lambda: consume("cam_b", cam_b_init)))
+        dyn_a.maybe_initialize_gaussians = cast(Any, mock.MagicMock(side_effect=lambda: record("dyn_a")))
+        dyn_b.maybe_initialize_gaussians = cast(Any, mock.MagicMock(side_effect=lambda: record("dyn_b")))
+        model.gaussians_nodes = TypedModuleDict(
+            {"camera_a": cam_a, "camera_b": cam_b, "dynamic_a": dyn_a, "dynamic_b": dyn_b}
+        )
+        model._dynamic_track_initializations = [
+            (cast(Any, cam_a_init), cam_a.cuboid_tracks, cam_a),
+            (cast(Any, cam_b_init), cam_b.cuboid_tracks, cam_b),
+            (cast(Any, dyn_a_init), dyn_a.cuboid_tracks, dyn_a),
+            (cast(Any, dyn_b_init), dyn_b.cuboid_tracks, dyn_b),
+        ]
+        model.gaussians_strategy = _ns(
+            maybe_initialize_buffers=mock.MagicMock(),
+            refresh_runtime_scenes=mock.MagicMock(),
+        )
+        with (
+            mock.patch.object(_FakeRigidNode, "device", _DEVICE),
+            mock.patch.object(model, "_apply_component_only_background_scope"),
+            mock.patch.object(model, "_apply_component_only_frozen_tracks"),
+            mock.patch.object(model, "_apply_component_only_freeze"),
+        ):
+            model.initialize_strategy_and_maybe_gaussians()
+
+        self.assertFalse(cached_during["cam_a"])
+        self.assertFalse(cached_during["cam_b"])
+        self.assertTrue(cached_during["dyn_a"])
+        datasource_summary.cache_track_point_clouds.assert_called_once()
+        prefetched_tracks = datasource_summary.cache_track_point_clouds.call_args.args[0]
+        self.assertEqual(set(prefetched_tracks.tracks_id), {"dyn_a", "dyn_b"})
 
     def test_initializes_every_node_inside_one_shared_vehicle_light_frame_cache(self) -> None:
         model = _bare(None)
@@ -1643,7 +1950,10 @@ class TestInitializeStrategyAppliesComponentOnly(unittest.TestCase):
         model.obj_track_ids = {}
         model.config = cast(
             Any,
-            _ns(layers={"dynamic_rigids": owner.config, "vehicle_lights": empty_light.config}),
+            _ns(
+                layers={"dynamic_rigids": owner.config, "vehicle_lights": empty_light.config},
+                renderer=GSplatRendererConfig(name="3dgut-gsplat"),
+            ),
         )
         model.trainer_config = cast(Any, object())
         unadjusted_config = _ns(
@@ -2197,6 +2507,7 @@ class _FakeFactoryNode(BaseGaussianModel):
         torch.nn.Module.__init__(self)  # intentionally skip BaseGaussianModel.__init__
         self.config = layer_config
         self.cuboid_subset = cuboid_subset
+        self.cuboid_tracks = cuboid_subset
         self.weight: torch.nn.Parameter = torch.nn.Parameter(torch.randn(4, 3))
 
     def get_num_gaussians(self) -> int:
@@ -2204,6 +2515,35 @@ class _FakeFactoryNode(BaseGaussianModel):
 
     def get_positions(self) -> torch.nn.Parameter:
         return self.weight
+
+
+class TestDepthTwinMotion(unittest.TestCase):
+    """A Simuli *_depth twin is built from its parent's tracks. Owning a copy would render the LiDAR at
+    uncalibrated poses while the camera uses the parent's calibration, so the composite rejects it."""
+
+    @staticmethod
+    def _rigid(source_layer: Optional[str]) -> RigidGaussianModel:
+        node = RigidGaussianModel.__new__(RigidGaussianModel)
+        torch.nn.Module.__init__(node)
+        node.config = cast(Any, _ns(motion_source_layer=source_layer))
+        node._motion_source_ref = None
+        node.is_static = False
+        node.nearest_neighbor_track_for_lidar = False
+        node.cuboid_tracks = _make_tracks([("t_car", "automobile", (0.0, 10.0, 0.0))])
+        node.tracks_calib = SkipTracksCalib.__new__(SkipTracksCalib)
+        return node
+
+    def test_rigid_depth_twin_must_follow_its_parents_motion(self) -> None:
+        model = _bare(None)
+        model.config = _ns(
+            layers={"dynamic_rigids": _ns(), "dynamic_rigids_depth": _ns(depth_twin_of="dynamic_rigids")}
+        )
+        parent = self._rigid(None)
+        with self.assertRaisesRegex(ValueError, "must set motion_source_layer: dynamic_rigids"):
+            model._bind_motion_source_layers({"dynamic_rigids_depth": self._rigid(None), "dynamic_rigids": parent})
+        twin = self._rigid("dynamic_rigids")
+        model._bind_motion_source_layers({"dynamic_rigids_depth": twin, "dynamic_rigids": parent})
+        self.assertIs(twin.get_motion_source(), parent)
 
 
 @_NEEDS_CUDA
@@ -2251,6 +2591,8 @@ class TestConstructorWiring(unittest.TestCase):
         component_only: Optional[ComponentOnlyConfig],
         datasource: Optional[SimpleNamespace] = None,
         no_points_model_name: Optional[str] = None,
+        model_config: Optional[Any] = None,
+        initializer: object | None = None,
     ) -> tuple[GaussiansComposite, dict]:
         captured: dict = {}
 
@@ -2282,7 +2624,8 @@ class TestConstructorWiring(unittest.TestCase):
             mock.patch("nurec.models.gaussians.gaussians_composite.model_config_compatibility_check"),
             mock.patch.object(BaseCalib, "factory", side_effect=fake_calib_factory),
             mock.patch.object(BaseBackground, "factory", side_effect=fake_background_factory),
-            mock.patch.object(BaseInitialization, "factory", return_value=object()),
+            mock.patch.object(BaseInitialization, "factory", return_value=initializer or object()),
+            mock.patch("nurec.models.gaussians.gaussians_composite.MemoizedInitialization", return_value=object()),
             mock.patch.object(BaseGaussianModel, "factory", side_effect=fake_model_factory),
             mock.patch.object(BaseGaussianStrategy, "factory", side_effect=fake_strategy_factory),
             mock.patch.object(BaseGaussianRenderer, "factory", return_value=_ns()),
@@ -2292,7 +2635,7 @@ class TestConstructorWiring(unittest.TestCase):
             mock.patch("torch.cuda.Stream", return_value=None),
         ):
             model = GaussiansComposite(
-                self.cfg.model,
+                model_config if model_config is not None else self.cfg.model,
                 self.cfg.trainer,
                 cast(Any, datasource),
                 init_from_datasource=True,
@@ -2382,6 +2725,107 @@ class TestConstructorWiring(unittest.TestCase):
         self.assertIn("deformable", str(cm.exception))
         self.assertIn("mixed enabled/frozen", str(cm.exception))
 
+    def _with_depth_twin(self, parent_id: str, twin_id: Optional[str] = None) -> Any:
+        """The fixture model config plus a Simuli LiDAR-depth twin of ``parent_id`` (``<parent>_depth`` by default)."""
+        model_config = self.cfg.model.model_copy(deep=True)
+        model_config.layers[twin_id or f"{parent_id}_depth"] = model_config.layers[parent_id].model_copy(
+            deep=True, update={"depth_twin_of": parent_id}
+        )
+        return model_config
+
+    def test_depth_twins_are_declared_not_named(self) -> None:
+        # Only a declared twin follows its parent, whatever its name: freezing background and dynamic_rigids builds
+        # dynamic_rigids' declared twin, while the undeclared `background_depth` is an ordinary unlisted layer.
+        model_config = self._with_depth_twin("dynamic_rigids", "dynamic_rigids_lidar")
+        model_config.layers["background_depth"] = model_config.layers["background"].model_copy(deep=True)
+        frozen = ComponentOnlyLayerConfig(state=ComponentState.frozen)
+        model, _ = self._construct(
+            _enabled_config(background=frozen, dynamic_rigids=frozen, dynamic_rigids_lidar=frozen),
+            model_config=model_config,
+        )
+        self.assertEqual(set(model.gaussians_nodes), {"background", "dynamic_rigids", "dynamic_rigids_lidar"})
+
+    def test_depth_twin_is_built_with_its_parent(self) -> None:
+        model, _ = self._construct(None, model_config=self._with_depth_twin("dynamic_rigids"))
+        self.assertIn("dynamic_rigids", model.gaussians_nodes)
+        self.assertIn("dynamic_rigids_depth", model.gaussians_nodes)
+
+    def test_depth_twin_is_skipped_and_reported_with_its_parent(self) -> None:
+        # Only a pedestrian track: dynamic_rigids (automobile) matches nothing, so it and its twin are absent.
+        tracks = _make_tracks([("t_ped", "pedestrian", (5.0, 10.0, 0.0))], device=_DEVICE)
+        with self.assertLogs("nurec.models.gaussians.gaussians_composite", level="INFO") as logs:
+            model, _ = self._construct(
+                None, datasource=self._datasource(tracks), model_config=self._with_depth_twin("dynamic_rigids")
+            )
+        self.assertNotIn("dynamic_rigids", model.gaussians_nodes)
+        self.assertNotIn("dynamic_rigids_depth", model.gaussians_nodes)
+        self.assertTrue(
+            any("'dynamic_rigids_depth' together with its parent 'dynamic_rigids'" in line for line in logs.output)
+        )
+
+    def test_component_only_builds_and_freezes_twin_with_its_parent(self) -> None:
+        frozen = ComponentOnlyLayerConfig(state=ComponentState.frozen)
+        model, _ = self._construct(
+            _enabled_config(dynamic_rigids=frozen, dynamic_rigids_depth=frozen),
+            model_config=self._with_depth_twin("dynamic_rigids"),
+        )
+        self.assertEqual(set(model.gaussians_nodes), {"dynamic_rigids", "dynamic_rigids_depth"})
+
+    def test_component_only_rejects_twin_state_different_from_parent(self) -> None:
+        # disabled twin under an enabled parent, and an enabled twin under a disabled (unlisted) parent
+        for layers in (
+            {"dynamic_rigids": ComponentOnlyLayerConfig()},
+            {"dynamic_rigids_depth": ComponentOnlyLayerConfig()},
+        ):
+            with self.subTest(layers=sorted(layers)):
+                with self.assertRaises(ValueError) as cm:
+                    self._construct(_enabled_config(**layers), model_config=self._with_depth_twin("dynamic_rigids"))
+                self.assertIn("LiDAR-depth layer 'dynamic_rigids_depth'", str(cm.exception))
+
+    def test_depth_twin_selects_its_parents_tracks(self) -> None:
+        # The twin node is built from its parent's track subset, so its track selector (used by asset edits,
+        # insertion and get_gaussians_node_ids) must be the parent's too, whatever the twin's own config says.
+        model_config = self._with_depth_twin("dynamic_rigids")
+        model_config.layers["dynamic_rigids_depth"].tracks.label_classes = ["pedestrian"]
+        model, _ = self._construct(None, model_config=model_config)
+        self.assertEqual(model.obj_track_ids["dynamic_rigids"].track_ids, ["t_car"])
+        self.assertEqual(model.obj_track_ids["dynamic_rigids_depth"].track_ids, ["t_car"])
+
+    def test_component_only_per_track_freeze_reaches_the_twin(self) -> None:
+        # Identical entries with one frozen and one enabled track: the twin must freeze the same rows and sit out
+        # densification like its parent, or the frozen track keeps training through the LiDAR loss.
+        entry = ComponentOnlyLayerConfig(
+            state=ComponentState.enabled,
+            masks=[MaskSource.bbox],
+            tracks={"t_car_b": ComponentOnlyTrackConfig(state=ComponentState.frozen)},
+        )
+        track_specs = [("t_car_a", "automobile", (0.0, 10.0, 0.0)), ("t_car_b", "automobile", (5.0, 10.0, 0.0))]
+        model, captured = self._construct(
+            _enabled_config(dynamic_rigids=entry, dynamic_rigids_depth=entry),
+            datasource=self._datasource(_make_tracks(track_specs, device=_DEVICE)),
+            model_config=self._with_depth_twin("dynamic_rigids"),
+        )
+        excluded = set(captured["strategy_config"].exclude_layer_ids)
+        self.assertLessEqual({"dynamic_rigids", "dynamic_rigids_depth"}, excluded)
+        # The twin reuses the parent's tracks, so the mask regions it adds are the parent's.
+        layer_tracks = model._component_only_layer_tracks
+        self.assertIs(layer_tracks["dynamic_rigids_depth"], layer_tracks["dynamic_rigids"])
+
+        node_tracks = _make_tracks(track_specs)
+        nodes = {layer_id: _FakeRigidNode(node_tracks) for layer_id in ("dynamic_rigids", "dynamic_rigids_depth")}
+        model.gaussians_nodes = TypedModuleDict(nodes)
+        model._apply_component_only_frozen_tracks()
+        frozen_index = list(node_tracks.tracks_id).index("t_car_b")
+        for layer_id, node in nodes.items():
+            with self.subTest(layer=layer_id):
+                node.positions.sum().backward()
+                frozen_rows = node.gaussian_cuboid_ids == frozen_index
+                self.assertTrue(torch.equal(_grad(node.positions)[frozen_rows], torch.zeros(int(frozen_rows.sum()), 3)))
+                self.assertTrue(
+                    torch.equal(_grad(node.positions)[~frozen_rows], torch.ones(int((~frozen_rows).sum()), 3))
+                )
+                self.assertEqual(node.freeze_tracks_calls, [[frozen_index]])
+
     def test_disabled_section_is_inert(self) -> None:
         model, _ = self._construct(ComponentOnlyConfig(enabled=False))
         self.assertIsNone(model.component_only)
@@ -2425,6 +2869,13 @@ class TestConstructorWiring(unittest.TestCase):
             )
         self.assertIn("non-disabled layer 'dynamic_deformables'", str(cm.exception))
         self.assertIn("initialization found no points", str(cm.exception))
+
+    def test_full_training_records_layers_with_no_matching_tracks(self) -> None:
+        tracks = _make_tracks([("t_car", "automobile", (0.0, 10.0, 0.0))], device=_DEVICE)
+        model, _ = self._construct(None, datasource=self._datasource(tracks))
+        self.assertIn("dynamic_deformables", model.declared_layer_ids)
+        self.assertNotIn("dynamic_deformables", model.gaussians_nodes)
+        self.assertIn("dynamic_deformables", model.omitted_track_layer_ids)
 
     def test_non_disabled_track_layer_with_empty_selector_fails_loud(self) -> None:
         # Keep background constructed so the generic all-layers-disabled guard
@@ -2472,6 +2923,32 @@ class TestConstructorWiring(unittest.TestCase):
         # densification — disabled tracks are absent, and their presence
         # in the config alone must not cost the layer its MCMC.
         self.assertNotIn("dynamic_rigids", captured["strategy_config"].exclude_layer_ids)
+
+    def test_dynamic_prefetch_records_only_component_enabled_tracks(self) -> None:
+        tracks = _make_tracks(
+            [("t_car_a", "automobile", (0.0, 10.0, 0.0)), ("t_car_b", "automobile", (5.0, 10.0, 0.0))],
+            device=_DEVICE,
+        )
+        initializer = object.__new__(DynamicTracksInitialization)
+        model, _ = self._construct(
+            _enabled_config(
+                dynamic_rigids=ComponentOnlyLayerConfig(
+                    tracks={"t_car_b": ComponentOnlyTrackConfig(state=ComponentState.disabled)}
+                )
+            ),
+            datasource=self._datasource(tracks),
+            initializer=initializer,
+        )
+
+        node = model.gaussians_nodes["dynamic_rigids"]
+        recorded_tracks = [
+            tracked_subset
+            for tracked_initializer, tracked_subset, tracked_node in model._dynamic_track_initializations
+            if tracked_initializer is initializer and tracked_node is node
+        ]
+
+        self.assertEqual(len(recorded_tracks), 1)
+        self.assertEqual(recorded_tracks[0].tracks_id, ["t_car_a"])
 
     def test_component_only_disabled_adds_no_exclusions(self) -> None:
         _, captured = self._construct(ComponentOnlyConfig(enabled=False))

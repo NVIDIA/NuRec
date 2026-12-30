@@ -22,6 +22,7 @@ import torch
 
 from pytorch_lightning import LightningModule
 
+from nurec.config.systems import GaussiansSystemConfig
 from nurec.datasets.ncore import NCORETrainDataset
 from nurec.systems.active_tile_mapping_prewarmer import ActiveTileMappingPrewarmer
 from nurec.systems.base import BaseSystemSO, DDPStrategySO
@@ -39,11 +40,17 @@ class _PrewarmModel(torch.nn.Module):
         # regression below does not optimize it.
         self.ddp_anchor = torch.nn.Parameter(torch.zeros(()))
         self.register_buffer("calibration_version", torch.tensor(0, dtype=torch.int64))
+        # Checkpoint load restores the unique-id generation of every Gaussian node; this model has none.
+        self.gaussians_nodes = torch.nn.ModuleDict()
         self.cache: dict[int, torch.Tensor] = {}
         self.build_calls: list[int] = []
         self.calib_global_steps: list[int | None] = []
         self.failure_cuda_work: torch.Tensor | None = None
         self.on_train_from_scratch_start = MagicMock()
+        self.enforce_thin_3dgut_parameters = MagicMock()
+        self.controller_distillation_active = False
+        self._distillation_start_step = -1
+        self.gaussians_strategy = None
 
     def active_tile_mapping_prewarm_enabled(self) -> bool:
         return self.enabled
@@ -60,9 +67,9 @@ class _PrewarmModel(torch.nn.Module):
         assert data_batch.camera is not None and data_batch.lidar is not None
         assert data_batch.camera.labels.rgb is None
         assert data_batch.lidar.labels.distance is None
-        unique_sensor_frame_idx = data_batch.camera.meta[0].unique_sensor_frame_idx_tensor
-        assert unique_sensor_frame_idx is not None
-        device = unique_sensor_frame_idx.device
+        unique_frame_idx = data_batch.camera.meta[0].unique_frame_idx_tensor
+        assert unique_frame_idx is not None
+        device = unique_frame_idx.device
         if self.fail:
             assert device.type == "cuda"
             self.failure_cuda_work = torch.arange(4096, device=device, dtype=torch.float32).sin()
@@ -143,6 +150,10 @@ def _system(
     system = GaussiansSystem.__new__(GaussiansSystem)
     LightningModule.__init__(system)
     system.resume_weights_only = False
+    system.config = cast(
+        GaussiansSystemConfig,
+        SimpleNamespace(training_scale_cap_by_layer_m={}),
+    )
     cast(Any, system)._trainer = SimpleNamespace(
         global_rank=0,
         global_step=0,

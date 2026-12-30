@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 import torch
 
+from gsplat.geometry.functional.pose import se3pose_from_matrix
 from scipy.spatial.transform import Rotation
 
 from ncore.data import (
@@ -20,7 +21,6 @@ from ncore.data import (
     ShutterType,
 )
 from ncore.sensors import OpenCVFisheyeCameraModel, RowOffsetStructuredSpinningLidarModel, camera_model_from_parameters
-from nurec.libs.geometry.kernels.pose import se3pose_from_matrix
 from nurec.libs.sensors.kernels.cameras import image_points_to_camera_rays, image_points_to_world_rays_shutter_pose
 from nurec.libs.sensors.kernels.lidars import generate_spinning_lidar_rays
 from nurec.utils.batch import RenderingData, compute_pixel_footprint, generate_grid_2d_indices
@@ -149,7 +149,8 @@ def test_pixels_to_world_rays_shutter_pose(data: ProberDataSet, test_mode: _Impl
         image_points = 0.5 + pixel_idxs.to(camera_model.dtype)
 
         if test_mode == _ImplementationTestMode.NCORE_IMPLEMENTATION:
-            camera_rays = camera_model.image_points_to_camera_rays(image_points).reshape(-1, 3)
+            camera_rays_return = camera_model.image_points_to_camera_rays(image_points.reshape(-1, 2))
+            camera_rays = camera_rays_return.camera_rays
             if isinstance(camera_model, OpenCVFisheyeCameraModel):
                 # Validate NCore's default inverse independently over the entire image.
                 # Its convergence tolerance is angular: the polynomial slope can
@@ -157,6 +158,7 @@ def test_pixels_to_world_rays_shutter_pose(data: ProberDataSet, test_mode: _Impl
                 # NCore >= 19.8.5 converges to ~2e-7 rad in float32 (19.8.4 left
                 # up to 1.6e-6 rad), keep the tolerance tight to catch regressions.
                 with torch.no_grad():
+                    assert camera_rays_return.valid_flag.all()
                     assert torch.isfinite(camera_rays).all()
                     rays64 = camera_rays.double()
                     theta = torch.atan2(torch.linalg.vector_norm(rays64[:, :2], dim=-1), rays64[:, 2])
@@ -213,7 +215,7 @@ def test_pixels_to_world_rays_shutter_pose(data: ProberDataSet, test_mode: _Impl
                 T_sensor_world_startend[1],
                 start_timestamp_us=int(timestamps_startend_us[0].item()),
                 end_timestamp_us=int(timestamps_startend_us[1].item()),
-                camera_rays=camera_rays,
+                camera_rays=camera_rays_return,
                 return_timestamps=True,
                 return_T_sensor_worlds=False,
             )
@@ -303,7 +305,9 @@ def test_fisheye_default_inverse_agrees_for_rays_footprints_and_depth_scale():
     )
 
     # NCore produces footprint inputs and also serves the depth-export path.
-    ncore_rays = camera_model.pixels_to_camera_rays(pixel_idxs).reshape(height, width, 3)
+    ncore_rays_return = camera_model.pixels_to_camera_rays(pixel_idxs.reshape(-1, 2))
+    assert ncore_rays_return.valid_flag.all()
+    ncore_rays = ncore_rays_return.camera_rays.reshape(height, width, 3)
     sensorlib_parameters = CameraModelConverter.convert(camera_model, device=device)
     slang_rays = image_points_to_camera_rays(
         image_points, sensorlib_parameters.projection, sensorlib_parameters.external_distortion

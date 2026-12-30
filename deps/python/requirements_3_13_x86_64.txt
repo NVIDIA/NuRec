@@ -218,10 +218,7 @@ anyio==4.14.2 \
     #   httpx
 apex @ file:///opt/nvidia/nurec-build-deps/wheelhouse/apex-0.1+git312acb4pt2.11.0cu128sm80to120ptx100-cp313-cp313-linux_x86_64.whl#sha256=9ed1c5cb03309fc3a1ce0b67674c3e824487d72cb560a2f9ba86703537c122ea \
     --hash=sha256:9ed1c5cb03309fc3a1ce0b67674c3e824487d72cb560a2f9ba86703537c122ea
-    # via -r deps/python/requirements_3_13_common.in
-asciitree==0.3.3 \
-    --hash=sha256:4aa4b9b649f85e3fcb343363d97564aa1fb62e249677f2e18a96765145cc0f6e
-    # via zarr
+    # via -r deps/python/requirements_3_13_x86_64.in
 attrs==23.1.0 \
     --hash=sha256:1f28b4522cdc2fb4256ac1a020c78acf9cba2c6b461ccd2c126f3aa8e8335d04 \
     --hash=sha256:6279836d581513a26f1bf235f9acd333bc9115683f14f7e8fae46c98fc50e015
@@ -245,7 +242,7 @@ cachetools==4.2.4 \
     # via cudf-cu12
 causal-conv1d @ file:///opt/nvidia/nurec-build-deps/wheelhouse/causal_conv1d-1.5.2+git9332030pt2.11.0cu128sm80to120ptx100-cp313-cp313-linux_x86_64.whl#sha256=1dc927116c95865ab2c88768bbebe5eee72988ccb1043575e34168795e6967cd \
     --hash=sha256:1dc927116c95865ab2c88768bbebe5eee72988ccb1043575e34168795e6967cd
-    # via -r deps/python/requirements_3_13_common.in
+    # via -r deps/python/requirements_3_13_x86_64.in
 cbor2==5.9.0 \
     --hash=sha256:0322296b9d52f55880e300ba8ba09ecf644303b99b51138bbb1c0fb644fa7c3e \
     --hash=sha256:0485d3372fc832c5e16d4eb45fa1a20fc53e806e6c29a1d2b0d3e176cedd52b9 \
@@ -475,7 +472,7 @@ contourpy==1.3.3 \
     # via matplotlib
 cosmos-predict2 @ file:///opt/nvidia/nurec-build-deps/wheelhouse/cosmos_predict2-1.0.9+nre2-py3-none-any.whl#sha256=8118bbf63d292b76a8a0cf89dd1f5ce674e9d196a3f330a466afa9e580dab2b6 \
     --hash=sha256:8118bbf63d292b76a8a0cf89dd1f5ce674e9d196a3f330a466afa9e580dab2b6
-    # via -r deps/python/requirements_3_13_common.in
+    # via -r deps/python/requirements_3_13_x86_64.in
 coverage==7.8.0 \
     --hash=sha256:042e7841a26498fff7a37d6fda770d17519982f5b7d8bf5278d140b67b61095f \
     --hash=sha256:04bfec25a8ef1c5f41f5e7e5c842f6b615599ca8ba8391ec33a9290d9d2db3a3 \
@@ -696,10 +693,10 @@ debugpy==1.8.0 \
     --hash=sha256:ef54404365fae8d45cf450d0544ee40cefbcb9cb85ea7afe89a963c27028261e \
     --hash=sha256:ef9ab7df0b9a42ed9c878afd3eaaff471fce3fa73df96022e1f5c9f8f8c87ada
     # via -r deps/python/requirements_3_13_common.in
-decord @ file:///opt/nvidia/nurec-build-deps/wheelhouse/decord-0.6.0+nre4-cp313-cp313-manylinux_2_31_x86_64.whl#sha256=56e5c52b38f7503fe6ac501f0fde6647bb39374652e357b27c95ac2b8008d45f \
-    --hash=sha256:56e5c52b38f7503fe6ac501f0fde6647bb39374652e357b27c95ac2b8008d45f
+decord @ file:///opt/nvidia/nurec-build-deps/wheelhouse/decord-0.6.0+nre5-cp313-cp313-manylinux_2_31_x86_64.whl#sha256=53262cb24cc1ae0f28ad44ccdb3b64856c9ac282ba5b1321edf96b6e2459a065 \
+    --hash=sha256:53262cb24cc1ae0f28ad44ccdb3b64856c9ac282ba5b1321edf96b6e2459a065
     # via
-    #   -r deps/python/requirements_3_13_common.in
+    #   -r deps/python/requirements_3_13_x86_64.in
     #   cosmos-predict2
 diffusers==0.38.0 \
     --hash=sha256:18e53f9e539096320470f62c6360a6fd5727ff28cffda566265316e13fcdb612 \
@@ -712,6 +709,10 @@ distributed==2025.9.1 \
 distributed-ucxx-cu12==0.46.0 \
     --hash=sha256:d0fbf051a986da808e15ee3f5b9f83e69e518eb00d4cf7e7f650c60a62abed96
     # via raft-dask-cu12
+donfig==0.8.1.post1 \
+    --hash=sha256:2a3175ce74a06109ff9307d90a230f81215cbac9a751f4d1c6194644b8204f9d \
+    --hash=sha256:3bef3413a4c1c601b585e8d297256d0c1470ea012afa6e8461dc28bfb7c23f52
+    # via zarr
 dracopy==2.0.0 \
     --hash=sha256:00ed24e138bcfbf2605d495c3a4e6c17b71cbd0b63b78e945d9d3c89d4fb9d69 \
     --hash=sha256:05b5d4054402877f50221bc917e2943214a956d8d746e01b21f57ecc2d0adf21 \
@@ -768,10 +769,6 @@ einops==0.8.1 \
     #   -r deps/python/requirements_3_13_common.in
     #   cosmos-predict2
     #   mamba-ssm
-fasteners==0.18 \
-    --hash=sha256:1d4caf5f8db57b0e4107d94fd5a1d02510a450dced6ca77d1839064c1bacf20c \
-    --hash=sha256:cb7c13ef91e0c7e4fe4af38ecaf6b904ec3f5ce0dda06d34924b6b74b869d953
-    # via zarr
 fastrlock==0.8.3 \
     --hash=sha256:001fd86bcac78c79658bac496e8a17472d64d558cd2227fdc768aa77f877fe40 \
     --hash=sha256:04bb5eef8f460d13b8c0084ea5a9d3aab2c0573991c880c0a34a56bb14951d30 \
@@ -1055,6 +1052,7 @@ fsspec==2026.9.0 \
     #   dask
     #   dask-cudf-cu12
     #   huggingface-hub
+    #   nvidia-ncore
     #   pytorch-lightning
     #   s3fs
     #   torch
@@ -1066,6 +1064,39 @@ ftfy==6.3.1 \
 fvcore==0.1.5.post20221221 \
     --hash=sha256:f2fb0bb90572ae651c11c78e20493ed19b2240550a7e4bbb2d6de87bdd037860
     # via cosmos-predict2
+google-crc32c==1.9.0 \
+    --hash=sha256:0568b17ed90ac596f29400d99e243fd0cc6276766183def888d1bf8d1dc13827 \
+    --hash=sha256:0abe7e202c25909869c35672ab0f2fe748a7acf276eb78577332a7c38999740f \
+    --hash=sha256:13179f7e3282617923e957b8e54b8f9c3968030f48640a9f47fd7c5c38c4a215 \
+    --hash=sha256:16865b477d7941712cb0e0aad8ad4815e984fb5fc16d3fdaef7d986e26e53c95 \
+    --hash=sha256:265233aff33d835f5b909584fe36ab29647b598c271b661a300001099109e53e \
+    --hash=sha256:280f3a3e47af0eeba3a3e5aa7d311af77001812b8df80fb8beafcd0b40eaf7f1 \
+    --hash=sha256:3abb18297d9ef0ab120531838be0e6d68c9fa876570e11c229c48f2edac23ce7 \
+    --hash=sha256:43a2dc26f9be213fbe0b4fc4a1088c5d45cbfcb3247420ccc820f0fc3edeea86 \
+    --hash=sha256:4488f1553a9ab7e86cdedc833374a7e904031803b995dc0bd0be48c271fa6556 \
+    --hash=sha256:457d0d9a4718fd52b1494eac5c200ad25beeadbdc91843d550a003910838589f \
+    --hash=sha256:51cb4e23a38ad4f495f35f87c233ca3ea6b9c4559e7ac383cdef786fab0f7977 \
+    --hash=sha256:53fdafef58e230d0c946ab5f8446d123d9f548230a73b29c8b41c9546f268bc1 \
+    --hash=sha256:56610f548f1b35c9568b9d1de30423480f505dae4991556072d5802820ff35c4 \
+    --hash=sha256:5695c8b9327e040b2aba12c6659b0acb5995314ef0af0192da66e662e011103b \
+    --hash=sha256:6a3b2c8a343c570ed8100a7627c20badfd92c6caa2067093a86be45af27f5b1b \
+    --hash=sha256:7b8c84c3d159ab6817fe3f74e6e6cef099c3f95dcec3abc0d8afb1404642efbe \
+    --hash=sha256:8535e75dfead304f30e9122b9ea2c0a570dbaa52c176a0a591540c7914c1e46d \
+    --hash=sha256:8583ec21d56b565d68ab2963cc7e21b3b271247c29b04286068255ef65f221bd \
+    --hash=sha256:86764b99e7a607830d93cb5b75e0ec3ff6cb06d3c274624418473cee701900d4 \
+    --hash=sha256:8b91f41645b15a720357183fa5716682ada441873e3c462c15f9714be36f146b \
+    --hash=sha256:af73200fa9791ccd380f3598235dba8d82b8af0905df045b3dc60b59836e8ddd \
+    --hash=sha256:ccfe40021fd6afe23361175cf7551e3cef5fd34dc1ebe319f14993a83579e0eb \
+    --hash=sha256:dee799544cae42a42b17a88e38b59cf2c271051dc001da2117a8ff240ffa0548 \
+    --hash=sha256:e6b529a6a287104ec79d281c411685231200ce954a29c28ab8e5093cb6e130fb \
+    --hash=sha256:e6e8be8a94436079cb5340f6d495d9d7ba30124d8b952703994c739c7c06e236 \
+    --hash=sha256:f1dc17d987ddcc5eba12a7ce48f0eb93141dea236b170c1101151396edf2f0cf \
+    --hash=sha256:f2b64641bca27497b986b9d87883014035aa904cb4fa333407c6752b3afee9ba \
+    --hash=sha256:f894a2877650b56201d26a012a257b76d54a68834dc3913a93830ca8a047b075 \
+    --hash=sha256:f97c3806dcea41c29c04965347b0e12481561b75e0045dc7a4f69d75dec5d9b1 \
+    --hash=sha256:fb63a8d7fa2e95dcff1ca16af2f4d88b526fa5ff72d1696285884ac2d49b6963 \
+    --hash=sha256:fbef61a3794e011c65fb4396a196cf123a7f474fe5a443db8e5dd7d751b9e6d4
+    # via zarr
 grpcio==1.78.1 \
     --hash=sha256:02b82dcd2fa580f5e82b4cf62ecde1b3c7cc9ba27b946421200706a6e5acaf85 \
     --hash=sha256:07eb016ea7444a22bef465cce045512756956433f54450aeaa0b443b8563b9ca \
@@ -1236,9 +1267,9 @@ huggingface-hub==1.23.0 \
     #   timm
     #   tokenizers
     #   transformers
-hydra-core==1.3.7 \
-    --hash=sha256:83606c4a05c770f1e026e0489875f28989829d151799eabd8cfa8cbe82164515 \
-    --hash=sha256:d4ff629c7e23b64a9db5fe5b027cf7c55b633b737f03be51ef41b77ed016f75e
+hydra-core==1.3.8 \
+    --hash=sha256:18d5dfb841734a936507e75e7b8390b406ed22494f7fb8b4b7b7c122102de3d5 \
+    --hash=sha256:d5f184c291691cba835c7f04bc4e36270ad88b1d7e394a3712f5af084c30b394
     # via
     #   -r deps/python/requirements_3_13_common.in
     #   cosmos-predict2
@@ -1260,9 +1291,9 @@ imageio==2.37.3 \
     #   cosmos-predict2
     #   scikit-image
     #   viser
-imageio-ffmpeg @ file:///opt/nvidia/nurec-build-deps/wheelhouse/imageio_ffmpeg-0.6.0+nre6-py3-none-manylinux_2_31_x86_64.whl#sha256=8c5b3fcdb1613bbb6d3e91f18f25396a1cfe3291354f5f57fd6cd5b4fb1b2cc8 \
-    --hash=sha256:8c5b3fcdb1613bbb6d3e91f18f25396a1cfe3291354f5f57fd6cd5b4fb1b2cc8
-    # via -r deps/python/requirements_3_13_common.in
+imageio-ffmpeg @ file:///opt/nvidia/nurec-build-deps/wheelhouse/imageio_ffmpeg-0.6.0+nre7-py3-none-manylinux_2_31_x86_64.whl#sha256=c6a9d3d2377b29e3e8f2a8c82ba9a79669a198e1bc197ffa5f2e199e25b94423 \
+    --hash=sha256:c6a9d3d2377b29e3e8f2a8c82ba9a79669a198e1bc197ffa5f2e199e25b94423
+    # via -r deps/python/requirements_3_13_x86_64.in
 importlib-metadata==6.7.0 \
     --hash=sha256:1aaf550d4f73e5d6783e7acb77aec43d49da8017410afae93822cc9cca98c4d4 \
     --hash=sha256:cb52082e659e97afc5dac71e79de97d8681de3aa07ff18578330904a9d18e5b5
@@ -1513,7 +1544,7 @@ libucxx-cu12==0.46.0 \
     # via ucxx-cu12
 lietorch @ file:///opt/nvidia/nurec-build-deps/wheelhouse/lietorch-0.3+gite7df865pt2.11.0cu128sm80to120ptx100.nre1-cp313-cp313-linux_x86_64.whl#sha256=2d4607396ed553edc631dc536febf4e60f4affa839bf252976b9c39ab7298fdd \
     --hash=sha256:2d4607396ed553edc631dc536febf4e60f4affa839bf252976b9c39ab7298fdd
-    # via -r deps/python/requirements_3_13_common.in
+    # via -r deps/python/requirements_3_13_x86_64.in
 lightning-utilities==0.14.2 \
     --hash=sha256:0466a4f1bb9dff1c7190d4c7a32d1a8a1109f94fb816931efe8fb8b12bb0ab8d \
     --hash=sha256:da791fcaa731f651ec76a1a3b12994ed05af4d6841f2e78760233552709ef05d
@@ -1737,7 +1768,7 @@ lxml==6.1.3 \
     # via -r deps/python/requirements_3_13_common.in
 mamba-ssm @ file:///opt/nvidia/nurec-build-deps/wheelhouse/mamba_ssm-2.3.1+pt2.11.0cu128sm80to120ptx100-cp313-cp313-linux_x86_64.whl#sha256=5f7e73ad49a449ad3db57714c9a5c5c85f3184f4ca05c0b490d64dbda9607f38 \
     --hash=sha256:5f7e73ad49a449ad3db57714c9a5c5c85f3184f4ca05c0b490d64dbda9607f38
-    # via -r deps/python/requirements_3_13_common.in
+    # via -r deps/python/requirements_3_13_x86_64.in
 markdown-it-py==3.0.0 \
     --hash=sha256:355216845c60bd96232cd8d8c40e8f9765cc86f46880e43a8fd22dc1a1a8cab1 \
     --hash=sha256:e3f60a94fa066dc52ec76661e37c851cb232d92f9886b15cb560aaada2df8feb
@@ -1905,7 +1936,7 @@ megatron-core==0.18.2 \
     # via cosmos-predict2
 mmcv @ file:///opt/nvidia/nurec-build-deps/wheelhouse/mmcv-2.2.0+git3a5fb4b9pt2.11.0cu128sm80to120ptx100-cp313-cp313-linux_x86_64.whl#sha256=f2b6ecadb456329c93a39ee7a32d029cb92e1234fee64ceb4589a9cbd38db33d \
     --hash=sha256:f2b6ecadb456329c93a39ee7a32d029cb92e1234fee64ceb4589a9cbd38db33d
-    # via -r deps/python/requirements_3_13_common.in
+    # via -r deps/python/requirements_3_13_x86_64.in
 mmdet==3.3.0 \
     --hash=sha256:2e23e291281ac57e7dccf8678e957da45fbe560ce78a1f5ded6afeccd3730f17
     # via -r deps/python/requirements_3_13_common.in
@@ -2297,12 +2328,13 @@ numcodecs==0.16.5 \
     --hash=sha256:e2d04a19cb57a3c519b4127ac377cca6471aee1990d7c18f5b1e3a4fe1306689
     # via
     #   -r deps/python/requirements_3_13_common.in
+    #   nvidia-ncore
     #   zarr
 numpy @ file:///opt/nvidia/nurec-build-deps/wheelhouse/numpy-1.26.4-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl#sha256=a29fdccc395121af8e780eeb5f93c01bb95ac43b55a9979c931073d8e1350150 \
     --hash=sha256:a29fdccc395121af8e780eeb5f93c01bb95ac43b55a9979c931073d8e1350150
     # via
     #   -r deps/python/gsplat_requirements.in
-    #   -r deps/python/requirements_3_13_common.in
+    #   -r deps/python/requirements_3_13_x86_64.in
     #   contourpy
     #   cosmos-predict2
     #   cuda-core
@@ -2454,8 +2486,8 @@ nvidia-nccl-cu12==2.29.7 \
     #   libraft-cu12
     #   raft-dask-cu12
     #   torch
-nvidia-ncore==19.8.5 \
-    --hash=sha256:2eb61bf9c04b87d0770c76e09781ffa058f0c78d53e76c3245b26bc88fa05106
+nvidia-ncore==20.1.0 \
+    --hash=sha256:63652756efe63b81835319ea90ab00cd0a7042e4442a2c5911bebd2ef98ab65b
     # via -r deps/python/requirements_3_13_common.in
 nvidia-nvimgcodec-cu12==0.4.1.21 \
     --hash=sha256:2defc4a8542ca5a774c93acdede749e90273056a9fb6bb82b9719dc6d5420530 \
@@ -2512,10 +2544,10 @@ omegaconf==2.3.0 \
     #   -r deps/python/requirements_3_13_common.in
     #   cosmos-predict2
     #   hydra-core
-opencv-python @ file:///opt/nvidia/nurec-build-deps/wheelhouse/opencv_python-4.10.0.84+nre5-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl#sha256=0e37d7b495e89b8687c5cca2bee0e58fadeefc0593a1c0a2d8289a2672251e5d \
-    --hash=sha256:0e37d7b495e89b8687c5cca2bee0e58fadeefc0593a1c0a2d8289a2672251e5d
+opencv-python @ file:///opt/nvidia/nurec-build-deps/wheelhouse/opencv_python-4.10.0.84+nre6-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl#sha256=cb5d9d121cba394648216724c31fa373c72a990ec121809fd2cbb0e87e380840 \
+    --hash=sha256:cb5d9d121cba394648216724c31fa373c72a990ec121809fd2cbb0e87e380840
     # via
-    #   -r deps/python/requirements_3_13_common.in
+    #   -r deps/python/requirements_3_13_x86_64.in
     #   cosmos-predict2
     #   mmcv
     #   mmengine
@@ -2551,6 +2583,7 @@ packaging==24.2 \
     #   transformers
     #   treelite
     #   wheel
+    #   zarr
 pandas==2.3.3 \
     --hash=sha256:0242fe9a49aa8b4d78a4fa03acb397a58833ef6199e9aa40a95f027bb3a1b6e7 \
     --hash=sha256:1611aedd912e1ff81ff41c745822980c49ce4a7907537be8692c8dbc31924593 \
@@ -2743,7 +2776,7 @@ pluggy==1.6.0 \
     #   pytest
 point-cloud-utils @ file:///opt/nvidia/nurec-build-deps/wheelhouse/point_cloud_utils-0.34.0+nre1-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl#sha256=c5d21d97a763b404dc090a80dcf5a8be5f8e8ac0c4dfebfe7ebbe4167c853fbb \
     --hash=sha256:c5d21d97a763b404dc090a80dcf5a8be5f8e8ac0c4dfebfe7ebbe4167c853fbb
-    # via -r deps/python/requirements_3_13_common.in
+    # via -r deps/python/requirements_3_13_x86_64.in
 polyscope==2.6.1 \
     --hash=sha256:0a6c54da4be4b4ce3e796759943bcf96e4783ba2f1c808701f2d5e87cec60b7d \
     --hash=sha256:0f384b6a7376eaa0694d2369d53cdd137d94421de208d1175021840b99c273ff \
@@ -2802,7 +2835,7 @@ portalocker==3.1.1 \
     # via iopath
 ppisp @ file:///opt/nvidia/nurec-build-deps/wheelhouse/ppisp-1.3.0+gita247368pt2.11.0cu128sm80to120ptx100-cp313-cp313-linux_x86_64.whl#sha256=4fbe8a4bb7a7c2510ec788c6d3d18c33f0a6a02594044d951e688e20cc4333f2 \
     --hash=sha256:4fbe8a4bb7a7c2510ec788c6d3d18c33f0a6a02594044d951e688e20cc4333f2
-    # via -r deps/python/requirements_3_13_common.in
+    # via -r deps/python/requirements_3_13_x86_64.in
 propcache==0.5.2 \
     --hash=sha256:01c4fc7480cd0598bb4b57022df55b9ca296da7fc5a8760bd8451a7e63a7d427 \
     --hash=sha256:04dc2390d9edbbaef7461f33322555976ffddf0b650a038649d026358714e6c5 \
@@ -3344,6 +3377,7 @@ pyyaml==6.0.3 \
     #   dask
     #   distributed
     #   distributed-ucxx-cu12
+    #   donfig
     #   fvcore
     #   huggingface-hub
     #   mmcv
@@ -3568,7 +3602,7 @@ safetensors==0.8.0 \
     #   transformers
 sam2 @ file:///opt/nvidia/nurec-build-deps/wheelhouse/sam2-1.1.0+pt2.11.0cu128sm80to120ptx100-cp313-cp313-linux_x86_64.whl#sha256=f075bf815612be798ce057daae4f1fc11cb0af4a456f708a7740970b46d3a409 \
     --hash=sha256:f075bf815612be798ce057daae4f1fc11cb0af4a456f708a7740970b46d3a409
-    # via -r deps/python/requirements_3_13_common.in
+    # via -r deps/python/requirements_3_13_x86_64.in
 scikit-image==0.26.0 \
     --hash=sha256:0608aa4a9ec39e0843de10d60edb2785a30c1c47819b67866dd223ebd149acaf \
     --hash=sha256:0660b83968c15293fd9135e8d860053ee19500d52bf55ca4fb09de595a1af650 \
@@ -3973,9 +4007,12 @@ tensorrt-cu12-bindings==10.13.0.35 \
     #   -r deps/python/requirements_3_13_common.in
     #   tensorrt-cu12
 tensorrt-cu12-libs==10.13.0.35 \
-    --hash=sha256:6dc691e6b0a2298946327e1cca3c829c23586e498c4c01ef74b5fd41f9042cb1
+    --hash=sha256:3b2f55d505afb05e137801026e53ff3df861c6b35ecffe90ce273a13c108672e \
+    --hash=sha256:6dc691e6b0a2298946327e1cca3c829c23586e498c4c01ef74b5fd41f9042cb1 \
+    --hash=sha256:94305bab5f28d87f8d3c0fa92eceafd961a688575918399daf95d8e9b5e6f9f1
     # via
     #   -r deps/python/requirements_3_13_common.in
+    #   (deps/python/tensorrt/pyproject.toml:tensorrt)
     #   tensorrt-cu12
 termcolor==2.5.0 \
     --hash=sha256:37b17b5fc1e604945c2642c872a3764b5d547a48009871aea3edd3afa180afb8 \
@@ -4003,7 +4040,7 @@ timm==1.0.9 \
     # via -r deps/python/requirements_3_13_common.in
 tinycudann @ file:///opt/nvidia/nurec-build-deps/wheelhouse/tinycudann-1.8.6+git9555f52pt2.11.0cu128sm75to120-cp313-cp313-linux_x86_64.whl#sha256=5774cecad48a6c86fa1bd0655a6ba531ac6f6aaf8a80959faca08dd3d341ab3a \
     --hash=sha256:5774cecad48a6c86fa1bd0655a6ba531ac6f6aaf8a80959faca08dd3d341ab3a
-    # via -r deps/python/requirements_3_13_common.in
+    # via -r deps/python/requirements_3_13_x86_64.in
 tokenizers==0.23.2 \
     --hash=sha256:12f0835dc2ee694746a76adf7b1567d4346a4a502ebe93fb1f5f80ea49799b78 \
     --hash=sha256:2e96f5699d5249c9c64aa8412e044f727aae3a4098cf830f9901ec1afc361cde \
@@ -4034,7 +4071,7 @@ torch @ file:///opt/nvidia/nurec-build-deps/wheelhouse/torch-2.11.0+cu128.nre1-c
     --hash=sha256:f4a82ee93ab966ef30e009ea8e4a2214f3587f09c521c61d940d68fc4d683416
     # via
     #   -r deps/python/gsplat_requirements.in
-    #   -r deps/python/requirements_3_13_common.in
+    #   -r deps/python/requirements_3_13_x86_64.in
     #   causal-conv1d
     #   kornia
     #   lietorch
@@ -4058,7 +4095,7 @@ torch-fidelity==0.3.0 \
     # via torchmetrics
 torch-scatter @ file:///opt/nvidia/nurec-build-deps/wheelhouse/torch_scatter-2.1.2+git6cf77c4pt2.11.0cu128sm80to120ptx100-cp313-cp313-linux_x86_64.whl#sha256=31116b21a39acb9718bb6093665cfd00bd6313387e3aaa7673322bfb552bcc12 \
     --hash=sha256:31116b21a39acb9718bb6093665cfd00bd6313387e3aaa7673322bfb552bcc12
-    # via -r deps/python/requirements_3_13_common.in
+    # via -r deps/python/requirements_3_13_x86_64.in
 torchmetrics==1.7.0 \
     --hash=sha256:39a72cf40c8452e041f5315b997ef811c2baaae01478131cf6ed9813f553a668 \
     --hash=sha256:7a26d5cb73a6ae51ab5cb514aa4dc0543af7287a507719986a06e15df12ea68b
@@ -4068,7 +4105,7 @@ torchmetrics==1.7.0 \
 torchvision @ file:///opt/nvidia/nurec-build-deps/wheelhouse/torchvision-0.26.0+cu128-cp313-cp313-manylinux_2_28_x86_64.whl#sha256=cb1f6184a7ba30fba40580e1a01a6604a86c55e79fdda187f40116ee680441ec \
     --hash=sha256:cb1f6184a7ba30fba40580e1a01a6604a86c55e79fdda187f40116ee680441ec
     # via
-    #   -r deps/python/requirements_3_13_common.in
+    #   -r deps/python/requirements_3_13_x86_64.in
     #   lpips
     #   sam2
     #   simple-lama-inpainting
@@ -4107,7 +4144,7 @@ tqdm==4.66.3 \
     #   viser
 transformer-engine @ file:///opt/nvidia/nurec-build-deps/wheelhouse/transformer_engine-1.12.0+pt2.11.0cu128sm80to120ptx100.nre1-cp313-cp313-linux_x86_64.whl#sha256=47309f9862de26c3598fbd06baa325c5f5958205923df0f621831cc407832e5f \
     --hash=sha256:47309f9862de26c3598fbd06baa325c5f5958205923df0f621831cc407832e5f
-    # via -r deps/python/requirements_3_13_common.in
+    # via -r deps/python/requirements_3_13_x86_64.in
 transformers==5.17.0 \
     --hash=sha256:78ec1ce21579b38dfb83950a0658cd119f87212a2fcfdff478096ce9d6c03801 \
     --hash=sha256:a153be279169b55b92d8000bf4af294aed684503d091cca7804da2dd8a9de000
@@ -4170,6 +4207,7 @@ typing-extensions==4.15.0 \
     #   torch
     #   typing-inspect
     #   viser
+    #   zarr
 typing-inspect==0.9.0 \
     --hash=sha256:9ee6fc59062311ef8547596ab6b955e1b8aa46242d854bfc78f4f6b0eff35f9f \
     --hash=sha256:b23fc42ff6f6ef6954e4852c1fb512cdd18dbea03134f91f856a95ccc9461f78
@@ -4201,25 +4239,8 @@ urllib3==2.8.0 \
     #   distributed
     #   requests
     #   types-requests
-usd-core==26.3 \
-    --hash=sha256:0d737fcde0dc82c96ae15bea2fee4311b8625f0f6286bc305232b5c88184933f \
-    --hash=sha256:11c266190588909962287288003d483b3ac738f38d865fbaa4117faad776ac52 \
-    --hash=sha256:132433bb28f47f29907a41a90d36a3a7126189885088dd87d72dde9649991efa \
-    --hash=sha256:2317ca228cb7b3d3bbbc618cf86887188504d55b39d5305596152dad24e935fd \
-    --hash=sha256:23864f61b7ec9cc4ed04cc46c006190d6930f3663d6e324bd0b8b5ca85bdcc22 \
-    --hash=sha256:28d7003859cd98f6d9b0349198458c81f4caad204783fbc50c648669ac2c3041 \
-    --hash=sha256:3182af84bcd1f0c8b3d7d5a44027844e8d4a1861b1af6e9329730516fd1b6a7e \
-    --hash=sha256:80b97d567c813df04292cb4aff580b89ce2b23844530a714fe1d4bcd78790491 \
-    --hash=sha256:89f8064c63378bf5581ce9023d532f4c238688a64d6ed14f74678cbfbfd2e3f3 \
-    --hash=sha256:8cad17c9649589b9113f1b3a03dc0497228e289c3852c4c13945ae13d7686a0e \
-    --hash=sha256:a0d4e8eb0251a24f31094da6593a72524e05acecdcaab3093e9c1b35a56bbd94 \
-    --hash=sha256:acb10f57f7302571115857f29b8ca49b9f9e553abfb5240d58b65d8ded964ace \
-    --hash=sha256:c436aef60e9e60e391dcd93f94565dda81137c6c91330aabed26653106cf0a35 \
-    --hash=sha256:c4446a1cf07daf9b9c507f736cbb06ee612ee0804fbf8677e933590c3486abae \
-    --hash=sha256:c90c1f46e4c807ed1d014aa36d9178e5226d7c419e83ff1906ddef219f712090 \
-    --hash=sha256:dfbb2abac321ff6f861524708ddeffeb54cdb6c91a09316433b69cdd1accffca \
-    --hash=sha256:e2195e1782f7673ba31d861602df8a6444cfe8425f1f3806c03702eea5047cf0 \
-    --hash=sha256:ede5c02f23e22d3143af7eaab326b411c858edcfc0c070d30b9d74752df28267
+usd-core @ file:///opt/nvidia/nurec-build-deps/wheelhouse/usd_core-26.3-cp313-none-manylinux_2_31_x86_64.whl#sha256=e6f565ba33db1f906d31a652fa509a010d93cf76875fed7355596dbd49370934 \
+    --hash=sha256:e6f565ba33db1f906d31a652fa509a010d93cf76875fed7355596dbd49370934
     # via -r deps/python/requirements_3_13_x86_64.in
 viser==1.1.1 \
     --hash=sha256:0a7ba97dab32b8a7106a2dd216fe1373f2e66e17529b5b43502d33d9b9ac9352 \
@@ -4538,9 +4559,9 @@ yarl==1.25.1 \
     --hash=sha256:f61964f235a43738bfac50da46fc4254943a7eea3051aeb0b6fc7c992c29fadc \
     --hash=sha256:fe01645169a2112aa1d4ebc3e4c5f029c5c8f97adfc32e5d37c993b39a994d75
     # via aiohttp
-zarr==2.18.2 \
-    --hash=sha256:9bb393b8a0a38fb121dbb913b047d75db28de9890f6d644a217a73cf4ae74f47 \
-    --hash=sha256:a638754902f97efa99b406083fdc807a0e2ccf12a949117389d2a4ba9b05df38
+zarr==3.1.5 \
+    --hash=sha256:29cd905afb6235b94c09decda4258c888fcb79bb6c862ef7c0b8fe009b5c8563 \
+    --hash=sha256:fbe0c79675a40c996de7ca08e80a1c0a20537bd4a9f43418b6d101395c0bba2b
     # via
     #   -r deps/python/requirements_3_13_common.in
     #   nvidia-ncore

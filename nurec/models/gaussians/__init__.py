@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2024-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from nurec.models.gaussians.body_initialization import BodyTracksInitialization
 from nurec.models.gaussians.construction_barriers_model import ConstructionBarriersGaussianModel
 from nurec.models.gaussians.gaussians_model import (
     BaseGaussianModel,
@@ -16,6 +17,7 @@ from nurec.models.gaussians.initializations import (
     RandomInitialization,
 )
 from nurec.models.gaussians.interpolated_table_gaussians import InterpolatedTableDeformableGaussianModel
+from nurec.models.gaussians.motion_basis_gaussians import MotionBasisDeformableGaussianModel
 from nurec.models.gaussians.renderers import BaseGaussianRenderer
 from nurec.models.gaussians.vehicle_light import (
     VehicleLightRigidGaussianModel,
@@ -39,6 +41,8 @@ __all__ = [
     "RandomInitialization",
     "LidarRigTrajInitialization",
     "DynamicTracksInitialization",
+    "BodyTracksInitialization",
+    "MotionBasisDeformableGaussianModel",
     "VehicleLightTracksInitialization",
     "AccumulatedPointCloudInitialization",
 ]

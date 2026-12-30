@@ -76,6 +76,8 @@ class _RowFilterNode(_FakeGatherNode):
     ) -> None:
         """Stores the rank-local parameters, the kept rows, and the per-track keep mask."""
         super().__init__(count)
+        # Match the real editable rigid owner; static owners ignore actor snapshots.
+        self.is_static = False
         self._kept_rows = kept_rows
         self._track_keep = track_keep
 

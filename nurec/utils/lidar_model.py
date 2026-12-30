@@ -71,13 +71,14 @@ def get_lidar_model_parameters_with_fallbacks(
 
     try:
         lidar_model_parameters = backend.get_lidar_model_parameters(lidar_sensor)
-    except AssertionError as e:
-        # Temporary WAR to support datasets generated with wrong conventions (prior to nrs/ncore!363)
+    except ValueError as e:
+        # Temporary WAR to support datasets generated with wrong conventions (prior to nrs/ncore!363): NCore's
+        # validation of the parameters raises ValueError (the backends raise TypeError for unsupported sensors)
         if not cwccw_fallback:
-            raise AssertionError(
+            raise ValueError(
                 f"{e} - Lidar model parameters may follow outdated conventions. "
                 f"Consider enabling 'lidar_model_parameter_cwccw_fallback' in the config to apply a fallback."
-            )
+            ) from e
 
         try:
             lidar_model_parameters_dict = backend.get_lidar_model_metadata(lidar_sensor)

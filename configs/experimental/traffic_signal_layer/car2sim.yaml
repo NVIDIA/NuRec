@@ -111,5 +111,5 @@ loss:
     lambda_: 0.03
 
 system:
-  collect_garbage_mem_usage: 0.7  # Trigger when 70% of GPU memory is used, avoid out-of-memory issues due to memory fragmentation in maglev workflows
+  collect_garbage_mem_usage: 0.7  # Trigger above 70% of the process budget or at or below the free-memory floor
   collect_garbage_check_interval: 10  # Check memory every 10 steps

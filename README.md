@@ -19,15 +19,15 @@ NVIDIA Omniverse™ NuRec is a set of APIs and libraries that leverage Gaussian-
 
 ## What's New
 
-**NuRec 26.11**
+**NuRec 26.12**
 
-- **Scene loading and camera rendering.** Prefetch a local Gaussian USDZ before switching scenes. When rendering compatible camera views in a batch, the server can prepare the scene once for the batch. See [scene prefetch](nurec/grpc/release/README.md#scene-prefetch) and [camera batching](nurec/grpc/release/README.md#service-overview).
-- **Batched CUDA IPC image delivery.** A single-process server can deliver up to eight camera images directly to a client on the same host and GPU. Read the images when the call returns, or use CUDA events to wait for them on the client stream. See the [CUDA IPC guide](nurec/libs/cuda_ipc_transport/README.md#camera-batches-and-completion).
-- **Native LiDAR firing patterns and per-ray outputs.** Request distances, validity masks, and optional intensities in NCore firing-pattern order, including slots for rays that missed. See the [LiDAR migration guide](nurec/grpc/release/LIDAR_MIGRATION.md#per-ray-contract-and-compatibility).
-- **Actor cloning and hiding.** Create variants of a captured scene by cloning an actor onto a new track or hiding a selected actor with `exclude`. See the [asset-editing guide](nurec/utils/edit/README.md).
-- **Gaussian USD export from USDZ.** Export a Gaussian USD asset directly from an existing NuRec USDZ. The exporter automatically partitions large Gaussian layers and writes updated camera intrinsics when exporting supported camera rigs. See the [export guide](nurec/utils/io/export/README.md#export-gaussian-usd-asset).
+- **Per-frame actor visibility.** A render request can now show or hide selected actors for a single frame without affecting later frames. See the [actor snapshot reference][actor-snapshot].
+- **AV Benchmark metrics.** Two new metrics assess detection consistency between recorded and rendered frames and the severity of rendering artifacts. See [Check Detection Consistency][detection-consistency] and [Score Render Quality][render-quality].
+- **Nighttime and long-route reconstruction.** Hyperion-8.1 now supports automatic nighttime preset selection and presets for one- and two-mile routes. See [nighttime reconstruction][nighttime-reconstruction] and [long-route presets][long-route-presets].
+- **Camera resolution and CUDA IPC.** New crop modes deliver the exact resolution requested, and one CUDA IPC session can handle multiple frame sizes. See [resolution fit modes][resolution-fit] and [CUDA IPC sessions][cuda-ipc-sessions].
+- **Source builds on aarch64.** NuRec now builds from source on supported Grace Blackwell systems, including DGX Spark. See [hardware requirements][hardware].
 
-For release-specific changes, container versions, and known issues, see the [NuRec release notes][release-notes].
+NuRec 26.12 has no runtime images on NGC. For setup instructions, see [Build and run from source][source-setup].
 
 ## What is Omniverse NuRec?
 
@@ -175,13 +175,13 @@ NuRec assets are distributed through six channels. Use the one that matches what
 | What                           | Where                                                                                       | How to get it                                    | Terms                                                |
 | ------------------------------ | ------------------------------------------------------------------------------------------- | ------------------------------------------------ | ---------------------------------------------------- |
 | NuRec source                   | GitHub: [NVIDIA/NuRec][nurec-repo]                                                          | `git clone https://github.com/NVIDIA/NuRec.git`  | Apache 2.0                                           |
-| Development dependencies image | GitHub Container Registry: `ghcr.io/nvidia/nurec/nurec_dev_deps`                            | `docker pull`; tag 26.11                         | See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) |
-| Runtime images                 | NVIDIA NGC: [Omniverse NuRec container][ngc-container] · [NuRec Tools][ngc-tools-container] | `docker pull`; use the tag for your release      | As listed on the NGC catalog pages                   |
+| Development dependencies image | GitHub Container Registry: `ghcr.io/nvidia/nurec/nurec_dev_deps`                            | `docker pull` with tag `26.12`                   | See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) |
+| Runtime images                 | NVIDIA NGC: [Omniverse NuRec container][ngc-container] · [NuRec Tools][ngc-tools-container] | `docker pull` for earlier releases only          | As listed on the NGC catalog pages                   |
 | Models                         | Hugging Face: [nvidia][nvidia-models]                                                       | Download from each model card                    | NVIDIA Open Model License                            |
 | Datasets                       | Hugging Face: [Physical AI collection][physical-ai-collection]                              | Accept each dataset's terms on Hugging Face      | Per dataset; see [Datasets](#datasets)               |
 | Python packages                | PyPI                                                                                        | `pip install nvidia-ncore`, `pip install gsplat` | Apache 2.0                                           |
 
-**Choosing between GHCR and NGC.** Build the development container for this repository from `deps/docker/Dockerfile-dev.build`, copying in the pre-installed dependencies from the GHCR development dependencies image. Runtime containers are distributed through NVIDIA NGC. Follow the [release notes][release-notes] for the image names and tags appropriate to your release.
+**Choosing between GHCR and NGC.** Build the development container for this repository from `deps/docker/Dockerfile-dev.build`, copying in the pre-installed dependencies from the GHCR development dependencies image. NGC hosts runtime images for earlier releases. For 26.12, see [Build and run from source][source-setup].
 
 ## Build, develop, and run from source
 
@@ -269,9 +269,16 @@ Containers, model weights, companion repositories, and datasets have their own t
 [`nurec/libs/pytorch3d_knn/`](nurec/libs/pytorch3d_knn/) contains k-nearest-neighbor kernels derived from [PyTorch3D](https://github.com/facebookresearch/pytorch3d), copyright Meta Platforms, Inc. and affiliates. The files derived from PyTorch3D are under the BSD-3-Clause license. Its text is in [`nurec/libs/pytorch3d_knn/LICENSE`](nurec/libs/pytorch3d_knn/LICENSE) and is repeated in the header of each of those files. The other source files in that directory carry NVIDIA Apache-2.0 headers.
 
 [docs]: https://docs.nvidia.com/nurec/
-[hardware]: https://docs.nvidia.com/nurec/basics/hardware.html
-[software]: https://docs.nvidia.com/nurec/basics/software.html
-[source-setup]: https://docs.nvidia.com/nurec/basics/software.html#build-and-run-from-source
+[hardware]: https://docs.nvidia.com/nurec/setup/hardware
+[software]: https://docs.nvidia.com/nurec/setup/software
+[source-setup]: https://docs.nvidia.com/nurec/setup/software#build-and-run-from-source
+[actor-snapshot]: https://docs.nvidia.com/nurec/reference/sensorsim#message-sensorsim.ActorSnapshotScope
+[detection-consistency]: https://docs.nvidia.com/nurec/reconstruct/check-detection-consistency
+[render-quality]: https://docs.nvidia.com/nurec/reconstruct/score-render-quality
+[nighttime-reconstruction]: https://docs.nvidia.com/nurec/reconstruct/reconstruct-a-nighttime-scene
+[long-route-presets]: https://docs.nvidia.com/nurec/setup/configuration#reconstruct-a-route-of-a-mile-or-more
+[resolution-fit]: https://docs.nvidia.com/nurec/reference/sensorsim#enum-sensorsim.ResolutionFit
+[cuda-ipc-sessions]: https://docs.nvidia.com/nurec/reference/ipc#session-behavior
 [agent-skills-guide]: https://docs.nvidia.com/nurec/nurec/agent-skills.html
 [release-notes]: https://docs.nvidia.com/nurec/release-notes/index.html
 [av-guide]: https://docs.nvidia.com/nurec/av/index.html

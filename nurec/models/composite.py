@@ -47,6 +47,10 @@ class LayerTrackIds:
 
         # mapping[i] is the owner track index for edited track i; values are unique.
         mapping: torch.Tensor
+        # None uses legacy per-owner selection (an empty mapping is a no-op).
+        # Otherwise these indices control omission-based hiding, independently
+        # of which tracks have pose overrides.
+        scope_mapping: torch.Tensor | None = None
 
     tracks_edit: Edit | None = None
 

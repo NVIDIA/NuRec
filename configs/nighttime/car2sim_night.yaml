@@ -1,0 +1,14 @@
+# @package _global_
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Preserve the selected LiDAR or LiDAR-free recipe and its optimizers.
+# --night-config selects this overlay only for clips classified as nighttime.
+model:
+  layers:
+    background:
+      fourier_features_dim: 20
+    road:
+      fourier_features_dim: 3
+    dynamic_rigids:
+      fourier_features_dim: 20

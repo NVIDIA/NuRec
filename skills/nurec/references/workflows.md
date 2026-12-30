@@ -50,7 +50,7 @@ that one is for the Waymo Open Dataset only.
 
 ## Workflow C — Insert Asset-Harvester actors into a USDZ
 
-1. Run `asset-harvester` on the relevant `track_ids` from the
+1. Run [`asset-harvester`](https://github.com/NVIDIA/asset-harvester/blob/main/skills/asset-harvester/SKILL.md) on the relevant `track_ids` from the
    source NCore clip to produce a directory of `.ply` +
    `metadata.yaml` per asset.
 2. `export-external-assets` to repackage the AH directory into a
@@ -248,7 +248,7 @@ container CLI.
 
 For raw PAI clips, follow the [AV quickstart](https://docs.nvidia.com/nurec/av/index.html)
 for data preparation, reconstruction, and evaluation. For automated runs, prefer
-the `physical-ai-av-benchmark` skill when available.
+the [`physical-ai-av-benchmark`](../../physical-ai-av-benchmark/SKILL.md) skill when available.
 Hosted NuRec links track the latest published docs and may differ from this
 checkout.
 The released source also provides `//workflows/av_benchmark:run`, which keeps

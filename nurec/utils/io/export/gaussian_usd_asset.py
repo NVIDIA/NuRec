@@ -71,7 +71,7 @@ from nurec.utils.io.export.ppisp_export.export_integration import (
     validate_export_integration_args,
 )
 from nurec.utils.io.export.ppisp_export.reference_selection import resolve_ppisp_reference_ids
-from nurec.utils.io.export.ppisp_export.sh_match.node_iteration import iter_gaussian_nodes
+from nurec.utils.io.export.ppisp_export.sh_match.node_iteration import iter_gaussian_nodes, lidar_only_layer_ids
 from nurec.utils.io.export.ppisp_export.sh_match.optimization import SHMatchingOptimizationConfig
 from nurec.utils.io.export.ppisp_export.usd_writer import (
     CameraRenderProductInfo,
@@ -2246,10 +2246,17 @@ def export_gaussian_usd_asset(
 
         # Build node name -> model mapping and export each node as a separate USD stage.
         # The same per-node dispatch is used by the SH-match optimization path so a
-        # single helper keeps both call sites in lock-step.
+        # single helper keeps both call sites in lock-step. It yields the camera population: Simuli
+        # `lidar_layers` are rendered only for LiDAR, and a point-based stage has no per-sensor visibility.
         nodes: Dict[str, Any] = (
             {} if schema_type == GaussianUSDSchemaType.NREND_VOLUME else dict(iter_gaussian_nodes(model))
         )
+        if schema_type != GaussianUSDSchemaType.NREND_VOLUME and (
+            lidar_only_skipped := sorted(
+                lidar_only_layer_ids(model).intersection(getattr(model, "gaussians_nodes", {}))
+            )
+        ):
+            log.info(f"Not exporting LiDAR-only Gaussian layers {lidar_only_skipped} (camera population only)")
 
         # Collect export statistics for summary
         all_prim_info: List[PrimExportInfo] = []

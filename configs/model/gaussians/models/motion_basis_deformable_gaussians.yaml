@@ -1,0 +1,57 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+defaults:
+  - rigid_gaussians
+
+# Shared actor-local motion bases on top of the ordinary tracked actor pose.
+# Opt in by selecting this group for model.layers.dynamic_deformables.
+name: "motion-basis-deformable-gaussians"
+representation_mode: shape-of-motion
+cuboid_tracks_expand: 0.05
+
+motion_basis:
+  num_bases: 12
+  # Each track stores max(2, ceil(duration_us / knot_period_us) + 1) knots.
+  knot_period_us: 100000
+  start_iteration: 0
+
+  # Paper-inspired spatial coefficient initialization: soft weights decay
+  # from deterministic object-local anchor directions, then remain explicit
+  # trainable per-Gaussian cached logits.
+  coefficient_temperature: 4.0
+
+  # Optional rigidity/acceleration regularization; use an MSE smoothness loss when enabled.
+  regularization_enabled: false
+  rigidity_num_samples: 512
+  rigidity_num_neighbors: 4
+  rigidity_frame_steps: 5
+
+  coefficient_optimizer:
+    optimizer:
+      name: ${model.gaussian_optimizer_name}
+      args:
+        lr: 0.01
+        eps: 1.e-15
+        betas: [0.9, 0.99]
+      params:
+        motion_basis_coefficients:
+          args:
+            lr: 0.01
+
+  basis_optimizer:
+    optimizer:
+      # Basis tensors are per-track rather than per-Gaussian, so they must not
+      # use the Gaussian visibility mask expected by SelectiveAdam.
+      name: fused_adam
+      args:
+        lr: 0.00016
+        eps: 1.e-15
+        betas: [0.9, 0.99]
+      params:
+        rotation_6d:
+          args:
+            lr: 0.00016
+        translations:
+          args:
+            lr: 0.00016

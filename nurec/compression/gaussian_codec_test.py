@@ -402,6 +402,82 @@ def test_empty_table_round_trip():
         torch.testing.assert_close(restored[key], state[key], rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("layer", ["static_rigids", "traffic_light", "vehicle_lights", "static_vehicle_lights"])
+@pytest.mark.parametrize("level", [0, 9])
+def test_additional_layers_preserve_row_and_frame_associations(rng, layer, level):
+    prefix = "model.gaussians_nodes." + layer
+    n = 512
+    state = _layer(prefix, n, rng)
+    state[prefix + ".gaussian_cuboid_ids"] = torch.arange(n, dtype=torch.int32)
+    state[prefix + ".densities"][: n // 2] = -10
+    state[prefix + ".densities"][n // 2 :] = 10
+    temporal = layer in ("vehicle_lights", "static_vehicle_lights")
+    albedo = torch.rand(n, 12 if temporal else 5, 3, generator=rng)
+    albedo[:, ::2] = 0  # Temporal light cases alternate dark and bright frames.
+    state[prefix + ".features_albedo"] = albedo
+    if temporal:
+        state[prefix + ".mcmc_position_anchor"] = state[prefix + ".positions"].clone()
+    original = {key: value.clone() for key, value in state.items()}
+    tensors, metadata = compact.pack(state, compression_level=level)
+    serialized = safetensors.torch.save(tensors, metadata)
+    restored = compact.unpack(safetensors.torch.load(serialized), metadata)
+    rows = restored[prefix + ".gaussian_cuboid_ids"].long()
+    assert sorted(rows.tolist()) == list(range(n // 2, n))
+    assert sum(t.nbytes for t in tensors.values()) < sum(t.nbytes for t in state.values())
+    torch.testing.assert_close(restored[prefix + ".positions"], state[prefix + ".positions"][rows], rtol=0, atol=0.01)
+    assert restored[prefix + ".features_albedo"].shape == albedo[rows].shape
+    if temporal:
+        assert tensors[prefix.removeprefix("model.") + ".features_albedo"].dtype == torch.float16
+        assert torch.equal(restored[prefix + ".features_albedo"], albedo[rows].half().float())
+        assert torch.equal(restored[prefix + ".mcmc_position_anchor"], state[prefix + ".mcmc_position_anchor"][rows])
+    for key, value in original.items():
+        assert torch.equal(state[key], value)
+
+
+def test_temporal_albedo_retains_fp32_on_overflow(rng):
+    prefix = "model.gaussians_nodes.vehicle_lights"
+    state = _layer(prefix, 32, rng)
+    state[prefix + ".gaussian_cuboid_ids"] = torch.arange(32)
+    albedo = torch.rand(32, 3, 3, generator=rng)
+    albedo[0, 0, 0] = -100_000.0
+    state[prefix + ".features_albedo"] = albedo
+    tensors, metadata = compact.pack(state, opacity_threshold=0, compression_level=9)
+    restored = compact.unpack(tensors, metadata)
+    assert tensors[prefix.removeprefix("model.") + ".features_albedo"].dtype == torch.float32
+    rows = restored[prefix + ".gaussian_cuboid_ids"].long()
+    assert torch.equal(restored[prefix + ".features_albedo"], albedo[rows])
+
+
+def test_motion_columns_retain_fp32_on_overflow(rng):
+    prefix = "model.gaussians_nodes.dynamic_deformables"
+    table = prefix + ".deformation_table."
+    overflow = torch.rand(2, 7, generator=rng)
+    overflow[:, 0] = torch.tensor([-100_000.0, 100_000.0])
+    finite = torch.rand(2, 7, generator=rng)
+    state = {
+        prefix + ".positions": torch.tensor([[1.0, 0, 0], [0.0, 0, 0]]),
+        prefix + ".gaussian_cuboid_ids": torch.zeros(2, dtype=torch.int64),
+        table + "global_row_ids": torch.tensor([1, 0]),
+        table + "storage.row_start_columns": torch.zeros(2, dtype=torch.int64),
+        table + "storage.row_end_columns": torch.ones(2, dtype=torch.int64),
+        table + "storage.row_group_ids": torch.zeros(2, dtype=torch.int64),
+        table + "storage.columns.0.values": overflow,
+        table + "storage.columns.1.values": finite,
+        "model.other.values": finite.clone(),
+    }
+    tensors, metadata = compact.pack(state, opacity_threshold=0, compression_level=3)
+    restored = compact.unpack(tensors, metadata)
+    column = table + "storage.columns.0.values"
+    assert tensors[column.removeprefix("model.")].dtype == torch.float32
+    assert torch.equal(restored[column], overflow)
+    column = table + "storage.columns.1.values"
+    assert tensors[column.removeprefix("model.")].dtype == torch.float16
+    assert restored[column].dtype == torch.float32
+    assert torch.equal(restored[column], finite.half().float())
+    assert tensors["other.values"].dtype == torch.float32
+    assert torch.equal(restored["model.other.values"], finite)
+
+
 @pytest.mark.parametrize("invalid", ["ids", "groups", "lifetime", "column", "unknown"])
 def test_pack_rejects_inconsistent_table(invalid):
     prefix = "model.gaussians_nodes.dynamic_deformables"
@@ -1026,6 +1102,77 @@ def test_pack_preserves_gaussian_cuboid_ids_passenger(sample_state_dict):
 
     restored = compact.unpack(tensors, metadata)
     assert torch.equal(restored[f"model.{short}"], expected[short])
+
+
+def test_pack_preserves_simuli_anchor_and_unique_id_passengers(sample_state_dict):
+    # Anchor and unique ids are int64 near 2**62 and must survive sorting bit-exact and row-aligned.
+    short_prefix = _PREFIX.removeprefix("model.")
+    fresh = (1 << 62) | torch.arange(_NUM_GAUSSIANS, dtype=torch.int64) << 24
+    passengers = {
+        "gaussian_unique_ids": fresh,
+        "gaussian_anchor_ids": torch.stack([fresh.flip(0), torch.full_like(fresh, -1)], dim=1),
+    }
+    state = {**sample_state_dict, **{f"{_PREFIX}.{name}": ids for name, ids in passengers.items()}}
+    expected = {f"{short_prefix}.positions": state[f"{_PREFIX}.positions"].clone()}
+    expected |= {f"{short_prefix}.{name}": ids.clone() for name, ids in passengers.items()}
+    compact._morton_sort_layer(expected, short_prefix)
+
+    tensors, metadata = compact.pack(state, opacity_threshold=0.0, compression_level=0)
+    restored = compact.unpack(tensors, metadata)
+
+    for name in passengers:
+        short = f"{short_prefix}.{name}"
+        assert tensors[short].dtype == torch.int64
+        assert torch.equal(tensors[short], expected[short])
+        assert torch.equal(restored[f"model.{short}"], expected[short])
+
+
+@pytest.mark.parametrize("compression_level", [0, 9])
+def test_motion_basis_compression_preserves_motion_and_aligns_coefficients(rng, compression_level):
+    prefix = "model.gaussians_nodes.dynamic_deformables"
+    count = 16
+    kept_indices = torch.tensor([0, 3, 4, 9, 13])
+    positions = torch.zeros(count, 3)
+    positions[:, 0] = torch.arange(count - 1, -1, -1) * VOXEL_SIZE
+    densities = torch.full((count, 1), -10.0)
+    densities[kept_indices] = 10.0
+    track_ids = torch.arange(count) % 2
+    # Deliberately not representable as fp16: motion must remain lossless.
+    coefficients = torch.randn(count, 12, generator=rng)
+    # The knot count deliberately equals the Gaussian count; shared motion
+    # state must never be mistaken for row-aligned Gaussian attributes.
+    motion_state = {
+        "rotation_6d": torch.randn(count, 12, 6, generator=rng) * 0.1234567,
+        "translations": torch.randn(count, 12, 3, generator=rng) * 0.1234567,
+        "track_start_timestamps_us": torch.tensor([1_700_000_000_000_001, 1_700_000_000_000_031]),
+        "track_end_timestamps_us": torch.tensor([1_700_000_000_600_001, 1_700_000_000_800_031]),
+        "track_num_knots": torch.tensor([7, 9]),
+        "track_knot_offsets": torch.tensor([0, 7]),
+    }
+    state = _layer(prefix, count, rng) | {
+        f"{prefix}.positions": positions,
+        f"{prefix}.densities": densities,
+        f"{prefix}.gaussian_cuboid_ids": track_ids,
+        f"{prefix}.motion_basis_coefficients": coefficients,
+        **{f"{prefix}.motion_basis_field.{name}": value for name, value in motion_state.items()},
+    }
+    # Along one positive axis, increasing Morton order reverses these rows.
+    expected_indices = kept_indices.flip(0)
+
+    tensors, metadata = compact.pack(state, opacity_threshold=0.5, compression_level=compression_level)
+    restored = compact.unpack(tensors, metadata)
+
+    torch.testing.assert_close(
+        restored[f"{prefix}.motion_basis_coefficients"],
+        coefficients[expected_indices],
+        atol=0,
+        rtol=0,
+    )
+    torch.testing.assert_close(restored[f"{prefix}.gaussian_cuboid_ids"], track_ids[expected_indices])
+    for name, expected in motion_state.items():
+        actual = restored[f"{prefix}.motion_basis_field.{name}"]
+        assert actual.dtype == expected.dtype
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
 def test_pack_does_not_cull_or_sort_non_gaussian_layer_tensor(rng):

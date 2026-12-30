@@ -41,11 +41,13 @@ class TestConfigBackwardCompatibility(unittest.TestCase):
         # We only care that parse_typed_config executes without failing
 
         old_config = parse_untyped_config(config_name=str(self.path), hydra_args=[])
+        original = old_config.copy()
         try:
             upgraded_config = upgrade_config(old_config)
             upgraded_config = NuRecConfig.model_validate(upgraded_config)
 
             assert upgraded_config.version is not None
             self.assertNotEqual(old_config.version.version_string, upgraded_config.version.version_string)
+            self.assertEqual(old_config, original)
         except Exception as e:
             self.fail(f"Failed to upgrade config 25.05: {e}")

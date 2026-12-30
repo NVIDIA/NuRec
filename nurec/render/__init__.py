@@ -5,6 +5,7 @@ from nurec.render.actors import ActorsSnapshot, ActorTracks
 from nurec.render.bbox_overlay import overlay_bounding_boxes, overlay_labeled_boxes
 from nurec.render.render import (
     CameraFrame,
+    CameraFrameRequest,
     CameraRenderOptions,
     LidarRayBundle,
     LidarRayFrame,
@@ -23,6 +24,7 @@ __all__ = [
     "ActorsSnapshot",
     "ActorTracks",
     "CameraFrame",
+    "CameraFrameRequest",
     "CameraRenderOptions",
     "MissingRenderOutputError",
     "overlay_bounding_boxes",

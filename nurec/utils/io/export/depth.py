@@ -96,7 +96,7 @@ def export_depth(
                     parameters_cam, device=str(distance.device), dtype=distance.dtype
                 )
                 pixel_indices = generate_grid_2d_indices(resolution=(width, height), order="xy", device=distance.device)
-                camera_rays = camera_model.pixels_to_camera_rays(pixel_indices)
+                camera_rays = camera_model.pixels_to_camera_rays(pixel_indices).camera_rays
                 depth = distance * camera_rays[..., 2].view(height, width)
             case _:
                 raise RuntimeError(f"Unrecognized depth type: {depth_type}")

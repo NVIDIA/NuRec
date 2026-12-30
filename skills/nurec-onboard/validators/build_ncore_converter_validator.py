@@ -71,7 +71,6 @@ REQUIRED_PARAMETERS: tuple[str, ...] = (
     # Inventory, provenance, and run-scope decisions.
     "sensor_inventory_decisions",
     "lidar_model_source",
-    "nurec_lidar_selection",
     "sequence_frame_range_decision",
 )
 
@@ -241,9 +240,8 @@ def validate_entries(entries: list[dict[str, Any]]) -> None:
         if required not in by_name:
             diagnostics.append(
                 f"Missing justification for required parameter "
-                f"{required!r} (see nurec-onboard/steps/build-ncore-converter/"
-                f"critical-parameters.md for the entry schema and "
-                f"required evidence)"
+                f"{required!r} (see skills/build-ncore-converter/references/"
+                "critical-parameters.md for the entry schema and required evidence)"
             )
             continue
         entry = by_name[required]
@@ -1297,7 +1295,7 @@ def assert_worked_example(
 
     element = np.array([[row_idx, col_idx]], dtype=np.int64)
     model = RowOffsetStructuredSpinningLidarModel(params, device="cpu")
-    d_model = model.elements_to_sensor_rays(element).cpu().numpy().astype(np.float64)[0]
+    d_model = model.elements_to_sensor_rays(element).sensor_rays.cpu().numpy().astype(np.float64)[0]
     d_model_norm = float(np.linalg.norm(d_model))
     if d_model_norm > 0:
         d_model = d_model / d_model_norm
@@ -1529,7 +1527,7 @@ def assert_worked_example_camera_model(
         from ncore.data.v4 import (  # type: ignore[import-not-found]
             IntrinsicsComponent,
         )
-        from ncore.sensors import CameraModel  # type: ignore[import-not-found]
+        from ncore.sensors import camera_model_from_parameters  # type: ignore[import-not-found]
     except Exception as exc:  # noqa: BLE001
         raise ValidationError(
             [f"failed to import ncore ({exc}). Run under the converter workdir's Bazel env, or omit --store."]
@@ -1620,7 +1618,7 @@ def assert_worked_example_camera_model(
             continue
 
         try:
-            model = CameraModel.from_parameters(params, device="cpu")
+            model = camera_model_from_parameters(params, device="cpu")
             projected = model.camera_rays_to_image_points(rays)
             actual = projected.image_points.detach().cpu().numpy().astype(np.float64)
             valid = projected.valid_flag.detach().cpu().numpy().astype(bool)
@@ -1758,7 +1756,7 @@ def _check_package_rename(doc: dict[str, Any], summary_path: str | Path) -> None
 
     The bundled template at ``ncore_template/ncore_example/`` is
     materialized into the converter workdir verbatim. The single-token rename
-    step (see ``nurec-onboard/steps/build-ncore-converter/SKILL.md``) requires the agent
+    step (see ``skills/build-ncore-converter/SKILL.md``) requires the agent
     to substitute ``example`` for the dataset token, producing a
     package directory named ``ncore_<dataset>/``. This check fails if either
     (a) the resulting top-level converter package directory does not match
@@ -1776,7 +1774,7 @@ def _check_package_rename(doc: dict[str, Any], summary_path: str | Path) -> None
             pattern-violating package name.
     """
     # `ncore_converter_dir` is a required field in both the scaffold-mode and
-    # fix-mode build summary schemas (nurec-onboard/steps/build-ncore-converter/SKILL.md).
+    # fix-mode build summary schemas (skills/build-ncore-converter/SKILL.md).
     # Fail closed on absence/blankness so the rename guard cannot be bypassed
     # by simply omitting the field.
     converter_dir_raw = doc.get("ncore_converter_dir")
@@ -1787,7 +1785,7 @@ def _check_package_rename(doc: dict[str, Any], summary_path: str | Path) -> None
                 f"The build summary must record the converter workdir so the "
                 f"placeholder-rename guard rail can confirm "
                 f"'{_PLACEHOLDER_PACKAGE}/' was renamed (see "
-                f"nurec-onboard/steps/build-ncore-converter/SKILL.md)."
+                f"skills/build-ncore-converter/SKILL.md)."
             ]
         )
     converter_dir = Path(converter_dir_raw).expanduser()
@@ -1798,7 +1796,7 @@ def _check_package_rename(doc: dict[str, Any], summary_path: str | Path) -> None
                 f"is not an existing directory; the placeholder-rename guard "
                 f"rail cannot inspect the converter workdir. Record the real "
                 f"converter workdir path (see "
-                f"nurec-onboard/steps/build-ncore-converter/SKILL.md)."
+                f"skills/build-ncore-converter/SKILL.md)."
             ]
         )
     candidates: list[str] = []
@@ -1828,7 +1826,7 @@ def _check_package_rename(doc: dict[str, Any], summary_path: str | Path) -> None
                 f"('{_PLACEHOLDER_PACKAGE}/' -> 'ncore_<dataset>/'); a package "
                 f"renamed without that prefix, a missing package, or a package "
                 f"without __init__.py all fail this guard. See "
-                f"nurec-onboard/steps/build-ncore-converter/SKILL.md."
+                f"skills/build-ncore-converter/SKILL.md."
             ]
         )
     errors: list[str] = []
@@ -1837,7 +1835,7 @@ def _check_package_rename(doc: dict[str, Any], summary_path: str | Path) -> None
             f"{summary_path}: converter workdir {converter_dir} still "
             f"contains the placeholder package '{_PLACEHOLDER_PACKAGE}/'. "
             f"Apply the single-token rename described in "
-            f"nurec-onboard/steps/build-ncore-converter/SKILL.md (replace 'example' "
+            f"skills/build-ncore-converter/SKILL.md (replace 'example' "
             f"with the dataset token in the directory name, class "
             f"names, and imports)."
         )
@@ -1848,7 +1846,7 @@ def _check_package_rename(doc: dict[str, Any], summary_path: str | Path) -> None
             f"top-level package directory(ies) {invalid} that do not match "
             f"the required pattern '^ncore_[a-z][a-z0-9_]*$'. Rename to "
             f"'ncore_<dataset>' per the single-token rename rule in "
-            f"nurec-onboard/steps/build-ncore-converter/SKILL.md."
+            f"skills/build-ncore-converter/SKILL.md."
         )
     if errors:
         raise ValidationError(errors)
@@ -1880,7 +1878,7 @@ def validate_summary(summary_path: str | Path) -> list[dict[str, Any]]:
                 f"{summary_path} has no 'critical_parameter_justifications' "
                 f"key (required by the critical-parameter justification step "
                 f"in scaffold-mode and fix-mode re-justification; see "
-                f"nurec-onboard/steps/build-ncore-converter/critical-parameters.md)."
+                f"skills/build-ncore-converter/references/critical-parameters.md)."
             ]
         )
     entries = _as_list_of_entries(raw)

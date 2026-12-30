@@ -22,6 +22,9 @@ See [LiDAR gRPC 0.1.0 consumer changes](release/LIDAR_MIGRATION.md) for the
 source-versioned contract and migration guidance. This guide is independent of
 the published 26.10 documentation.
 
+See [per-frame actor visibility](release/README.md#per-frame-actor-visibility) for the
+source-versioned snapshot protocol, capability advertisement and per-render receipt check.
+
 ## Serving modes
 
 `serve-grpc` runs in one of two modes, both exposing the same gRPC API:

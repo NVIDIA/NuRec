@@ -184,6 +184,11 @@ class TestActorsSnapshot(unittest.TestCase):
         self.assertEqual(snap.num_actors(), 0)
         self.assertIsNone(snap.cuboid_dims)
 
+    def test_scope_does_not_restrict_listed_pose_ids(self):
+        snapshot = ActorsSnapshot(actor_ids=["dynamic"], actor_poses=torch.zeros((1, 2, 7)), scope_actor_ids=["static"])
+        self.assertEqual(snapshot.actor_ids, ["dynamic"])
+        self.assertEqual(snapshot.scope_actor_ids, ["static"])
+
     def test_cuboid_dims_shape_mismatch_raises(self):
         with self.assertRaises(AssertionError):
             ActorsSnapshot(

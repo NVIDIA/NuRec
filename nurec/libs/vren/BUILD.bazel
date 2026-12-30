@@ -142,7 +142,7 @@ py_wheel(
     requires = [
         "torch>=2.7",
         "numpy",
-        "nvidia-ncore==19.8.5",
+        "nvidia-ncore==20.1.0",
         "numba",
     ],
     version = "0.1.4",
@@ -213,5 +213,16 @@ pytest_test(
         pip_requirement("torch"),
         pip_requirement("numpy"),
         "//nurec/libs:pylib",
+    ],
+)
+
+pytest_test(
+    name = "camera_batch_test",
+    srcs = ["camera_batch_test.py"],
+    deps = [
+        ":pylib",
+        pip_requirement("torch"),
+        pip_requirement("numpy"),
+        pip_requirement("nvidia-ncore"),
     ],
 )

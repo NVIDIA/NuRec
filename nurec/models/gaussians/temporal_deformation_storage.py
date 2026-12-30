@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import torch
 
+from gsplat.strategy import copy_temporal_rows, validate_trajectory_copy
 from torch import nn
 
 
@@ -120,14 +121,7 @@ class TemporalDeformationStorage(nn.Module, ABC):
 
         targets = target_row_indices.to(device=self.row_group_ids.device, dtype=torch.int64)
         sources = source_row_indices.to(device=self.row_group_ids.device, dtype=torch.int64)
-        if targets.shape != sources.shape:
-            raise ValueError("target and source deformation row IDs must have the same shape")
-        same_group = self.row_group_ids[targets] == self.row_group_ids[sources]
-        same_lifetime = (self.row_start_columns[targets] == self.row_start_columns[sources]) & (
-            self.row_end_columns[targets] == self.row_end_columns[sources]
-        )
-        if not bool((same_group & same_lifetime).all().item()):
-            raise ValueError("deformation-table relocation requires donors from the same actor and lifetime")
+        validate_trajectory_copy(targets, sources, self.row_group_ids, self.row_start_columns, self.row_end_columns)
         self._copy_rows(targets, sources, optimizers)
 
     @abstractmethod
@@ -273,6 +267,10 @@ class FrameMajorRaggedStorage(TemporalDeformationStorage):
         rows = torch.nonzero_static(active, size=values.shape[0]).flatten()
         return CompressedDeformationColumn(rows, values)
 
+    def row_columns(self) -> dict[int, nn.Parameter]:
+        """Expose existing compressed Parameters for gsplat binding."""
+        return {int(key): self._column(key).values for key in self.columns}
+
     @torch.no_grad()
     def _copy_rows(
         self,
@@ -280,19 +278,14 @@ class FrameMajorRaggedStorage(TemporalDeformationStorage):
         source_row_indices: torch.Tensor,
         optimizers: Sequence[OptimizerLRSchedulerConfig],
     ) -> None:
-        for key in self.columns:
-            column = self._column(key)
-            column_index = int(key)
-            pair_is_active = (self.row_start_columns[target_row_indices] <= column_index) & (
-                column_index <= self.row_end_columns[target_row_indices]
-            )
-            if not bool(pair_is_active.any().item()):
-                continue
-            active_rows = self.active_rows(column_index)
-            target_slots = torch.searchsorted(active_rows, target_row_indices[pair_is_active])
-            source_slots = torch.searchsorted(active_rows, source_row_indices[pair_is_active])
-            column.values.index_copy_(0, target_slots, column.values[source_slots])
-            self._zero_optimizer_slices(column.values, 0, target_slots, optimizers)
+        copy_temporal_rows(
+            self.row_columns(),
+            target_row_indices,
+            source_row_indices,
+            self.row_start_columns,
+            self.row_end_columns,
+            [entry["optimizer"] for entry in optimizers],
+        )
 
     def register_frozen_groups(
         self,

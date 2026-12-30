@@ -12,7 +12,7 @@ import torch
 
 from ncore.data import RowOffsetStructuredSpinningLidarModelParameters
 from ncore.data.v4 import LidarSensorComponent
-from ncore.impl.common.transformations import transform_point_cloud
+from ncore.geometry import transform_point_cloud
 from ncore.sensors import RowOffsetStructuredSpinningLidarModel
 from ncore_validation.utils import (
     NcoreV4Context,
@@ -331,7 +331,10 @@ def check_lidar_model_accuracy(
             # torch.long but its uint16→int16 guard rejects values > 32767.
             try:
                 model_dir = (
-                    lidar_model.elements_to_sensor_rays(model_element.astype(np.int64)).cpu().numpy().astype(np.float64)
+                    lidar_model.elements_to_sensor_rays(model_element.astype(np.int64))
+                    .sensor_rays.cpu()
+                    .numpy()
+                    .astype(np.float64)
                 )
             except Exception as e:
                 # Record only the first eval failure per sensor (like bad_shape),
@@ -383,8 +386,10 @@ def check_lidar_model_fov_consistency(ctx: NcoreV4Context) -> None:
     Instantiates :class:`RowOffsetStructuredSpinningLidarModel` with
     ``angles_to_columns_map_init=True`` -- the same code path NuRec's
     rendering pipeline executes.  If the model's beam angles fall outside
-    the FOV rectangle computed by ``get_horizontal_fov``, NCore raises an
-    ``AssertionError``.  Catching it here avoids a training-time crash.
+    the FOV rectangle computed by ``get_horizontal_fov``, NCore's internal
+    assertion raises an ``AssertionError``; malformed parameters raise a
+    ``ValueError`` from parameter validation.  Catching both here avoids a
+    training-time crash.
 
     This is lightweight: one model instantiation per LiDAR sensor (not per
     frame), delegating entirely to NCore's own assertion logic.
@@ -481,7 +486,7 @@ def warn_lidar_direction_collapsed_to_model(
             try:
                 model_dir = (
                     lidar_model.elements_to_sensor_rays(model_element[:n].astype(np.int64))
-                    .cpu()
+                    .sensor_rays.cpu()
                     .numpy()
                     .astype(np.float64)
                 )
@@ -561,7 +566,7 @@ def _lidar_column_rays_rig(
     elements = np.stack([rows, cols], axis=-1)
     try:
         lidar_model = RowOffsetStructuredSpinningLidarModel(params, device="cpu")
-        d_model = lidar_model.elements_to_sensor_rays(elements).cpu().numpy().astype(np.float64)
+        d_model = lidar_model.elements_to_sensor_rays(elements).sensor_rays.cpu().numpy().astype(np.float64)
     except Exception as e:  # noqa: BLE001 - model evaluation failure is logged below.
         log.debug(f"{lidar_id}: elements_to_sensor_rays failed: {e}")
         return None
@@ -921,15 +926,17 @@ def warn_lidar_column_azimuths_uniform(ctx: NcoreV4Context) -> None:
 def warn_lidar_spin_direction_data_mismatch(ctx: NcoreV4Context) -> None:
     """Warn when ``spinning_direction`` disagrees with the per-column data.
 
-    NCore's writer asserts that ``relative_angle(azim[0], azim,
-    spinning_direction)`` is strictly increasing, so a hard mismatch
-    crashes at write time with a generic assertion. This warning runs
-    the same check after the fact and produces an actionable, direction-
-    specific message: increasing ``column_azimuths_rad`` (mod 2 pi)
-    pairs with ``"ccw"``; decreasing pairs with ``"cw"``. The check is
-    a defense-in-depth signal -- it should never fire on valid stored
-    data, but if it does the message tells the converter which value to
-    write rather than leaving it to interpret a verbal label.
+    NCore's ``RowOffsetStructuredSpinningLidarModelParameters`` validation
+    requires ``relative_angle(azim[0], azim, spinning_direction)`` to be
+    strictly increasing, so a hard mismatch fails when the converter
+    constructs the parameters, with a ``ValueError`` that doesn't say
+    which direction is right. This warning runs the same check after the
+    fact and produces an actionable, direction-specific message:
+    increasing ``column_azimuths_rad`` (mod 2 pi) pairs with ``"ccw"``;
+    decreasing pairs with ``"cw"``. The check is a defense-in-depth
+    signal -- it should never fire on valid stored data, but if it does
+    the message tells the converter which value to write rather than
+    leaving it to interpret a verbal label.
     """
     if not ctx.intrinsics_readers:
         return
@@ -953,8 +960,8 @@ def warn_lidar_spin_direction_data_mismatch(ctx: NcoreV4Context) -> None:
         elif cw_ok and not ccw_ok:
             implied = "cw"
         # If neither, the schedule is not a single continuous rotation;
-        # NCore's own assertion will surface that and there is no single
-        # correct direction to recommend, so skip.
+        # NCore's parameter validation raises ValueError for that and there
+        # is no single correct direction to recommend, so skip.
         if implied is None:
             continue
         if implied != params.spinning_direction:

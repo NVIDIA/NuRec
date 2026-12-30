@@ -6,6 +6,7 @@ import queue
 import threading
 
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -226,21 +227,36 @@ def test_shared_device_frame_client_submits_and_resolves_only_active_outputs(ins
         stop_event=stop_event,
     )
     image = np.arange(36, dtype=np.uint8).reshape(3, 4, 3)
+    prompts = np.arange(12, dtype=np.float64).reshape(3, 4)[:, ::2]
 
+    submit = partial(
+        client.submit,
+        7,
+        image,
+        frozenset({MASK2FORMER_PROCESSOR}),
+        (camera_mask.descriptor,),
+        frame=DeviceFrameContext(2, 7, "front", 42, (1, 7)),
+    )
     try:
-        pending = client.submit(
-            7,
-            image,
-            frozenset({MASK2FORMER_PROCESSOR}),
-            (camera_mask.descriptor,),
-            frame=DeviceFrameContext(2, 7, "front", 42, (1, 7)),
-        )
+        invalid: Any
+        for invalid, error in (
+            ({"bad": np.array([object()], dtype=object)}, ValueError),
+            ({CAMERA_MASK_INPUT: np.zeros(1, dtype=np.float32)}, ValueError),
+            ({"bad": object()}, TypeError),
+        ):
+            with pytest.raises(error):
+                submit(request_inputs=invalid)
+            assert request_queue.empty() and slot_queue.qsize() == 1
+        pending = submit(request_inputs={"prompts": prompts})
         assert pending is not None
         request = request_queue.get_nowait()
         assert request.worker_id == 2
         assert request.request_id == 7
         assert request.frame == DeviceFrameContext(2, 7, "front", 42, (1, 7))
         assert request.processor_inputs == (camera_mask.descriptor,)
+        snapshot = prompts.copy()
+        prompts.fill(-1)
+        np.testing.assert_array_equal(dict(request.request_inputs)["prompts"], snapshot)
         np.testing.assert_array_equal(buffers.input_buffer, image)
 
         buffers.output_buffers[SEMANTIC_LABELS_OUTPUT].fill(5)
@@ -543,7 +559,12 @@ def test_gpu_service_pipelines_mixed_resolutions_and_reuses_worker_slots() -> No
                     semantic_seg_logits_out.data_ptr(),
                 )
             )
-            semantic_seg_out.fill_(self.resolution[0])
+            prompt = processor_inputs.get("prompt")
+            if prompt is None:
+                semantic_seg_out.fill_(self.resolution[0])
+            else:
+                assert prompt.dtype == torch.float64
+                semantic_seg_out.copy_(prompt[0].to(torch.uint8))
             semantic_seg_logits_out.fill_(self.resolution[0])
 
     class FakeDeviceSam2Estimator:
@@ -640,6 +661,7 @@ def test_gpu_service_pipelines_mixed_resolutions_and_reuses_worker_slots() -> No
                     slot=buffers.slot,
                     enabled_processors=frozenset({MASK2FORMER_PROCESSOR}),
                     frame=DeviceFrameContext(worker_id, 0, "", 0, ()),
+                    request_inputs=(("prompt", np.full(worker_id + 1, buffers.slot.resolution[0], dtype=np.float64)),),
                 )
             )
 
@@ -665,6 +687,9 @@ def test_gpu_service_pipelines_mixed_resolutions_and_reuses_worker_slots() -> No
             )
         )
         assert result_queues[0].get(timeout=_TEST_WAIT_TIMEOUT_SECONDS).request_id == 1
+        np.testing.assert_array_equal(
+            first_buffers.output_buffers[SEMANTIC_LABELS_OUTPUT], np.full((3, 4), 4, dtype=np.uint8)
+        )
         np.testing.assert_array_equal(
             first_buffers.output_buffers[SAM2_MASK_OUTPUT],
             np.full((3, 4), 7, dtype=np.uint8),

@@ -13,6 +13,10 @@
 # required by many dependencies and of which it is a subset.
 opencv-python-headless ; sys_platform == 'never'
 
+# SOMA 0.3.3 implements its Laplacian solver with torch.linalg and does not
+# import cholespy.
+cholespy ; sys_platform == 'never'
+
 # The custom Torch 2.7.0+cu128 wheel currently pulls in `nvidia-nccl-cu12==2.26.2`.
 # On ComputeLab B200 systems, that NCCL version reproduces a long communicator
 # initialization stall during the first multi-GPU collective, consistent with

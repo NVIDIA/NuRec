@@ -5,6 +5,13 @@
 
 #include <torch/extension.h>
 
+torch::Tensor sample_camera_env_map_cuda(
+    torch::Tensor const& textures,
+    torch::Tensor const& directions,
+    torch::Tensor const& rotations,
+    bool cubemap,
+    float face_scale);
+
 torch::Tensor pad_cubemap_forward_cuda(
     torch::Tensor const& cubemap,
     torch::Tensor const& border_source_indices,

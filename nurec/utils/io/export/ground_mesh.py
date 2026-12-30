@@ -4,6 +4,7 @@
 import logging
 
 from pathlib import Path
+from typing import Literal
 
 import click
 import numpy as np
@@ -129,6 +130,16 @@ logger = logging.getLogger(__name__)
     default=1,
 )
 @click.option(
+    "--mesh-topology",
+    type=click.Choice(["delaunay", "grid"]),
+    default="delaunay",
+    show_default=True,
+    help=(
+        "Triangulation for the exported ground mesh. "
+        "delaunay is the default convex-hull fill; grid is opt-in and stays inside occupied BEV cells."
+    ),
+)
+@click.option(
     "--grid-hole-fill-min-neighbors",
     type=click.IntRange(min=0, max=8),
     help="Fill empty grid cells that have at least this many occupied 8-neighbors; 0 disables filling",
@@ -224,6 +235,7 @@ def export_ground_mesh(
     enable_plane_extension: bool,
     voxel_size: float,
     min_points_per_voxel: int,
+    mesh_topology: Literal["delaunay", "grid"],
     grid_hole_fill_min_neighbors: int,
     smoothing_passes: int,
     verbose: bool,
@@ -323,6 +335,7 @@ def export_ground_mesh(
         enable_plane_extension=enable_plane_extension,
         voxel_size=voxel_size,
         min_points_per_voxel=min_points_per_voxel,
+        mesh_topology=mesh_topology,
         grid_hole_fill_min_neighbors=grid_hole_fill_min_neighbors,
         smoothing_passes=smoothing_passes,
         export_per_frame_diagnostics=export_per_frame_diagnostics,

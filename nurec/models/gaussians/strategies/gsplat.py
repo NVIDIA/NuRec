@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import copy
 import logging
 
 from collections.abc import Callable
@@ -11,15 +10,14 @@ from typing import Any, cast
 
 import torch
 
-from gsplat.scene import Scene
 from gsplat.strategy import DefaultStrategy
 from torch import nn
 from tqdm import tqdm
 
 from nurec.config.model import DensifyConfig, GsplatStrategyConfig, PruneConfig
-from nurec.models.base import BaseModel
 from nurec.models.gaussians.gaussians_model import BaseGaussianModel
 from nurec.models.gaussians.strategies.base import BaseGaussianStrategy
+from nurec.models.gaussians.strategies.gsplat_adapter import _LayerScene, bind_history, publish_history, run_operation
 from nurec.models.nn_extensions import TypedModuleDict
 from nurec.utils.batch import DataAndRenderingBatch, RenderingData
 from nurec.utils.cuda_rng import get_cuda_generator
@@ -30,16 +28,6 @@ log = logging.getLogger(__name__)
 
 
 _TopologyMutation = tuple[DensifyConfig | PruneConfig, Callable[[str, BaseGaussianModel, int], None]]
-
-
-class _LayerScene(Scene[object]):
-    """Identify an NRE layer; row metadata is carried by the parameter bridge."""
-
-    def put(self, name: str, component: object) -> None:
-        raise NotImplementedError("NRE owns layer components")
-
-    def get(self, component: str) -> object:
-        raise KeyError(component)
 
 
 class GSplatStrategy(BaseGaussianStrategy):
@@ -270,24 +258,19 @@ class GSplatStrategy(BaseGaussianStrategy):
     def _layer_is_excluded(self, layer_id: str) -> bool:
         return layer_id in self.config.exclude_layer_ids
 
+    def _gsplat_history_buffers(self) -> dict[str, nn.ParameterDict]:
+        return {"grad2d": self.densify_grad_norm_accum, "count": self.densify_grad_norm_denom}
+
     def _gsplat_state(self, layer_id: str, scene_scale: float = 1.0, *, stage: bool = False) -> dict[str, Any]:
-        state = self._gsplat_default.initialize_state(scene_scale=scene_scale)
-        for key, buffers in (("grad2d", self.densify_grad_norm_accum), ("count", self.densify_grad_norm_denom)):
-            old = buffers[layer_id]
-            if not isinstance(old, nn.UninitializedParameter):
-                value = old.view(-1)
-                state[key] = value.clone() if stage else value
-        return state
+        return bind_history(
+            self._gsplat_default.initialize_state(scene_scale=scene_scale),
+            self._gsplat_history_buffers(),
+            layer_id,
+            stage=stage,
+        )
 
     def _publish_gsplat_history(self, layer_id: str, state: dict[str, Any]) -> None:
-        for key, buffers in (("grad2d", self.densify_grad_norm_accum), ("count", self.densify_grad_norm_denom)):
-            value = state[key]
-            if value is not None:
-                old = buffers[layer_id]
-                replacement = nn.Parameter(value.reshape(-1, 1), requires_grad=False)
-                if BaseModel.is_sharded(old):
-                    BaseModel.mark_as_sharded(replacement)
-                buffers[layer_id] = replacement
+        publish_history(state, self._gsplat_history_buffers(), layer_id, column=True)
 
     def _run_gsplat_operation(
         self,
@@ -297,82 +280,14 @@ class GSplatStrategy(BaseGaussianStrategy):
         *,
         history: tuple[str, dict[str, Any]] | None = None,
     ) -> object:
-        """Stage per-field optimizer views, then install through NRE's existing updater.
-
-        Views isolate gsplat's one-group-per-field convention from NRE's grouped
-        optimizers. Tensor values are shared read-only; replacement state dicts and
-        parameter groups are private until the operation succeeds.
-        """
-        model.raise_if_publication_failed()
-        aliases = {"positions": "means", "rotations": "quats", "densities": "opacities"}
-        params: dict[str, nn.Parameter] = {}
-        optimizers: dict[str, torch.optim.Optimizer] = {}
-        for entry in model.optimizers:
-            optimizer = entry["optimizer"]
-            for group in optimizer.param_groups:
-                if "name" not in group:
-                    continue
-                name = group["name"].split(".")[-1]
-                if names is not None and name not in names:
-                    continue
-                alias = aliases.get(name, name)
-                if len(group["params"]) != 1 or alias in params:
-                    raise ValueError("gsplat integration requires one unique parameter per named group")
-                parameter = group["params"][0]
-                params[alias] = parameter
-                view = copy.copy(optimizer)
-                view.param_groups = [dict(group)]
-                view.state = copy.copy(optimizer.state)
-                # Adapt only row-shaped state and Adam's step to the gsplat ops
-                # layout. Other scalar/non-tensor bookkeeping stays untouched.
-                view.state[parameter] = {
-                    key: value
-                    for key, value in optimizer.state.get(parameter, {}).items()
-                    if key == "step" or (isinstance(value, torch.Tensor) and value.ndim > 0)
-                }
-                optimizers[alias] = view
-        for name, buffer in model.get_additional_buffers().items():
-            if names is None or name in names:
-                alias = aliases.get(name, name)
-                if alias in params:
-                    raise ValueError(f"buffer duplicates optimizer parameter {name}")
-                params[alias] = nn.Parameter(buffer, requires_grad=False)
-
-        if names is None:
-            missing = {"means", "quats", "scales", "opacities"} - params.keys()
-            if missing:
-                raise ValueError(f"gsplat bridge requires named geometry parameters or row buffers: {sorted(missing)}")
-        count = model.get_num_gaussians()
-        if any(parameter.ndim == 0 or parameter.shape[0] != count for parameter in params.values()):
-            raise ValueError("gsplat integration requires Gaussian-row-aligned parameters and buffers")
-
-        for optimizer in optimizers.values():
-            for key, value in optimizer.state[optimizer.param_groups[0]["params"][0]].items():
-                if key != "step" and value.shape[0] != count:
-                    raise ValueError("gsplat optimizer state must be Gaussian-row-aligned")
-        originals = dict(params)
-        result = operation(params, optimizers)
-
-        def update_param(name: str, old: torch.Tensor) -> torch.Tensor:
-            replacement = params[aliases.get(name, name)]
-            replacement.requires_grad_(old.requires_grad)
-            return replacement if isinstance(old, nn.Parameter) else replacement.detach()
-
-        def update_state(name: str, key: str, old: torch.Tensor) -> torch.Tensor:
-            alias = aliases.get(name, name)
-            return optimizers[alias].state[params[alias]][key]
-
-        try:
-            if any(params[name] is not old for name, old in originals.items()):
-                self._update_param_with_optimizer(model, update_param, update_state, names=names)
-                model._reinstall_grad_hooks()
-            if history is not None:
-                self._publish_gsplat_history(*history)
-        except Exception:
-            # Reuse the model guard already checked by composite checkpoints.
-            model.mark_publication_failed()
-            raise
-        return result
+        return run_operation(
+            model,
+            operation,
+            self._update_param_with_optimizer,
+            names,
+            publish_history=(lambda: self._publish_gsplat_history(*history)) if history is not None else None,
+            guard_execution=False,
+        )
 
     def reset_density(self, layer_id: str, gaussian_model: BaseGaussianModel) -> None:
         """Periodically reset densities"""

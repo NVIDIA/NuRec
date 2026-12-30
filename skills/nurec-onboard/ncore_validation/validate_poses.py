@@ -105,10 +105,9 @@ def check_pose_dtypes(ctx: NcoreV4Context) -> None:
     ``world -> world_global``, which must stay ``float64`` for geo-
     referenced precision.
 
-    NCore's singular accessors (``get_static_pose``, ``get_dynamic_pose``)
-    force ``float64`` regardless of stored dtype, so this check uses the
-    plural accessors (``get_static_poses``, ``get_dynamic_poses``) which
-    preserve the dtype actually written to disk.
+    NCore's pose accessors return the dtype written to disk; this check
+    iterates the plural accessors (``get_static_poses``,
+    ``get_dynamic_poses``) to cover every stored edge.
     """
     if not ctx.poses_readers:
         return

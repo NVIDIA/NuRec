@@ -7,9 +7,13 @@ import functools
 import logging
 
 from contextlib import contextmanager
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from nurec.libs.tracy_utils.interface import TRACY_AVAILABLE, PlotType, tracy_utils_py  # type: ignore
+
+
+if TYPE_CHECKING:
+    from nurec.libs.tracy_utils.interface import _PlotType
 
 
 _debug_log = logging.getLogger(__name__ + ".debug")
@@ -49,7 +53,7 @@ class TracyProfiler:
         if TRACY_AVAILABLE:
             tracy_utils_py.message(text)
 
-    def plot(self, plot_type: "PlotType", value: float):
+    def plot(self, plot_type: "_PlotType", value: float):
         """Plot a value in Tracy."""
         if TRACY_AVAILABLE:
             tracy_utils_py.plot(plot_type, value)
@@ -252,7 +256,7 @@ def auto_zone(name: Optional[str] = None, color: int = 0):
     return decorator
 
 
-def plot_value(plot_type: "PlotType", value: float):
+def plot_value(plot_type: "_PlotType", value: float):
     """Plot a value in Tracy (if enabled).
 
     This is a convenience function that handles all error cases.

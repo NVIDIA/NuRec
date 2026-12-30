@@ -1,0 +1,75 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# The convergence tracker's per-step fold (nurec/systems/convergence_tracker.py) as one fused CUDA launch. Built WITHOUT
+# --use_fast_math and without -fmad=false: the kernel spells every float32 operation with round-to-nearest intrinsics in
+# torch's order, and expf is compiled with the same flags as torch's own exp kernel.
+
+load("@nurec_pip_deps//:requirements.bzl", pip_requirement = "requirement")
+load("@rules_cc//cc:defs.bzl", "cc_binary")
+load("@rules_cuda//cuda:defs.bzl", "cuda_library")
+load("@rules_python//python:defs.bzl", "py_library")
+load("//bazel/pytest:defs.bzl", "pytest_test")
+
+package(default_visibility = ["//:core_package_group"])
+
+cuda_library(
+    name = "tracker_fold_cuda_cuda",
+    srcs = ["tracker_fold_cuda.cu"],
+    hdrs = ["tracker_fold_cuda.h"],
+    copts = [
+        "-D__CUDA_NO_HALF_OPERATORS__",
+        "-D__CUDA_NO_HALF_CONVERSIONS__",
+        "-D__CUDA_NO_BFLOAT16_CONVERSIONS__",
+        "-D__CUDA_NO_HALF2_OPERATORS__",
+    ],
+    deps = [
+        "//deps/torch:torch_headers",
+        "@rules_python//python/cc:current_py_cc_headers",
+    ],
+)
+
+cc_binary(
+    name = "tracker_fold_cuda_cc",
+    srcs = ["tracker_fold_cuda_binding.cpp"],
+    copts = [
+        "-DTORCH_API_INCLUDE_EXTENSION_H",
+        "-DTORCH_EXTENSION_NAME=libtracker_fold_cuda_cc",
+    ],
+    linkopts = [
+        "-Wl,--no-undefined",
+        "-Wl,--as-needed",
+    ],
+    linkshared = True,
+    deps = [
+        ":tracker_fold_cuda_cuda",
+        "//deps/torch:torch_headers",
+        "@nurec_pip_deps//torch:libc10",
+        "@nurec_pip_deps//torch:libc10_cuda",
+        "@nurec_pip_deps//torch:libtorch_cpu",
+        "@nurec_pip_deps//torch:libtorch_python",
+        "@rules_python//python/cc:current_py_cc_libs",
+    ],
+)
+
+py_library(
+    name = "pylib",
+    srcs = [
+        "__init__.py",
+        "bindings.py",
+    ],
+    data = [":tracker_fold_cuda_cc"],
+    deps = [pip_requirement("torch")],
+)
+
+# NEEDS A GPU: the fold kernel against the tracker's torch fold written out in the test (bitwise over 50 updates on
+# random layers), its launch count and refusals; skips itself without one.
+pytest_test(
+    name = "fold_kernels_test",
+    srcs = ["fold_kernels_test.py"],
+    tags = ["gpu"],
+    deps = [
+        ":pylib",
+        pip_requirement("torch"),
+    ],
+)

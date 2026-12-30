@@ -171,8 +171,9 @@ class KelvinTokenGSDecoder(KelvinDecoderBase):
         scene_rescale: float = 1.0,
         media_logger: BatchMediaLogger | None = None,
     ) -> list[KelvinDecoderReturn]:
-        """
-        The returned GaussianParams will have shape (B, N, C)
+        """Decode latent camera features into Gaussian parameters.
+
+        The returned GaussianParams will have shape (B, N, C).
         """
         batch_size = encoded_latent.batch_size
         deepest = encoded_latent.deepest
@@ -180,7 +181,7 @@ class KelvinTokenGSDecoder(KelvinDecoderBase):
         encoder_feature = self.feature_norm(encoder_feature)
 
         k, v = self.kv_projector(k=encoder_feature, v=encoder_feature)
-        gaussian_tokens = repeat(self.gaussian_tokens, "N C -> B N C", B=batch_size)
+        gaussian_tokens: torch.Tensor = repeat(self.gaussian_tokens, "N C -> B N C", B=batch_size)
         for block in self.blocks:
             gaussian_tokens = block(gaussian_tokens, k, v)
 

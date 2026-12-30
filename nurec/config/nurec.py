@@ -14,7 +14,7 @@ from pydantic import model_validator
 
 from nurec.config.base_schema import BaseConfigSchema, Field, resolve_per_sensor, validate_per_sensor_coverage
 from nurec.config.checkpoint import CheckpointConfig
-from nurec.config.component_only import ComponentOnlyConfig, validate_component_only
+from nurec.config.component_only import ComponentOnlyConfig, inherit_parent_entries, validate_component_only
 from nurec.config.datamodule import SODatamoduleConfig
 from nurec.config.dataset import (
     NCoreDatasetConfig,
@@ -22,13 +22,22 @@ from nurec.config.dataset import (
 from nurec.config.fixed_camera_render import FixedCameraRenderConfig
 from nurec.config.harmonizer import HarmonizerConfig
 from nurec.config.logger import LoggerConfigType
-from nurec.config.model import ActiveTileMaskStrategy, GSplatRendererConfig, ModelConfig
+from nurec.config.model import (
+    OFF_RECIPE_CULL_LEAVES,
+    ActiveTileMaskStrategy,
+    BaseMCMCStrategyConfig,
+    GSplatRendererConfig,
+    MCMCStrategyConfig,
+    ModelConfig,
+)
+from nurec.config.optim import PoseLMOptimizerConfig
 from nurec.config.prober import ProberConfig
 from nurec.config.profiling import ProfilingConfig
 from nurec.config.scopedtimer import ScopedTimerConfig
 from nurec.config.sensor import SensorConfig
 from nurec.config.systems import (
     GaussiansSystemConfig,
+    check_tracker_layer_names,
 )
 from nurec.config.trainer import TrainerConfig
 from nurec.config.version import Version, get_version
@@ -47,6 +56,20 @@ SENTINEL = "<sentinel>"
 current_version = get_version()
 
 cmd_logger = logging.getLogger(__name__)
+
+
+def resolve_auto_resume_path(ckpt_dir: str, out_dir: str, run_id: str) -> tuple[str | None, str]:
+    """Find the checkpoint for resume=auto, or return None for fresh training."""
+    if os.path.exists("last.ckpt"):
+        return "last.ckpt", ckpt_dir
+    if ckpt_dir == SENTINEL:
+        ckpt_dir = os.path.join(out_dir, run_id, "checkpoints")
+        cmd_logger.info(f"Automatically resuming from {ckpt_dir}")
+    checkpoint = os.path.join(ckpt_dir, "last.ckpt")
+    if os.path.exists(checkpoint):
+        return checkpoint, ckpt_dir
+    cmd_logger.info("Checkpoint not found, training from scratch.")
+    return None, ckpt_dir
 
 
 class NuRecConfig(BaseConfigSchema):
@@ -142,36 +165,18 @@ class NuRecConfig(BaseConfigSchema):
         if self.resume is None:
             return
 
-        # When user use resume=auto, we will try to resume from the last checkpoint with the same run_id.
-        # If the checkpoint does not exist, we will train from scratch.
-        # This is useful for long-running training jobs on clusters where the job is constantly interrupted & restarted.
         if self.resume == "auto":
-            is_auto_resume = True
-            self.resume = "last"
-        else:
-            is_auto_resume = False
+            self.resume, self.ckpt_dir = resolve_auto_resume_path(self.ckpt_dir, self.out_dir, self.logger.run_id)
+            return
 
         # Add .ckpt if config.resume doesn't include it. Useful to run resume=last or resume=best
         if not self.resume.endswith(".ckpt"):
             self.resume += ".ckpt"
         if not os.path.exists(self.resume):
             if self.ckpt_dir == SENTINEL:
-                if is_auto_resume:
-                    # Automatically find out the checkpoint directory
-                    self.ckpt_dir = os.path.join(self.out_dir, self.logger.run_id, "checkpoints")
-                    cmd_logger.info(f"Automatically resuming from {self.ckpt_dir}")
-                else:
-                    raise FileNotFoundError("config.ckpt_dir is not provided, can't guess the resume path.")
-
+                raise FileNotFoundError("config.ckpt_dir is not provided, can't guess the resume path.")
             self.resume = os.path.join(self.ckpt_dir, self.resume)
-            if not os.path.exists(self.resume):
-                if is_auto_resume:
-                    # If checkpoint not found, training from scratch!
-                    self.resume = None
-                    cmd_logger.info("Checkpoint not found, training from scratch.")
-                # Do not check for checkpoint existence here.
-                # It's only used by the trainer, and can be safely ignored when it's not being used.
-                # This check will eventually be done on training.
+            # The training entrypoint checks existence; config parsing also serves export.
 
     def _setup_run_id(self) -> None:
         """propagate run_id set in self.logger to other fields"""
@@ -222,6 +227,7 @@ class NuRecConfig(BaseConfigSchema):
 
     def model_post_init(self, __context) -> None:
         self._validate_in_process_instant_nurec_datasource()
+        inherit_parent_entries(self.component_only, self.model.layers)
         validate_component_only(self.component_only, self.model.layers)
         self._setup_update_n_epochs()
         self._setup_resume_path()
@@ -230,6 +236,106 @@ class NuRecConfig(BaseConfigSchema):
         # Handle train_config_name setup
         if self.train_config_name == SENTINEL and __context is not None and "config_name" in __context:
             self.train_config_name = __context.get("config_name")
+
+    @model_validator(mode="after")
+    def _validate_depth_normal_consistency(self) -> NuRecConfig:
+        loss = None if self.loss is None else self.loss.get("depth_normal_consistency")
+        if loss is None or loss.lambda_ <= 0:
+            return self
+        renderer = self.model.renderer
+        if renderer.name != "3dgut-gsplat" or not renderer.use_rays:
+            raise ValueError("depth_normal_consistency requires 3dgut-gsplat with use_rays=True")
+        if not renderer.outputs.camera.enable_distance or not renderer.outputs.camera.enable_normals:
+            raise ValueError("depth_normal_consistency requires camera enable_distance=True and enable_normals=True")
+        if renderer.distance_mode_camera != "expected":
+            raise ValueError("depth_normal_consistency requires model.renderer.distance_mode_camera='expected'")
+        if loss.fn != "normal_cosine" or loss.reduce.name != "mean":
+            raise ValueError("depth_normal_consistency requires fn=normal_cosine and reduce.name=mean")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_convergence_tracker_layers(self) -> NuRecConfig:
+        """The convergence tracker's layer names (``layers``, ``donor_layers``) must be layer ids of ``model.layers``;
+        see :func:`check_tracker_layer_names`."""
+        check_tracker_layer_names(self.system.convergence_tracker, self.model.layers)
+        return self
+
+    @model_validator(mode="after")
+    def _validate_convergence_tracker_strategy(self) -> NuRecConfig:
+        """The convergence tracker follows the classic MCMC strategy's row events (relocation, addition, reorder) and
+        its donor gate feeds that strategy's donor pools; no other strategy reports them. Refused here, at parse time,
+        with both leaves named, so a training run stops before the data is loaded and the model is built (the tracker
+        refuses again when training starts). Only training builds the tracker, so validation, test and serving of
+        such a config are left alone."""
+        if self.mode not in ("train", "trainval") or not self.system.convergence_tracker.enabled:
+            return self
+        strategy = self.model.strategy
+        if not isinstance(strategy, MCMCStrategyConfig):
+            raise ValueError(
+                "system.convergence_tracker.enabled=true follows the classic MCMC strategy's rows (model.strategy.name: "
+                f"mcmc), but model.strategy.name is {getattr(strategy, 'name', None)!r}. Set "
+                "system.convergence_tracker.enabled=false (its donor gate, donor_from_step, goes with it) or train with "
+                "model.strategy.name=mcmc."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_warmup_cull_tracker(self) -> NuRecConfig:
+        """The warm-up cull ranks rows by the convergence tracker's contribution average, so a training run with the
+        cull on needs the tracker on and tracking every culled layer. Refused here, at parse time, with the leaves
+        named, so the run stops before the data is loaded and the large start is built. Only training runs the cull,
+        so validation, test and serving of such a config are left alone. The strategy and the tracker assert both
+        again at run time; the strategy also checks the culled layers against the layers this clip built."""
+        if self.mode not in ("train", "trainval"):
+            return self
+        cull = getattr(self.model.strategy, "warmup_cull", None)
+        if cull is None or not cull.enabled:
+            return self
+        tracker = self.system.convergence_tracker
+        if not tracker.enabled:
+            raise ValueError(
+                "model.strategy.warmup_cull.enabled=true ranks rows by the convergence tracker's contribution average, "
+                "and system.convergence_tracker.enabled is false. Set system.convergence_tracker.enabled=true, or "
+                f"train without the cull: {OFF_RECIPE_CULL_LEAVES}"
+            )
+        if tracker.layers is not None:
+            untracked = [layer for layer in cull.layers if layer not in tracker.layers]
+            if untracked:
+                raise ValueError(
+                    f"model.strategy.warmup_cull.layers culls {untracked}, which system.convergence_tracker.layers "
+                    f"{list(tracker.layers)} leaves untracked; the cull ranks rows by the tracker's contribution "
+                    "average. Add them to system.convergence_tracker.layers"
+                )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_single_process_training_features(self) -> NuRecConfig:
+        """The warm-up cull slices the culled layers out of one rank's render, the convergence tracker folds one rank's
+        render, and the pose-LM step solves from one rank's ray stash: none of them runs in a training run with more
+        than one process. Refused here, at parse time, with the leaves named, so a multi-process launch of a preset
+        that enables them (car2sim_15k) stops before any data is loaded. Validation, test and serving of such a run's
+        checkpoint on several processes are allowed: nothing culls, folds or steps poses there, so none of them checks
+        (car2sim_15k trains and is tested on one process). The strategy, the tracker and the calibration optimizer
+        refuse again at run time."""
+        if self.mode not in ("train", "trainval") or self.trainer.world_size == 1:
+            return self
+        enabled: list[str] = []
+        warmup_cull = getattr(self.model.strategy, "warmup_cull", None)
+        if warmup_cull is not None and warmup_cull.enabled:
+            enabled.append("model.strategy.warmup_cull.enabled=true")
+        if self.system.convergence_tracker.enabled:
+            enabled.append("system.convergence_tracker.enabled=true")
+        calib = self.model.calib
+        if calib is not None and calib.camera.enabled and isinstance(calib.optimizer, PoseLMOptimizerConfig):
+            enabled.append("model.calib.optimizer.name=pose_lm")
+        if enabled:
+            raise ValueError(
+                f"trainer.world_size={self.trainer.world_size} trains with more than one process, and "
+                f"{', '.join(enabled)} run in one process only (the warm-up cull, the convergence tracker and the "
+                "pose-LM step each read one rank's render or ray stash). Train with trainer.world_size=1, or with a "
+                "preset that does not enable them (configs/apps/prod/Hyperion-8.1/car2sim_6cam)."
+            )
+        return self
 
     @model_validator(mode="after")
     def _validate_lidar_ray_mode_consistency(self) -> NuRecConfig:
@@ -375,18 +481,27 @@ class NuRecConfig(BaseConfigSchema):
                     f"'{lidar_id}') requires a source of raydrop negatives: set "
                     "dataset.lidar_unstructured_raydrop_use_stored_no_returns=True (only if the "
                     "dataset stores no-return emissions, NCore V4+), or set "
-                    "dataset.lidar_unstructured_raydrop_virtual_rays to 'model_elements' or "
-                    "'aggregate_lattice', or set loss.raydrop.lambda_=0.0."
+                    "dataset.lidar_unstructured_raydrop_virtual_rays to 'model_elements', "
+                    "'aggregate_lattice' or 'firing_pattern', or set loss.raydrop.lambda_=0.0."
                 )
-            # aggregate_lattice yields sampled sensor-frame directions with no grid
-            # element indices, so it needs measured world rays (use_real_lidar_rays=True).
-            if mode == "aggregate_lattice" and not measured:
+            # aggregate_lattice and firing_pattern yield sensor-frame directions with no grid
+            # element indices, so they need measured world rays (use_real_lidar_rays=True).
+            if mode in ("aggregate_lattice", "firing_pattern") and not measured:
                 raise ValueError(
-                    f"dataset.lidar_unstructured_raydrop_virtual_rays='aggregate_lattice' (sensor "
+                    f"dataset.lidar_unstructured_raydrop_virtual_rays='{mode}' (sensor "
                     f"'{lidar_id}') requires dataset.use_real_lidar_rays=True (measured world rays): "
-                    "the aggregate-lattice sampler produces sensor-frame directions without grid "
+                    "it produces sensor-frame directions without grid "
                     "element indices, which the modeled-at-elements ray path cannot generate from. "
                     "Use 'model_elements' for the modeled (use_real_lidar_rays=False) path."
+                )
+            # firing_pattern takes as negatives the emissions no return matched, which on a
+            # record that stores its no-returns are those same rays a second time.
+            if mode == "firing_pattern" and stored:
+                raise ValueError(
+                    f"dataset.lidar_unstructured_raydrop_virtual_rays='firing_pattern' (sensor "
+                    f"'{lidar_id}') cannot be combined with "
+                    "dataset.lidar_unstructured_raydrop_use_stored_no_returns=True: the stored "
+                    "no-returns are the drops it would recover, so each would be counted twice."
                 )
             # model_elements derives virtual rays from the sensor grid, so it is the
             # MODELED path (use_real_lidar_rays=False); pairing with measured rays is
@@ -513,5 +628,41 @@ class NuRecConfig(BaseConfigSchema):
                 "any lidar sensor uses dataset.lidar_ray_mode='unstructured': the per-frame unstructured "
                 "tiling is variable-size (its own azimuth/elevation bin counts and tile offsets per "
                 "frame) and cannot be collated across frames, so only train_batch_size=1 is valid."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_gradient_accumulation(self) -> NuRecConfig:
+        steps = self.trainer.gradient_accumulation_steps
+        if steps <= 1:
+            return self
+        if self.datamodule.train_batch_size != 1:
+            raise ValueError(
+                f"trainer.gradient_accumulation_steps={steps} requires "
+                f"datamodule.train_batch_size=1, got {self.datamodule.train_batch_size}."
+            )
+        # GSplat densification scales the summed positional gradient by the last micro-batch's
+        # camera distance and counts it as a single view, making split/clone decisions depend
+        # on micro-batch order. Both MCMC strategies read batch-end state only (the accumulated
+        # position gradient, Adam moments, parameters, and visibility counters that advance once
+        # per optimizer step from the union over its samples).
+        if not isinstance(self.model.strategy, BaseMCMCStrategyConfig):
+            raise ValueError(
+                f"trainer.gradient_accumulation_steps={steps} requires an MCMC strategy "
+                f"(model.strategy.name='mcmc' or 'taminggs_mcmc'), got '{self.model.strategy.name}'."
+            )
+        # Both record exactly one forward per optimizer step: the convergence tracker takes one visibility mask and
+        # camera radii per step, and the pose-LM step solves from one camera frame's ray stash.
+        enabled: list[str] = []
+        if self.system.convergence_tracker.enabled:
+            enabled.append("system.convergence_tracker.enabled=true")
+        calib = self.model.calib
+        if calib is not None and calib.camera.enabled and isinstance(calib.optimizer, PoseLMOptimizerConfig):
+            enabled.append("model.calib.optimizer.name=pose_lm")
+        if enabled:
+            raise ValueError(
+                f"trainer.gradient_accumulation_steps={steps} runs several forwards per optimizer step, and "
+                f"{', '.join(enabled)} read one forward per step. Disable them or set "
+                "trainer.gradient_accumulation_steps=1."
             )
         return self

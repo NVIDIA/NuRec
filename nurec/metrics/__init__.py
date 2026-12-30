@@ -4,6 +4,7 @@
 from nurec.metrics.impl.cpsnr import CPSNRMetric
 from nurec.metrics.impl.factory import MetricFactory
 from nurec.metrics.impl.lidar_common import LIDARCommonMetrics
+from nurec.metrics.impl.lpas import LpasMetric
 from nurec.metrics.impl.lpips import LPIPSMetric
 from nurec.metrics.impl.object_level_semantic import ObjectMetadata
 from nurec.metrics.impl.psnr import PSNRMetric
@@ -27,6 +28,7 @@ __all__ = [
     "MetricFactory",
     "ComputeEntry",
     "ObjectMetadata",
+    "LpasMetric",
     "RefMetric",
     "RlcfMetric",
     "LmMetric",

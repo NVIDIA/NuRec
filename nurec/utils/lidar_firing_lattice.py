@@ -45,6 +45,8 @@ from typing import Optional, Protocol, runtime_checkable
 import numpy as np
 import torch
 
+from nurec.lidar.firing_patterns.recovery import full_sweep_mask
+
 
 @runtime_checkable
 class FiringLatticeSensor(Protocol):
@@ -58,6 +60,11 @@ class FiringLatticeSensor(Protocol):
 
     @property
     def frames_count(self) -> int: ...
+
+    @property
+    def frames_timestamps_us(self) -> np.ndarray:
+        """``[n_frames, 2]`` start / end timestamp (microseconds) of each frame."""
+        ...
 
     def get_frame_ray_bundle_direction(self, frame_index: int) -> np.ndarray:
         """``[N, 3]`` sensor-frame unit ray directions for a frame (may be empty)."""
@@ -286,7 +293,8 @@ class FiringLatticeEstimator:
         Samples up to ``max_frames`` frames uniformly across the sensor's sequence
         (the union over frames fills single-frame dropouts) and aggregates their
         ``(direction, timestamp)`` ray bundles via :meth:`from_frames`. Empty frames
-        (no returns) are skipped.
+        (no returns) and truncated sweeps are skipped: a truncated frame dates its rays from
+        its own first ray, so its relative times would skew the lattice.
 
         Grid resolution: an explicit ``n_bins_azimuth`` / ``n_bins_elevation`` is
         used as-is; otherwise a mode-appropriate default is chosen -- a fine grid
@@ -301,15 +309,17 @@ class FiringLatticeEstimator:
         Raises:
             ValueError: if the sensor has no frames.
         """
-        if (nf := sensor.frames_count) == 0:
+        if sensor.frames_count == 0:
             raise ValueError("FiringLatticeEstimator.from_sensor: sensor has no frames to build a lattice from")
 
         frames: list[tuple[np.ndarray, np.ndarray]] = []
-        # Ceiling division: floor overshoots the cap (nf=127, max_frames=8 gives
+        # Ceiling division: floor overshoots the cap (127 full sweeps, max_frames=8 give
         # step 15 -> 9 frames), so the knob would be silently exceeded and the
-        # prebuild would read more shards than asked for.
-        step = max(1, -(-nf // max_frames))
-        for fi in range(0, nf, step):
+        # prebuild would read more shards than asked for. The stride runs over full sweeps only,
+        # so a truncated frame cannot take the place of a sampled one.
+        full_sweeps = np.flatnonzero(full_sweep_mask(sensor))
+        step = max(1, -(-len(full_sweeps) // max_frames))
+        for fi in full_sweeps[::step].tolist():
             dirs = sensor.get_frame_ray_bundle_direction(fi)
             ts = sensor.get_frame_ray_bundle_timestamp_us(fi)
             if len(dirs) == 0:

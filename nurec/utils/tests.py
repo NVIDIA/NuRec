@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2023-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import contextlib
 import os
 import sys
 import time
@@ -9,10 +10,37 @@ import unittest
 from dataclasses import dataclass, fields, is_dataclass
 from enum import Enum, auto
 from functools import partial
-from typing import Any, Callable, Dict, Iterable, NoReturn, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, NoReturn, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
+
+
+def wait_for_cuda_context() -> None:
+    """Retry initial CUDA OOM on ARM test children that bypass Bazel's startup guard."""
+    if os.uname().machine != "aarch64":
+        return
+
+    deadline = time.monotonic() + 20.0
+    while True:
+        try:
+            torch.zeros(1, device="cuda")
+            return
+        except RuntimeError as error:
+            if "out of memory" not in str(error).lower() or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.5)
+
+
+@contextlib.contextmanager
+def float32_matmul_precision(precision: str) -> Iterator[None]:
+    """Sets ``torch.set_float32_matmul_precision`` inside the block and restores the previous value after it."""
+    previous = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision(precision)
+    try:
+        yield
+    finally:
+        torch.set_float32_matmul_precision(previous)
 
 
 def register_pytest_finalization_bypass() -> None:

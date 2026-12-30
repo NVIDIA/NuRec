@@ -380,6 +380,7 @@ class AccumulatorModuleLosses(torch.nn.Module):
                     dtype=ref_tensor.dtype,
                     visibility_filter=True,
                     occlusion_aware=occlusion_aware,
+                    view_counts=True,
                 )
                 _maybe_update_mcmc_visibility_counters(model=model, results=results, visibility=visibility_gaussian)
 
@@ -630,21 +631,20 @@ class AccumulatorModuleLosses(torch.nn.Module):
         rendering_camera = unpack_optional(unpack_optional(target.rendering).camera)
         poses = rendering_camera.poses_tquat_startend
         # Reject invalid camera metadata before Ground sampling advances the RNG.
-        assert poses.ndim == 3 and poses.shape == (
-            1,
-            2,
-            7,
-        ), "road loss requires camera poses of shape [1,2,7]"
+        assert poses.ndim == 3 and poses.shape[1:] == (2, 7), "road loss requires camera poses of shape [B,2,7]"
         random_values = road_loss._make_random_values(road_positions.device, road_positions.dtype)
-        return self.accumulator.accumulate_ground(
-            losses_vec,
-            weight,
-            positions=road_positions,
-            rotations=road_rotations,
-            camera_poses=poses,
-            random_values=random_values,
-            min_bias=road_loss.min,
-            range_bias=road_loss.range,
-            grid_len=road_loss.grid_len,
-            rotation_lambda=road_loss.rotation_lambda,
-        )
+        # One call per view with the same depth bins. The weights give the mean over the views.
+        for view_poses in poses.split(1):
+            losses_vec = self.accumulator.accumulate_ground(
+                losses_vec,
+                weight / poses.shape[0],
+                positions=road_positions,
+                rotations=road_rotations,
+                camera_poses=view_poses,
+                random_values=random_values,
+                min_bias=road_loss.min,
+                range_bias=road_loss.range,
+                grid_len=road_loss.grid_len,
+                rotation_lambda=road_loss.rotation_lambda,
+            )
+        return losses_vec

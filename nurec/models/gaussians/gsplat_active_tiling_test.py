@@ -47,7 +47,7 @@ import ncore.data
 from ncore.data import OpenCVPinholeCameraModelParameters, ShutterType
 from nurec.config.model import GSplatRendererConfig
 from nurec.config.parse import parse_untyped_config
-from nurec.models.gaussians.renderers import GSplatRenderer
+from nurec.models.gaussians.renderers import BaseGaussianRenderer, GSplatRenderer
 from nurec.utils.batch import RenderingData
 
 
@@ -468,6 +468,31 @@ def _render(renderer, rendering_data, gaussian_parameters, mask: torch.Tensor | 
     )
 
 
+@pytest.mark.parametrize("mode,tile_size", [("macro-auto", 16), ("macro-8", 8)])
+def test_antialiased_macro_matches_plain(
+    mock_model, camera_rendering_data, camera_gaussian_parameters, mode: str, tile_size: int
+):
+    config = _make_config(
+        "3dgs-gsplat",
+        rasterize_mode="antialiased",
+        tiling={"strategy": "custom", "camera": {"tile_width": tile_size, "tile_height": tile_size}},
+        outputs={"camera": {"enable_normals": False}},
+    )
+    plain = GSplatRenderer(config, mock_model)
+    macro = GSplatRenderer(config.model_copy(update={"camera_tiling_mode": mode}), mock_model)
+    with torch.no_grad():
+        reference = _render(plain, camera_rendering_data, camera_gaussian_parameters, None)
+        candidate = _render(macro, camera_rendering_data, camera_gaussian_parameters, None)
+
+    assert reference.rgb is not None and candidate.rgb is not None
+    assert reference.opacity is not None and candidate.opacity is not None
+    assert reference.distance is not None and candidate.distance is not None
+    assert torch.count_nonzero(reference.opacity) > 0
+    torch.testing.assert_close(candidate.rgb, reference.rgb, rtol=1e-4, atol=2e-3)
+    torch.testing.assert_close(candidate.opacity, reference.opacity, rtol=1e-4, atol=2e-3)
+    torch.testing.assert_close(candidate.distance, reference.distance, rtol=1e-4, atol=2e-3)
+
+
 def _pixel_mask(tile_mask: torch.Tensor, tile_h: int, tile_w: int) -> torch.Tensor:
     """Expand a (tiles_y, tiles_x) tile mask to a (H*W,) per-pixel mask."""
     per_pixel = tile_mask.repeat_interleave(tile_h, dim=0).repeat_interleave(tile_w, dim=1)
@@ -652,3 +677,31 @@ def test_lidar_end_to_end_mask_honoring_is_not_covered():
     (sensor poses, per-element rays, a 128 x n_bins_azimuth grid) rather than reusing one.
     """
     pytest.skip("lidar end-to-end mask render intentionally out of scope; see docstring")
+
+
+# --------------------------------------------------------------------------------------
+# RGB clamp policy is owned by the renderer's creator, not inferred from the layer
+# --------------------------------------------------------------------------------------
+
+
+class _MockModelWithPostProcessing(_MockModel):
+    post_processings = [object()]
+
+
+@pytest.mark.parametrize("clamp_rgb", [True, False])
+@pytest.mark.parametrize("model_cls", [_MockModel, _MockModelWithPostProcessing])
+@pytest.mark.parametrize("name", ["3dgut-gsplat", "3dgs-gsplat"])
+def test_explicit_clamp_rgb_overrides_model_inference(name: str, model_cls, clamp_rgb: bool):
+    """A composite passes clamp_rgb explicitly (a layer never sees the composite's post-processing),
+    and that value must win over anything the renderer could infer from the model."""
+    renderer = BaseGaussianRenderer.factory(name, _make_config(name), model_cls(), clamp_rgb=clamp_rgb)
+    assert isinstance(renderer, GSplatRenderer)
+    assert renderer._clamp_rgb is clamp_rgb
+
+
+def test_clamp_rgb_defaults_to_model_inference_for_standalone_use():
+    """Without an owner decision the old behaviour holds: clamp unless the model has post-processing."""
+    config = _make_config()
+    assert BaseGaussianRenderer.factory("3dgut-gsplat", config, _MockModel())._clamp_rgb is True  # type: ignore[attr-defined]
+    with_pp = BaseGaussianRenderer.factory("3dgut-gsplat", config, _MockModelWithPostProcessing())
+    assert with_pp._clamp_rgb is False  # type: ignore[attr-defined]

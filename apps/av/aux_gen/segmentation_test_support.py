@@ -49,7 +49,7 @@ def assert_segmentation_archives_match(
 
     assert serial_aux.get_egomask_meta(camera_id) == shared_aux.get_egomask_meta(camera_id)
     mask_timestamps = [
-        set(reader.base_groups[EGO_MASK_BASE_GROUP][0][camera_id].keys()) for reader in (serial_aux, shared_aux)
+        set(reader.base_groups[EGO_MASK_BASE_GROUP][0].group(camera_id).keys()) for reader in (serial_aux, shared_aux)
     ]
     assert mask_timestamps[0] == mask_timestamps[1]
     assert "0" in mask_timestamps[0]

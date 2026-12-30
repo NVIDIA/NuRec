@@ -17,7 +17,14 @@ from ncore.data import (
     OpenCVPinholeCameraModelParameters,
     ShutterType,
 )
-from nurec.utils.batch import RectSubsampled
+from nurec.utils.batch import (
+    CameraFrameLabels,
+    DataAndRenderingBatch,
+    DataBatch,
+    FrameMeta,
+    FullImageCropCache,
+    RectSubsampled,
+)
 from nurec.utils.image_resolution import ImageResolutionTransform
 
 
@@ -75,6 +82,63 @@ def test_rect_preserves_fractional_shutter_scanline_boundary() -> None:
     expected = 0.5 + 3.5 * np.array([[0, 0], [17 - 1 / 3.5, 17 - 1 / 3.5]], dtype=np.float32)
     np.testing.assert_array_equal(rect.rect_points_lb_cpu.numpy(), expected)
     assert np.floor(rect.rect_points_lb_cpu[1, 1].item()) == 58
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA transfer")
+def test_full_image_crop_cache_reuses_geometry_across_frames() -> None:
+    cache = FullImageCropCache()
+    device = torch.device("cuda", torch.cuda.current_device())
+
+    def transfer(frame: int, width: int, original_width: int = 8, i: int = 0):
+        rect = _rect(original_width=original_width, width=width, height=3, i=i, j=0)
+        pose_offset = torch.eye(4).repeat(2, 1, 1)
+        pose_offset[:, 0, 3] = frame
+        meta = FrameMeta(
+            unique_sensor_idx=1,
+            unique_frame_idx=frame,
+            training_frame_idx=frame,
+            T_offset_nurec_startend=pose_offset,
+            subsample=rect,
+        )
+        camera = DataBatch.Camera(meta=[meta], labels=CameraFrameLabels())
+        batch = DataAndRenderingBatch(data=DataBatch(camera=camera))
+        moved = batch.to(device, non_blocking=True, crop_cache=cache)
+        assert moved.data.camera is not None
+        moved_meta = moved.data.camera.meta[0]
+        assert moved_meta.unique_frame_idx_tensor is not None and moved_meta.unique_frame_idx_tensor.item() == frame
+        assert moved_meta.T_offset_nurec_startend is not None
+        torch.testing.assert_close(moved_meta.T_offset_nurec_startend.cpu(), pose_offset, rtol=0, atol=0)
+        result = moved_meta.subsample
+        assert result is not None and result.rect_points_lb.device == device
+        torch.testing.assert_close(result.rect_points_lb.cpu(), rect.rect_points_lb, rtol=0, atol=0)
+        torch.testing.assert_close(result.resolution.cpu(), rect.resolution, rtol=0, atol=0)
+        for shutter_type in ShutterType:
+            assert result.covers_full_shutter_range(shutter_type) == rect.covers_full_shutter_range(shutter_type)
+        return result
+
+    rect = _rect(width=4, height=3, i=0, j=0)
+    with (
+        patch.object(RectSubsampled, "to", autospec=True, side_effect=RectSubsampled.to) as upload,
+        torch.inference_mode(),
+        torch.cuda.stream(torch.cuda.Stream(device=device)),
+    ):
+        first = cache.transfer(rect, device, non_blocking=True)
+
+    # A tiny nonblocking copy could finish before the consumer reads it.
+    upload.assert_called_once()
+    assert not upload.call_args.kwargs.get("non_blocking", False)
+
+    # The producer made no host reads. Check the cached geometry from the consumer stream.
+    for frame in (1, 2):
+        same = transfer(frame, 4)
+        assert same is not first
+        assert not same.rect_points_lb.is_inference()
+        assert same.rect_points_lb.data_ptr() == first.rect_points_lb.data_ptr()
+        assert same.resolution.data_ptr() == first.resolution.data_ptr()
+    other = transfer(3, 5, original_width=10)
+    assert other.rect_points_lb.data_ptr() != first.rect_points_lb.data_ptr()
+    partial = transfer(4, 2, i=1)
+    assert partial.rect_points_lb.data_ptr() != transfer(5, 2, i=1).rect_points_lb.data_ptr()
 
 
 def test_array_operations_preserve_integer_factor_with_reciprocal_roundoff() -> None:

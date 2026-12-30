@@ -8,11 +8,12 @@ import logging
 import math
 import threading
 
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
+from contextlib import nullcontext
 from dataclasses import dataclass, fields
 from itertools import accumulate
 from pathlib import Path
-from typing import Any, Callable, ClassVar, Collection, List, Mapping, Optional, Self, Sequence, cast
+from typing import TYPE_CHECKING, Any, Callable, ClassVar, Collection, List, Mapping, Optional, Self, Sequence, cast
 
 import lietorch as lt
 import numpy as np
@@ -29,8 +30,17 @@ from nurec.config.component_only import (
     MaskSource,
     ScopeRegion,
     _entry_has_non_disabled_population,
+    component_only_parent,
+    depth_twin,
+    depth_twin_parent,
 )
-from nurec.config.model import ActiveTileMaskStrategy, ModelConfig, SkipBackgroundConfig
+from nurec.config.model import (
+    ActiveTileMaskStrategy,
+    LidarCollectMode,
+    ModelConfig,
+    SensorOutputConfig,
+    SkipBackgroundConfig,
+)
 from nurec.config.trainer import TrainerConfig
 from nurec.datasets.summary import DataSourceSummary
 from nurec.datasets.tracks import CuboidTracks
@@ -39,6 +49,7 @@ from nurec.models.background import BaseBackground, SkyEnvMapBackground
 from nurec.models.base import BaseModel
 from nurec.models.calib import BaseCalib, FreePoseCalib
 from nurec.models.composite import CompositeModel, LayerTrackIds
+from nurec.models.gaussians.construction_barriers_model import ConstructionBarriersGaussianModel
 from nurec.models.gaussians.edit_hook import CollectedLayerLayout, GaussianEditOverrides
 from nurec.models.gaussians.fused_parameter_gather import (
     _can_prefetch_grouped_payload,
@@ -74,8 +85,12 @@ from nurec.models.gaussians.initialization_pipeline import (
     layer_labels,
     prepare_camera_initializers,
 )
-from nurec.models.gaussians.initializations import NoPointsFoundException
-from nurec.models.gaussians.renderers import BaseGaussianRenderer, GSplatRenderer
+from nurec.models.gaussians.initializations import (
+    DynamicTracksInitialization,
+    MemoizedInitialization,
+    NoPointsFoundException,
+)
+from nurec.models.gaussians.renderers import EVERY_OUTPUT, BaseGaussianRenderer, GSplatRenderer, RequestedOutputs
 from nurec.models.gaussians.segment_plan import (
     LayerSegmentTable,
     SegmentPlan,
@@ -91,9 +106,10 @@ from nurec.models.gaussians.strategies import (
     MCMCStrategy,
     TamingGSMCMCStrategy,
 )
+from nurec.models.gaussians.thin_3dgut import constrained_log_scales, project_log_scales_
 from nurec.models.gaussians.utils import SH2RGB, Asset, RGBPostProcessing
 from nurec.models.nn_extensions import TypedModuleDict, TypedModuleList
-from nurec.models.post_processing import BasePostProcessing, PPISPPostProcessing
+from nurec.models.post_processing import BasePostProcessing, PPISPLegacyPostProcessing, PPISPPostProcessing
 from nurec.models.tracks_calib import SkipTracksCalib
 from nurec.models.utils import model_config_compatibility_check, update_module_step
 from nurec.utils.batch import (
@@ -102,6 +118,7 @@ from nurec.utils.batch import (
     RectSubsampled,
     RenderingData,
 )
+from nurec.utils.checkpoint_transfer import stage_checkpoint_module
 from nurec.utils.component_only_mask import (
     DISABLED_TRACKS_SUFFIX,
     ComponentOnlyMaskSpec,
@@ -135,6 +152,12 @@ from nurec.utils.types import (
     SceneContractor,
 )
 from nurec.visualdebugger import get_visualdebugger
+
+
+if TYPE_CHECKING:
+    from nurec.models.gaussians.camera_batch_collection import _CameraBatchAssembly
+    from nurec.models.gaussians.collect.collector_slang import SlangGaussianParameterCollector
+    from nurec.utils.camera_batch_metadata import CameraBatchParameterCache
 
 
 log = logging.getLogger(__name__)
@@ -266,6 +289,13 @@ def uses_mcmc_visibility(config: Any) -> bool:
     return bool((max_invisible_steps is not None and max_invisible_steps > 0) or uses_taminggs_visibility(config))
 
 
+def uses_mcmc_perturb_visibility(config: Any) -> bool:
+    """Return True when visible-only MCMC perturbation needs renderer visibility."""
+    strategy = getattr(config, "strategy", None)
+    perturb = getattr(strategy, "perturb", None) if strategy is not None else None
+    return bool(getattr(perturb, "visible_only_layer_ids", None)) if perturb is not None else False
+
+
 def ensure_selective_adam_renderer_outputs(
     renderer_cfg: Any,
     *,
@@ -339,7 +369,8 @@ def configure_selective_adam_renderer(config: Any) -> None:
     """Configure renderer signals required by SelectiveAdam or MCMC."""
     selective_adam = uses_selective_adam(config)
     mcmc_visibility = uses_mcmc_visibility(config)
-    if not selective_adam and not mcmc_visibility:
+    mcmc_perturb_visibility = uses_mcmc_perturb_visibility(config)
+    if not selective_adam and not mcmc_visibility and not mcmc_perturb_visibility:
         return
 
     if selective_adam:
@@ -413,6 +444,8 @@ class GaussiansComposite(BaseModel, CompositeModel):
     # (N_rays,) hit/depth outputs are unavoidable and intentionally excluded.
     _COMPONENT_ONLY_INTERSECTION_TRACK_CHUNK_SIZE = 8
     _COMPONENT_ONLY_INTERSECTION_TEMP_MEMORY_BUDGET_BYTES = 64 * 1024 * 1024
+    # Inference-only (key, pixel_coords, resolution) for the last full-frame camera resolution.
+    _full_frame_pixel_coords: Optional[tuple[Any, torch.Tensor, tuple[int, int]]] = None
 
     config: ModelConfig  # type: ignore[assignment] # Override type annotation from BaseModel
 
@@ -422,6 +455,11 @@ class GaussiansComposite(BaseModel, CompositeModel):
     gaussians_renderer_camera: BaseGaussianRenderer
     gaussians_nodes: TypedModuleDict[BaseGaussianModel]
     post_processings: TypedModuleList[BasePostProcessing]
+
+    # Ordered layer identifiers associated with borrowed single-view assembly destinations.
+    _camera_batch_assembly_node_ids: tuple[str, ...]
+    # Layer identifiers already reported as using per-view fallback; populated lazily per model.
+    _camera_batch_fallback_layers: set[str]
 
     _scene_contractor: SceneContractor
     scene_extent: float
@@ -443,6 +481,14 @@ class GaussiansComposite(BaseModel, CompositeModel):
     # (toggles baked asset-edit clusters on/off per frame). Installed by the
     # render CLI / gRPC server; left as None for training and standard inference.
     _edit_overrides: Optional[GaussianEditOverrides] = None
+
+    # Whether model.lidar_collect=geometry_only applies, resolved and checked in `__init__` (see
+    # `_check_lidar_collect_geometry_only`). The class-level default is today's full lidar collect,
+    # which is what a composite built without `__init__` (test doubles) reads.
+    _lidar_collect_geometry_only: bool = False
+    # One-shot latch for the log line that a geometry-only lidar collect ran as a full one because
+    # asset-edit overrides were installed. Class-level like the latches above.
+    _geometry_only_edit_fallback_logged: bool = False
 
     # Whether _ensure_tracked_rows_grouped has run for the rows currently loaded.
     # Class-level, like the latches above, so instances built without __init__ have it.
@@ -482,6 +528,10 @@ class GaussiansComposite(BaseModel, CompositeModel):
         self.gaussian_process_group: Optional[torch.distributed.ProcessGroup] = None
         self._fused_gather_generation_plan: Optional[_FusedGatherGenerationPlan] = None
         self._pending_fused_gather_generation_plan_refresh: Optional[_PendingGaussianGenerationPlanRefresh] = None
+        self._datasource_summary = datasource
+        self._dynamic_track_initializations: list[
+            tuple[DynamicTracksInitialization, CuboidTracks, BaseGaussianModel]
+        ] = []
 
         # Non-None iff component-only mode is active for this run. The
         # config itself never modifies self.config — model.* keeps
@@ -531,6 +581,9 @@ class GaussiansComposite(BaseModel, CompositeModel):
 
         gaussians_nodes: dict[str, BaseGaussianModel] = {}
         gaussian_template_node_model: Optional[BaseGaussianModel] = None
+        self.declared_layer_ids = frozenset(self.config.layers)
+        # Track selection is recomputed at construction, including for legacy checkpoints.
+        self.omitted_track_layer_ids: set[str] = set()
         constructor_skipped_nodes: set[str] = set()
         self._initialization_skipped_layer_ids: set[str] = set()
         self.obj_track_ids: dict[str, LayerTrackIds] = {}
@@ -586,13 +639,23 @@ class GaussiansComposite(BaseModel, CompositeModel):
             stride = max(1, positions.shape[0] // max_viewpoints)
             self._component_only_viewpoints = (positions[::stride], timestamps[::stride])
 
+        self._validate_depth_layers()
         for layer_id, layer_config in self.config.layers.items():
-            layer_dictconfig = layer_config.to_dictconfig()
+            # A depth twin is built from its parent's track subset below, so it also selects tracks as its parent.
+            twin_parent_id = depth_twin_parent(layer_id, self.config.layers)
+            selector_layer_id = twin_parent_id or layer_id
+            layer_dictconfig = self.config.layers[selector_layer_id].to_dictconfig()
             tracks_config = cast(Optional[DictConfig], layer_dictconfig.get("tracks"))
             obj_track_id = LayerTrackIds(config=tracks_config or DictConfig({}))
 
             obj_track_id.initialize_from_tracks(self.cuboid_tracks)
             self.obj_track_ids[layer_id] = obj_track_id
+
+            # Simuli anchor: LiDAR-depth anchor layers (e.g. background_depth) are created together with
+            # their parent layer below, reusing the parent's track subset/timestamp context, rather than
+            # as standalone layers here (validated by _validate_depth_layers).
+            if twin_parent_id is not None:
+                continue
 
             cuboid_subset = obj_track_id.get_layer_tracks(self.cuboid_tracks)
             # Validate explicit component_only track-id overrides against the
@@ -623,6 +686,7 @@ class GaussiansComposite(BaseModel, CompositeModel):
                         f"component_only: non-disabled track-backed layer '{layer_id}' matched no cuboid tracks. "
                         "It cannot be rendered or supervised; disable it or fix its track selector."
                     )
+                self.omitted_track_layer_ids.add(layer_id)
                 continue
 
             # An empty track selector means "all tracks" and is therefore a
@@ -657,6 +721,7 @@ class GaussiansComposite(BaseModel, CompositeModel):
                         f"component_only: layer '{layer_id}' has per-track overrides but no "
                         f"non-disabled track — skipping the layer entirely"
                     )
+                    self.omitted_track_layer_ids.add(layer_id)
                     continue
                 log.info(
                     f"component_only: layer '{layer_id}' restricted to {len(supervised_ids)} / "
@@ -667,10 +732,12 @@ class GaussiansComposite(BaseModel, CompositeModel):
             # Check if the class specific labels are specified or if there is an intradependency on other layers
             labels_to_ignore, labels_to_use = layer_labels(self.config.layers, layer_id)
 
-            # Set start and end timestamp for SHGaussianModel with temporal appearance
-            if unpack_optional(layer_config.fourier_features_dim) > 1:
+            # Static barrier actors also need a full-scene lifetime for track
+            # export/editing, even though their appearance has no time features.
+            needs_scene_lifetime = layer_config.name == "construction-barriers-gaussians"
+            if unpack_optional(layer_config.fourier_features_dim) > 1 or needs_scene_lifetime:
                 assert rig_trajectories is not None, (
-                    "rig_trajectories is required for SHGaussianModel with temporal appearance"
+                    "rig_trajectories is required for temporal appearance or barrier actors"
                 )
                 assert len(rig_trajectories.rig_trajectories), (
                     f"{self.__class__.__name__}: expected at least a single rig_trajectory, got {len(rig_trajectories.rig_trajectories)}"
@@ -686,6 +753,50 @@ class GaussiansComposite(BaseModel, CompositeModel):
                 initializer = acquire_initializer(
                     layer_id, layer_config, trainer_config, labels_to_ignore, labels_to_use
                 )
+                # The unwrapped initializer goes to prepare_camera_initializers below, which matches on
+                # the concrete initializer type; MemoizedInitialization delegates to it.
+                base_initializer = initializer
+
+                # Simuli anchor: when this layer has a LiDAR-depth anchor layer (e.g. background ->
+                # background_depth), wrap the initializer in MemoizedInitialization and share the SAME
+                # instance between both layers so the camera set and its LiDAR-depth anchor set start
+                # from IDENTICAL Gaussians (first init runs the base initializer; the second reuses a
+                # detached clone). This makes the anchor loss start at ~0 and the camera geometry inherit
+                # the LiDAR fit rather than an independent random subsample (F3c completion). The depth
+                # layer is built first (matching Simuli); both then consume the shared `initializer`.
+                depth_layer_id = depth_twin(layer_id, self.config.layers)
+                if depth_layer_id is not None:
+                    initializer = MemoizedInitialization(
+                        config=layer_config.initialization,
+                        gaussian_config=layer_config,
+                        trainer_config=trainer_config,
+                        labels_to_ignore=labels_to_ignore,
+                        labels_to_use=labels_to_use,
+                        initializer=initializer,
+                    )
+
+                    depth_layer_config = self.config.layers[depth_layer_id]
+                    gaussians_nodes[depth_layer_id] = BaseGaussianModel.factory(
+                        depth_layer_config.name,
+                        depth_layer_config,
+                        trainer_config,
+                        datasource,
+                        init_from_datasource,
+                        initializer,
+                        depth_layer_config.precision,
+                        cuboid_subset_for_node,
+                        start_end_timestamp_us,
+                    )
+                    # The twin holds its parent's tracks, so it shares the parent's per-track component_only
+                    # resolution: the frozen-track row hooks and the strategy exclusion read these registries.
+                    # The mask regions it adds are the parent's own, so the supervision mask is unchanged.
+                    if layer_id in self._component_only_layer_tracks:
+                        self._component_only_layer_tracks[depth_layer_id] = self._component_only_layer_tracks[layer_id]
+                    if layer_id in self._component_only_track_states:
+                        self._component_only_track_states[depth_layer_id] = self._component_only_track_states[layer_id]
+                        self._component_only_track_expanded[depth_layer_id] = self._component_only_track_expanded[
+                            layer_id
+                        ]
 
                 gaussians_nodes[layer_id] = BaseGaussianModel.factory(
                     layer_config.name,
@@ -698,9 +809,14 @@ class GaussiansComposite(BaseModel, CompositeModel):
                     cuboid_subset_for_node,
                     start_end_timestamp_us,
                 )
+                if init_from_datasource and isinstance(base_initializer, DynamicTracksInitialization):
+                    node = gaussians_nodes[layer_id]
+                    self._dynamic_track_initializations.append(
+                        (base_initializer, cast(RigidGaussianModel, node).cuboid_tracks, node)
+                    )
 
                 if init_from_datasource and trainer_config.world_size == 1:
-                    initialization_requests.append((initializer, datasource, cuboid_subset_for_node))
+                    initialization_requests.append((base_initializer, datasource, cuboid_subset_for_node))
 
                 if gaussian_template_node_model is None:
                     gaussian_template_node_model = gaussians_nodes[layer_id]
@@ -727,6 +843,7 @@ class GaussiansComposite(BaseModel, CompositeModel):
             gaussians_nodes,
             unavailable_layer_ids=constructor_skipped_nodes,
         )
+        self._drop_depth_layers_without_parent(gaussians_nodes)
         if pruned_nodes:
             gaussian_template_node_model = next(iter(gaussians_nodes.values()), None)
 
@@ -863,13 +980,24 @@ class GaussiansComposite(BaseModel, CompositeModel):
         self.debug_viz = self.config.debug_viz
         self.overriden_state: dict[str, Any] = {}
 
+        self.saturate_radiance = getattr(self.config, "saturate_radiance", True)
+        # Renderers are built from a Gaussian layer and cannot see this composite's post-processing,
+        # which needs unclamped HDR radiance: so the composite decides whether they clamp.
+        renderer_clamp_rgb = self.saturate_radiance and len(self.post_processings) == 0
+
         # Create separate renderer instances for camera and lidar to enable thread-safe parallel rendering.
         # Each renderer maintains internal state (via update_model_parameters) that is not thread-safe.
         self._camera_renderer = BaseGaussianRenderer.factory(
-            self.config.renderer.name, self.config.renderer, unpack_optional(gaussian_template_node_model)
+            self.config.renderer.name,
+            self.config.renderer,
+            unpack_optional(gaussian_template_node_model),
+            clamp_rgb=renderer_clamp_rgb,
         )
         self._lidar_renderer = BaseGaussianRenderer.factory(
-            self.config.renderer.name, self.config.renderer, unpack_optional(gaussian_template_node_model)
+            self.config.renderer.name,
+            self.config.renderer,
+            unpack_optional(gaussian_template_node_model),
+            clamp_rgb=renderer_clamp_rgb,
         )
         # Keep backward compatibility aliases
         self.gaussians_renderer = self._camera_renderer
@@ -909,6 +1037,11 @@ class GaussiansComposite(BaseModel, CompositeModel):
         # Multi-GPU: contiguous global ranges for compacting renderer scene_data
         # to this rank (set in collect_gaussian_parameters).
         self._visibility_local_ranges: Optional[tuple[tuple[int, int], ...]] = None
+        # Simuli `lidar_layers` split: the LiDAR collection renders a different node subset than the
+        # camera, so under DDP it needs its own local ranges (the camera/shared ranges stay in
+        # `_visibility_local_ranges`). Stays None outside the split path.
+        self._visibility_local_ranges_lidar: Optional[tuple[tuple[int, int], ...]] = None
+
         # Sparse segments: per tracked layer, the host-side window table the frame
         # selection is made from (see nurec.models.gaussians.segment_plan).
         self._segment_tables: dict[str, LayerSegmentTable] = {}
@@ -927,10 +1060,11 @@ class GaussiansComposite(BaseModel, CompositeModel):
             config_gsplat.name = "3dgut-gsplat"
             # Instantiate the renderer used for camera frames (replaces _camera_renderer)
             self._camera_renderer = BaseGaussianRenderer.factory(
-                config_gsplat.name, config_gsplat, unpack_optional(gaussian_template_node_model)
+                config_gsplat.name,
+                config_gsplat,
+                unpack_optional(gaussian_template_node_model),
+                clamp_rgb=renderer_clamp_rgb,
             )
-
-        self.saturate_radiance = getattr(self.config, "saturate_radiance", True)
 
         # Create the gaussian parameter collector.
         layers_config = self._get_layers_config()
@@ -940,6 +1074,16 @@ class GaussiansComposite(BaseModel, CompositeModel):
         # first, unlike the collected tensors themselves.
         self._layers_config = layers_config
         self.collector = collect.CreateGaussianParameterCollector(layers_config)
+        # Refused here when the lidar render would read appearance or a layer's post_process might change
+        # geometry; checked once, so the per-frame collect only skips the post-processes.
+        self._lidar_collect_geometry_only = self._check_lidar_collect_geometry_only(
+            self.config.lidar_collect is LidarCollectMode.GEOMETRY_ONLY,
+            self.config.renderer.outputs.lidar,
+            layers_config,
+            self._lidar_renderer,
+            {node_id: type(node) for node_id, node in self.gaussians_nodes.items()},
+            debug_viz=self.debug_viz,
+        )
 
         # Copy the collector to each node, so that each node can access the "global" functions.
         for node in self.gaussians_nodes.values():
@@ -974,10 +1118,18 @@ class GaussiansComposite(BaseModel, CompositeModel):
 
     def to_device(self, device: torch.device | str) -> Self:
         """Move module state and cuboid tracks to ``device``."""
+        return self._move_to_device(device, allow_staging=False)
+
+    def to_staged_checkpoint_module(self, device: torch.device | str) -> Self:
+        """Move loaded weights using checkpoint staging where supported, then move cuboid tracks."""
+        return self._move_to_device(device, allow_staging=True)
+
+    def _move_to_device(self, device: torch.device | str, *, allow_staging: bool) -> Self:
+        """Move module state, shared cuboid tracks, and collector references together."""
         target = torch.device(device)
         if target.type == "cuda" and target.index is None:
             target = torch.device("cuda", torch.cuda.current_device())
-        self.to(target)
+        stage_checkpoint_module(self, target, allow_staging=allow_staging)
 
         moved: dict[int, CuboidTracks] = {}
 
@@ -1051,6 +1203,36 @@ class GaussiansComposite(BaseModel, CompositeModel):
 
         return {}
 
+    def _validate_depth_layers(self) -> None:
+        """Check every Simuli depth twin against its parent before any layer is built."""
+        for layer_id in self.config.layers:
+            parent_id = depth_twin_parent(layer_id, self.config.layers)
+            if parent_id is None:
+                continue
+            # The twin is built, frozen and disabled with its parent, so component_only must give both the same
+            # entry; a different one would otherwise be silently ignored.
+            if self.component_only is not None and (
+                self.component_only.layers.get(layer_id) != self.component_only.layers.get(parent_id)
+            ):
+                raise ValueError(
+                    f"component_only: LiDAR-depth layer '{layer_id}' is configured differently from its "
+                    f"parent '{parent_id}' (twin: {self._component_state(layer_id).value}, parent: "
+                    f"{self._component_state(parent_id).value}). Depth twins are only built, frozen and "
+                    f"disabled together with their parent; give both layers the same component_only entry."
+                )
+
+    def _drop_depth_layers_without_parent(
+        self, gaussian_nodes: dict[str, BaseGaussianModel] | TypedModuleDict[BaseGaussianModel]
+    ) -> None:
+        """A depth twin exists only together with its parent: drop (and report) twins whose parent is absent."""
+        for layer_id in self.config.layers:
+            parent_id = depth_twin_parent(layer_id, self.config.layers)
+            if parent_id is None or parent_id in gaussian_nodes:
+                continue
+            if layer_id in gaussian_nodes:
+                del gaussian_nodes[layer_id]
+            log.info(f"Skipping LiDAR-depth layer '{layer_id}' together with its parent '{parent_id}'")
+
     def _prune_unavailable_motion_dependents(
         self,
         gaussian_nodes: dict[str, BaseGaussianModel] | TypedModuleDict[BaseGaussianModel],
@@ -1114,6 +1296,22 @@ class GaussiansComposite(BaseModel, CompositeModel):
         gaussian_nodes: Mapping[str, BaseGaussianModel] | TypedModuleDict[BaseGaussianModel],
     ) -> None:
         """Bind dependent rigid layers to their canonical motion owner."""
+
+        # A rigid depth twin is built from its parent's tracks, so it must follow the parent's motion. Owning a
+        # copy would render the LiDAR at uncalibrated poses while the camera renders the parent's calibration.
+        for layer_id, gaussian_node in gaussian_nodes.items():
+            parent_id = depth_twin_parent(layer_id, self.config.layers)
+            parent = gaussian_nodes[parent_id] if parent_id is not None and parent_id in gaussian_nodes else None
+            if (
+                isinstance(gaussian_node, RigidGaussianModel)
+                and isinstance(parent, RigidGaussianModel)
+                and parent.owns_tracks
+                and getattr(gaussian_node.config, "motion_source_layer", None) != parent_id
+            ):
+                raise ValueError(
+                    f"LiDAR-depth layer '{layer_id}' must set motion_source_layer: {parent_id} (with "
+                    f"skip-tracks-calib) to share its parent's track motion and calibration"
+                )
 
         for layer_id, gaussian_node in gaussian_nodes.items():
             source_layer_id = getattr(gaussian_node.config, "motion_source_layer", None)
@@ -1244,6 +1442,12 @@ class GaussiansComposite(BaseModel, CompositeModel):
         elif component_id == "post_processing":
             entry = self.component_only.post_processing
         else:
+            parent_id = component_only_parent(component_id, self.config.layers)
+            if parent_id is not None:
+                # A LiDAR-depth twin or a background extension carries its parent's entry (enforced by
+                # validate_component_only); resolving through the parent also covers background's scope-derived
+                # state.
+                return self._component_state(parent_id)
             layer_entry = self.component_only.layers.get(component_id)
             if layer_entry is None:
                 return ComponentState.disabled
@@ -1831,28 +2035,97 @@ class GaussiansComposite(BaseModel, CompositeModel):
             is_merf=False,
         )
 
+    def _prefetch_shared_dynamic_track_point_clouds(self, pending_dynamic_nodes: set[BaseGaussianModel]) -> None:
+        prefetch_groups: dict[
+            tuple[Any, ...], list[tuple[DynamicTracksInitialization, CuboidTracks, BaseGaussianModel]]
+        ] = defaultdict(list)
+        # Use the pre-loop pending set so camera layers that already cleared prepared_camera_clouds are not rebuilt.
+        for initializer, cuboid_tracks, node in self._dynamic_track_initializations:
+            if node not in pending_dynamic_nodes:
+                continue
+            lidar_ids, camera_ids = initializer.resolve_sensor_ids(self._datasource_summary)
+            key = DataSourceSummary._track_point_cloud_cache_key(
+                lidar_ids,
+                camera_ids,
+                initializer.CUBOID_DIM_SCALE_FACTOR,
+                initializer.RETURN_COLOR,
+                initializer.config.keep_all_track_poses,
+                initializer.config.get("step_frame", 1),
+                node.device,
+            )
+            prefetch_groups[key].append((initializer, cuboid_tracks, node))
+
+        for group in prefetch_groups.values():
+            if len(group) < 2:
+                continue
+            initializer, _, node = group[0]
+            lidar_ids, camera_ids = initializer.resolve_sensor_ids(self._datasource_summary)
+            seen_track_ids: set[str] = set()
+            shared_track_parts = []
+            for _, tracks, _ in group:
+                unseen_track_ids = [track_id for track_id in tracks.tracks_id if track_id not in seen_track_ids]
+                seen_track_ids.update(unseen_track_ids)
+                if unseen_track_ids:
+                    shared_track_parts.append(CuboidTracks.Ops.subset_from_tracks_id(tracks, unseen_track_ids))
+            if not shared_track_parts:
+                continue
+            shared_tracks = CuboidTracks.Ops.concatenate(shared_track_parts)
+            self._datasource_summary.cache_track_point_clouds(
+                shared_tracks,
+                cuboid_dim_scale_factor=initializer.CUBOID_DIM_SCALE_FACTOR,
+                lidar_ids=lidar_ids,
+                camera_ids=camera_ids,
+                return_color=initializer.RETURN_COLOR,
+                step_frame=initializer.config.get("step_frame", 1),
+                keep_all_track_poses=initializer.config.keep_all_track_poses,
+                device=node.device,
+            )
+
+    def _release_track_point_cloud_cache(self) -> None:
+        if datasource_summary := getattr(self, "_datasource_summary", None):
+            datasource_summary.clear_track_point_cloud_cache()
+
     def initialize_strategy_and_maybe_gaussians(self) -> None:
         """
         Actually initialize Gaussians Models and Strategies, potentially in a distributed environment.
         """
         self._invalidate_fused_gather_generation_plan()
         skipped_nodes: set[str] = set()
-        # One scope around the loop lets the second vehicle-light layer reuse the first's mask and frame work.
-        # The cache holds its VRAM until every layer in this loop has initialized.
-        with shared_vehicle_light_frame_cache():
-            for name, node in self.gaussians_nodes.items():
-                log.info(f"GaussiansComposite/maybe_initialize_gaussians: node={name}")
-                try:
-                    node.maybe_initialize_gaussians()
-                except NoPointsFoundException as error:
-                    if self.component_only is not None and self._component_state(name) != ComponentState.disabled:
-                        raise ValueError(
-                            f"component_only: non-disabled layer '{name}' could not be initialized because "
-                            "deferred initialization found no points. It cannot be rendered or supervised; "
-                            "disable it or fix its initialization."
-                        ) from error
-                    log.warning("Skipping Gaussian node '%s' after deferred initialization: %s", name, error)
-                    skipped_nodes.add(name)
+        # Prepared camera layers never read this cache; they must not start it or hold it open.
+        pending_dynamic_nodes = {
+            node
+            for initializer, _, node in self._dynamic_track_initializations
+            if initializer.prepared_camera_clouds is None
+        }
+        released_track_cache = False
+        try:
+            prefetched_dynamic_tracks = False
+            # One scope around the loop lets the second vehicle-light layer reuse the first's mask and frame work.
+            # The cache holds its VRAM until every layer in this loop has initialized.
+            with shared_vehicle_light_frame_cache():
+                for name, node in self.gaussians_nodes.items():
+                    if pending_dynamic_nodes and not prefetched_dynamic_tracks and node in pending_dynamic_nodes:
+                        self._prefetch_shared_dynamic_track_point_clouds(pending_dynamic_nodes)
+                        prefetched_dynamic_tracks = True
+                    log.info(f"GaussiansComposite/maybe_initialize_gaussians: node={name}")
+                    try:
+                        node.maybe_initialize_gaussians()
+                    except NoPointsFoundException as error:
+                        if self.component_only is not None and self._component_state(name) != ComponentState.disabled:
+                            raise ValueError(
+                                f"component_only: non-disabled layer '{name}' could not be initialized because "
+                                "deferred initialization found no points. It cannot be rendered or supervised; "
+                                "disable it or fix its initialization."
+                            ) from error
+                        log.warning("Skipping Gaussian node '%s' after deferred initialization: %s", name, error)
+                        skipped_nodes.add(name)
+                    pending_dynamic_nodes.discard(node)
+                    if not released_track_cache and not pending_dynamic_nodes:
+                        self._release_track_point_cloud_cache()
+                        released_track_cache = True
+        finally:
+            if not released_track_cache:
+                self._release_track_point_cloud_cache()
 
         self._prune_initialization_skipped_layers(skipped_nodes)
 
@@ -1862,6 +2135,7 @@ class GaussiansComposite(BaseModel, CompositeModel):
         # bbox-only background in densification (mixed-state scopes install
         # per-row hooks and are still excluded — see construction).
         self._apply_component_only_background_scope()
+        self.enforce_thin_3dgut_parameters()
         self.gaussians_strategy.maybe_initialize_buffers(self.gaussians_nodes)
         # Then the runtime-only handlers (gradient hooks + freeze) — lazy init
         # may have (re)created parameter tensors. These same three are reapplied
@@ -1924,6 +2198,16 @@ class GaussiansComposite(BaseModel, CompositeModel):
             self.collector = collect.CreateGaussianParameterCollector(self._layers_config)
             for node in self.gaussians_nodes.values():
                 cast(SHGaussianModel, node).collector = self.collector
+            # The layers config was rebuilt; when the geometry-only lidar collect is on, check it against
+            # the new layers config and the surviving layers again (off stays off and reads no config leaf).
+            if self._lidar_collect_geometry_only:
+                self._lidar_collect_geometry_only = self._check_lidar_collect_geometry_only(
+                    True,
+                    self.config.renderer.outputs.lidar,
+                    self._layers_config,
+                    self._lidar_renderer,
+                    {node_id: type(node) for node_id, node in self.gaussians_nodes.items()},
+                )
             return True
         return False
 
@@ -2211,6 +2495,78 @@ class GaussiansComposite(BaseModel, CompositeModel):
             keys = [k for k in keys if not self.obj_track_ids[k].is_empty()]
         return keys
 
+    @staticmethod
+    def _check_lidar_collect_geometry_only(
+        enabled: bool,
+        lidar_outputs: SensorOutputConfig,
+        layers_config: collect.LayersConfig,
+        lidar_renderer: object,
+        layer_types: Mapping[str, type],
+        debug_viz: bool = False,
+    ) -> bool:
+        """Resolve model.lidar_collect=geometry_only, refusing it where the lidar collect needs appearance.
+
+        A geometry-only lidar collect hands the lidar renderer stand-ins for the features and extra
+        signals, so it is only allowed when the lidar render reads none of them: gsplat (whose depth-only
+        render modes are given no colours, see ``GSplatRenderer``), ``outputs.lidar.enable_features`` false
+        (depth-only render mode), and no extra signal of non-zero width behind an enabled gate
+        (``enable_extended_features`` for the common extra signal, ``enable_sensor_features`` for the
+        lidar one). Such a collect also skips the layers' ``post_process``, so every layer class's (in
+        ``layer_types``, by layer name) must be one of the known appearance-only ones: the base no-op,
+        or the rigid layer's track albedo on the features. Any other might change geometry, so it is
+        refused rather than skipped.
+
+        With ``debug_viz`` an allowed geometry-only collect still runs as a full one: the debug
+        visualizer draws every collect's points coloured by its features, which a geometry-only
+        collect holds as stand-ins.
+
+        Returns:
+            Whether the lidar collect runs geometry-only.
+
+        Raises:
+            ValueError: when ``enabled`` and the lidar render would read any appearance field, or a layer
+                has a post_process the geometry-only collect cannot skip.
+        """
+        if not enabled:
+            return False
+        reasons: list[str] = []
+        if not isinstance(lidar_renderer, GSplatRenderer):
+            reasons.append(
+                f"the lidar renderer is {type(lidar_renderer).__name__}; only GSplatRenderer's depth-only path is "
+                "known not to read the colours"
+            )
+        if lidar_outputs.enable_features:
+            reasons.append("renderer.outputs.lidar.enable_features is true (the lidar render reads the features)")
+        if lidar_outputs.enable_extended_features and layers_config.extra_signal_dim > 0:
+            reasons.append(
+                "renderer.outputs.lidar.enable_extended_features is true with a common extra signal of width "
+                f"{layers_config.extra_signal_dim}"
+            )
+        if lidar_outputs.enable_sensor_features and layers_config.lidar_extra_signal_dim > 0:
+            reasons.append(
+                "renderer.outputs.lidar.enable_sensor_features is true with a lidar extra signal of width "
+                f"{layers_config.lidar_extra_signal_dim}"
+            )
+        for node_id, layer_type in layer_types.items():
+            post_process = getattr(layer_type, "post_process", None)
+            if post_process not in (BaseGaussianModel.post_process, RigidGaussianModel.post_process):
+                reasons.append(
+                    f"layer {node_id!r} ({layer_type.__name__}) has its own post_process, which the "
+                    "geometry-only collect would skip and which may change geometry"
+                )
+        if reasons:
+            raise ValueError(
+                "model.lidar_collect=geometry_only needs a lidar collect that reads geometry only, but "
+                + "; ".join(reasons)
+            )
+        if debug_viz:
+            log.info(
+                "model.debug_viz is on: the lidar collect stays a full collect despite "
+                "model.lidar_collect=geometry_only, so the debug view draws its real colours"
+            )
+            return False
+        return True
+
     def set_edit_overrides(self, runtime: Optional[GaussianEditOverrides]) -> None:
         """Install (or clear) the asset-edits override runtime.
 
@@ -2233,12 +2589,19 @@ class GaussiansComposite(BaseModel, CompositeModel):
         combined_sensor_forward: bool,
         frustum_cull: Optional[collect.TracksFrustumCullData] = None,
         gathered_parameters: Optional[GatheredGaussianParameters] = None,
+        split_nodes_per_sensor: bool = False,
+        geometry_only: bool = False,
+        requested_outputs: RequestedOutputs = EVERY_OUTPUT,
+        actor_scope_track_ids: Optional[List[str]] = None,
     ) -> tuple[dict[str, torch.Tensor], SegmentPlan | None]:
         """
         Collect gaussian parameters for a single sensor.
 
         This is the first phase of rendering - gathering all gaussian data
-        needed for the actual render call.
+        needed for the actual render call. ``geometry_only`` is handed to the collector (see
+        ``GaussianParameterCollector.collect``). ``requested_outputs`` is what the matching
+        ``_render_collected`` call will be given, so both phases decide the band-0 fold and
+        the sparse plan for the same outputs.
 
         The parameter tensors use Gaussian rows on axis 0. The optional plan indexes
         the same row axis.
@@ -2247,6 +2610,10 @@ class GaussiansComposite(BaseModel, CompositeModel):
             A pair. Item 0 maps each parameter name to its tensor. Item 1 contains
             the segment plan, or ``None`` for a dense render.
         """
+        # Under the `lidar_layers` split the lidar collection covers a different node subset than the
+        # camera, so it stores its DDP local->global mapping in the dedicated lidar slot; the camera keeps
+        # the shared slot. Outside the split, both sensors share one mapping (key None).
+        visibility_slice_key = "lidar" if (split_nodes_per_sensor and sensor_name != "cam") else None
         with ScopedTimer(f"GaussiansComposite/collect_gaussian_parameters_{sensor_name}"):
             return self._collect_gaussian_parameters_with_segment_plan(
                 rendering_data,
@@ -2257,15 +2624,20 @@ class GaussiansComposite(BaseModel, CompositeModel):
                 edited_cuboid_tracks,
                 frustum_cull,
                 gathered_parameters,
+                actor_scope_track_ids=actor_scope_track_ids,
                 combined_sensor_forward=combined_sensor_forward,
                 is_camera=sensor_name == "cam",
+                visibility_slice_key=visibility_slice_key,
                 sensor_name=sensor_name,
+                geometry_only=geometry_only,
                 build_segment_plan=self._sparse_segment_plan_enabled(
                     is_training_batch=is_training_batch,
                     sensor_name=sensor_name,
                     has_active_tile_mask=rendering_data.active_tile_mask is not None,
                     combined_sensor_forward=combined_sensor_forward,
+                    requested_outputs=requested_outputs,
                 ),
+                requested_outputs=requested_outputs,
             )
 
     def _sparse_segment_plan_enabled(
@@ -2275,6 +2647,7 @@ class GaussiansComposite(BaseModel, CompositeModel):
         combined_sensor_forward: bool = False,
         sensor_name: str = "cam",
         has_active_tile_mask: bool = False,
+        requested_outputs: RequestedOutputs = EVERY_OUTPUT,
     ) -> bool:
         """Return whether this collect must publish a sparse draw plan.
 
@@ -2307,8 +2680,11 @@ class GaussiansComposite(BaseModel, CompositeModel):
         )
         # The renderer consults this same list before it draws the plan this collect builds.
         assert_sparse_segments_supported(
-            has_extra_signals=(outputs.enable_extended_features and common_extra_dim > 0)
-            or (outputs.enable_sensor_features and sensor_extra_dim > 0),
+            has_extra_signals=requested_outputs.extra_signals
+            and (
+                (outputs.enable_extended_features and common_extra_dim > 0)
+                or (outputs.enable_sensor_features and sensor_extra_dim > 0)
+            ),
             has_active_tile_mask=has_active_tile_mask,
             grad_enabled=self.training or is_training_batch or torch.is_grad_enabled(),
         )
@@ -2725,24 +3101,15 @@ class GaussiansComposite(BaseModel, CompositeModel):
                 if value.is_cuda:
                     value.record_stream(stream)
 
-    def _render_collected(
+    def _apply_collected_edits(
         self,
         rendering_data: RenderingData,
-        frame_meta: List[FrameMeta],
         gaussian_parameters: dict[str, torch.Tensor],
-        extra_ray_signal_infos: tuple,
-        renderer: BaseGaussianRenderer,
-        is_training_batch: bool,
         sensor_name: str,
-        segment_plan: SegmentPlan | None = None,
+        *,
         shared_camera_scene: bool = False,
-    ) -> GaussiansRenderReturn:
-        """
-        Render using pre-collected gaussian parameters.
-
-        This is the second phase of rendering - the actual GPU render call.
-        The optional plan selects ranges on axis 0 of each Gaussian parameter tensor.
-        """
+    ) -> None:
+        """Consume matching edit layouts, using the first view's time for a shared scene."""
         # This sensor's own collect record, consumed here so a render can never reuse a
         # stale one (see the write site in collect_gaussian_parameters).
         edit_layouts = self._collected_edit_layouts.pop(sensor_name, None)
@@ -2771,6 +3138,29 @@ class GaussiansComposite(BaseModel, CompositeModel):
                     log.exception("asset-edit overrides failed on the %s frame", sensor_name)
                     raise
 
+    def _render_collected(
+        self,
+        rendering_data: RenderingData,
+        frame_meta: List[FrameMeta],
+        gaussian_parameters: dict[str, torch.Tensor],
+        extra_ray_signal_infos: tuple,
+        renderer: BaseGaussianRenderer,
+        is_training_batch: bool,
+        sensor_name: str,
+        segment_plan: SegmentPlan | None = None,
+        shared_camera_scene: bool = False,
+        requested_outputs: RequestedOutputs = EVERY_OUTPUT,
+    ) -> GaussiansRenderReturn:
+        """Apply collected edits and render the supplied Gaussian scene.
+
+        The optional plan selects axis-zero ranges in each parameter tensor.
+        shared_camera_scene renders multiple views of one collected scene;
+        scene edits use that group's first view to resolve the common time.
+        """
+        self._apply_collected_edits(
+            rendering_data, gaussian_parameters, sensor_name, shared_camera_scene=shared_camera_scene
+        )
+
         with ScopedTimer(f"GaussiansComposite/render_{sensor_name}"):
             out = renderer.render(
                 rendering_data=rendering_data,
@@ -2780,6 +3170,7 @@ class GaussiansComposite(BaseModel, CompositeModel):
                 frame_meta=frame_meta,
                 segment_plan=segment_plan,
                 shared_camera_scene=shared_camera_scene,
+                requested_outputs=requested_outputs,
             )
 
         if not is_training_batch:
@@ -2788,17 +3179,26 @@ class GaussiansComposite(BaseModel, CompositeModel):
 
         return out
 
-    def _compact_global_scene_tensor_to_local(self, value: torch.Tensor) -> torch.Tensor:
+    def _compact_global_scene_tensor_to_local(
+        self, value: torch.Tensor, local_ranges: Optional[tuple[tuple[int, int], ...]] = None
+    ) -> torch.Tensor:
         """Compact a global layer-major scene tensor to this rank's owner rows."""
-        if self._visibility_local_ranges is None:
+        ranges = self._visibility_local_ranges if local_ranges is None else local_ranges
+        if ranges is None:
             return value
-        views = tuple(value.narrow(0, start, length) for start, length in self._visibility_local_ranges)
+        views = tuple(value.narrow(0, start, length) for start, length in ranges)
         if not views:
             return value.new_empty((0, *value.shape[1:]))
         return views[0] if len(views) == 1 else torch.cat(views, dim=0)
 
-    def _compact_scene_data_to_local(self, out: Optional[GaussiansRenderReturn]) -> None:
+    def _compact_scene_data_to_local(
+        self, out: Optional[GaussiansRenderReturn], local_ranges: Optional[tuple[tuple[int, int], ...]] = None
+    ) -> None:
         """Compact every scene-level field to the local rank's contiguous layer ranges.
+
+        ``local_ranges`` overrides which mapping is used; it defaults to ``_visibility_local_ranges``
+        (the camera/shared mapping). The ``lidar_layers`` split passes each sensor's own ranges so the
+        camera and LiDAR outputs are each compacted with the layout they were rendered from.
 
         In multi-GPU training, the renderer operates on all-gathered gaussians and produces
         per-gaussian scene_data of global size (total across all ranks). Each layer stores
@@ -2811,13 +3211,14 @@ class GaussiansComposite(BaseModel, CompositeModel):
         leaving one at global length silently desynchronizes it from ``visibility``
         downstream (e.g. the MCMC invisible-steps counters compare element counts).
         """
-        if out is None or self._visibility_local_ranges is None:
+        ranges = self._visibility_local_ranges if local_ranges is None else local_ranges
+        if out is None or ranges is None:
             return
 
         for name in GaussiansRenderReturn._SCENE_LEVEL_FIELDS:
             value = getattr(out, name)
             if value is not None:
-                setattr(out, name, self._compact_global_scene_tensor_to_local(value))
+                setattr(out, name, self._compact_global_scene_tensor_to_local(value, ranges))
 
     def _prepare_mcmc_visibility_union(
         self,
@@ -2859,6 +3260,147 @@ class GaussiansComposite(BaseModel, CompositeModel):
             local_ranges=self._visibility_local_ranges,
             positive_only=False,
         )
+
+    def _prepare_split_visibility_union(
+        self,
+        sensors: tuple[
+            tuple[Optional[GaussiansRenderReturn], list[str], Optional[dict[str, torch.Tensor]]],
+            ...,
+        ],
+        *,
+        source_names: tuple[str, ...],
+        positive_only: bool,
+    ) -> AsyncVisibilityUnion:
+        """Global visibility union (SelectiveAdam or MCMC) under the `lidar_layers` split, for one or many ranks.
+
+        The camera and LiDAR rendered disjoint node subsets, each in its own gathered layout (layer-major,
+        rank-contiguous blocks; just the local rows on a single GPU). The two layouts are concatenated into
+        one rank-uniform reduction, so the cross-rank OR runs exactly as main's single-render union. The
+        mask resolves in get_gaussians_node_ids() order: every node's own block from the sensor that
+        rendered it, and not-visible rows for a node that no sensor rendered this step.
+
+        Each sensor uses the first of ``source_names`` it rendered. A sensor without one counts as all
+        visible (SelectiveAdam's safe dense fallback) and records a source error, so strict (MCMC) callers
+        fail in ``require_complete_sources()``, as with prepare_async_visibility_union.
+        """
+        sensor_ranges = (self._visibility_local_ranges, self._visibility_local_ranges_lidar)
+        node_ranges: dict[str, tuple[int, int]] = {}
+        sources: list[torch.Tensor] = []
+        source_missing = False
+        device: Optional[torch.device] = None
+        base = 0
+        for (rendered, node_ids, parameters), ranges in zip(sensors, sensor_ranges):
+            if rendered is None or parameters is None:
+                continue
+            length = parameters["positions"].shape[0]
+            if ranges is None:
+                if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+                    raise RuntimeError("multi-GPU split visibility requires the collected local ranges")
+                counts = [self.gaussians_nodes[node_id].get_num_gaussians() for node_id in node_ids]
+                starts = [sum(counts[:index]) for index in range(len(counts))]
+                ranges = tuple(zip(starts, counts))
+            if len(ranges) != len(node_ids):
+                raise RuntimeError(f"expected {len(node_ids)} collected layer ranges, got {len(ranges)}")
+            for node_id, (start, count) in zip(node_ids, ranges):
+                node_ranges[node_id] = (base + start, count)
+            device = rendered.opacity.device
+            source = next((value for name in source_names if (value := getattr(rendered, name)) is not None), None)
+            if source is None or source.numel() != length:
+                source_missing = True
+                sources.append(torch.ones(length, device=device))
+            else:
+                sources.append(source.detach().reshape(-1).float())
+            base += length
+        assert device is not None, "split visibility requires a camera or LiDAR render"
+        local_ranges = tuple(
+            node_ranges.get(node_id, (-1, self.gaussians_nodes[node_id].get_num_gaussians()))
+            for node_id in self.get_gaussians_node_ids()
+        )
+        union = prepare_async_visibility_union(
+            [torch.cat(sources)],
+            element_count=base,
+            device=device,
+            local_ranges=local_ranges,
+            positive_only=positive_only,
+        )
+        if source_missing:
+            union.local_source_missing = True
+            union.source_error = union.source_error or (
+                "MCMC visibility requires a complete global per-Gaussian signal on every rank: a split sensor "
+                f"rendered without any of {list(source_names)}"
+            )
+        return union
+
+    def _localize_split_scene_data(
+        self,
+        out_cam: Optional[GaussiansRenderReturn],
+        out_lidar: Optional[GaussiansRenderReturn],
+        cam_gaussian_nodes: list[str],
+        lidar_gaussian_nodes: list[str],
+        *,
+        is_training_batch: bool,
+    ) -> None:
+        """Bring split per-sensor scene_data into the local, get_gaussians_node_ids()-aligned layout.
+
+        Each sensor is compacted with its own ranges (the camera rendered `cam_gaussian_nodes` into the
+        camera/shared slot, the LiDAR `lidar_gaussian_nodes` into its own; both None without slicing), then
+        scattered into a full node-aligned tensor (0 for layers that sensor did not render) so the
+        visibility-filtered losses and the MCMC visibility counters see one node-aligned mask and a
+        cross-sensor union (torch.maximum) lines up element-wise. The scatter indexes local counts, so
+        inference and validation keep the rendered sensor layouts, including any actor row filtering.
+        Only training consumers require full owner-aligned metadata.
+        """
+        # Owner-aligned metadata is a training contract. Inference may filter actor rows;
+        # its metadata must retain the actual rendered layout, as in the shared path.
+        if not is_training_batch:
+            return
+        self._compact_scene_data_to_local(out_cam, self._visibility_local_ranges)
+        self._compact_scene_data_to_local(out_lidar, self._visibility_local_ranges_lidar)
+        self._scatter_scene_data_to_full_nodes(out_lidar, lidar_gaussian_nodes)
+        self._scatter_scene_data_to_full_nodes(out_cam, cam_gaussian_nodes)
+
+    def _scatter_scene_data_to_full_nodes(
+        self, out: Optional[GaussiansRenderReturn], sensor_gaussian_nodes: list[str]
+    ) -> None:
+        """Scatter a sensor's subset scene_data into a full, node-aligned tensor.
+
+        Under the Simuli anchor `lidar_layers` split, a sensor renders only a subset of layers, so its
+        per-gaussian scene_data covers only that subset, ordered by ``sensor_gaussian_nodes``. Downstream
+        per-gaussian consumers (selective-adam visibility in ``systems/gaussians.py``) expect a tensor of
+        length ``sum(get_num_gaussians())`` ordered by ``get_gaussians_node_ids()``. This scatters each
+        sensor's values into that full layout, leaving 0 for layers the sensor did not render, so a union
+        (torch.maximum) across sensors yields each gaussian's own-sensor value. Operates on local
+        (post-slice) counts and every ``_SCENE_LEVEL_FIELDS`` entry.
+        """
+        if out is None:
+            return
+        ref = None
+        for name in GaussiansRenderReturn._SCENE_LEVEL_FIELDS:
+            value = getattr(out, name)
+            if value is not None:
+                ref = value
+                break
+        if ref is None:
+            return
+        all_node_ids = self.get_gaussians_node_ids()
+        global_offsets: dict[str, int] = {}
+        offset = 0
+        for node_id in all_node_ids:
+            global_offsets[node_id] = offset
+            offset += self.gaussians_nodes[node_id].get_num_gaussians()
+        total_count = offset
+        index_parts: list[torch.Tensor] = []
+        for node_id in sensor_gaussian_nodes:
+            n = self.gaussians_nodes[node_id].get_num_gaussians()
+            start = global_offsets[node_id]
+            index_parts.append(torch.arange(start, start + n, device=ref.device))
+        full_index = torch.cat(index_parts) if index_parts else ref.new_zeros(0, dtype=torch.long)
+        for name in GaussiansRenderReturn._SCENE_LEVEL_FIELDS:
+            value = getattr(out, name)
+            if value is not None:
+                full = value.new_zeros((total_count,) + tuple(value.shape[1:]))
+                full[full_index] = value
+                setattr(out, name, full)
 
     def _active_camera_tile_size(self, width: int, height: int) -> tuple[int, int] | None:
         """(tile_height, tile_width) the camera active tile mask must be built at so it lands
@@ -3150,6 +3692,17 @@ class GaussiansComposite(BaseModel, CompositeModel):
 
         self._log_active_tiling_enabled_once()
 
+        if rd_cam.active_tile_mask is None and rd_cam.ray_flags is None:
+            # Saved mask-enabled configs remain usable for unlabelled inference.
+            if not self._active_tiling_no_ray_flags_warned:
+                self._active_tiling_no_ray_flags_warned = True
+                log.warning(
+                    "[tile_mask] active_tile_mask.enabled is on but this render carries no camera ray_flags "
+                    "(labels.flags); no active tile mask can be built and the feature has no effect. This "
+                    "is expected for inference / novel-view / export renders, which have no labels."
+                )
+            return
+
         # Build the mask at the tile size the camera renderer will actually use for this
         # render. gsplat resolves its tile size per-resolution under RESOLUTION, so the
         # mask grid must match that (not a fixed config value) or the renderer rejects it.
@@ -3176,16 +3729,6 @@ class GaussiansComposite(BaseModel, CompositeModel):
                     "no effect.",
                     rd_cam.w,
                     rd_cam.h,
-                )
-        elif rd_cam.ray_flags is None:
-            # ray_flags come from labels.flags: pure inference, novel-view/trajectory rendering
-            # and exports have none, so the feature does nothing at all.
-            if not self._active_tiling_no_ray_flags_warned:
-                self._active_tiling_no_ray_flags_warned = True
-                log.warning(
-                    "[tile_mask] active_tile_mask.enabled is on but this render carries no camera ray_flags "
-                    "(labels.flags); no active tile mask can be built and the feature has no effect. This "
-                    "is expected for inference / novel-view / export renders, which have no labels."
                 )
 
         # Everything below is the lidar half of VALID_CAMERA_LIDAR_OVERLAP: deriving the lidar
@@ -3248,6 +3791,8 @@ class GaussiansComposite(BaseModel, CompositeModel):
         prepare_selective_adam_visibility: bool = False,
         prefetched_parameter_gather: Optional[_PendingGaussianParameterGather] = None,
         shared_camera_scene: bool = False,
+        requested_camera_outputs: RequestedOutputs = EVERY_OUTPUT,
+        actor_scope_track_ids: Optional[List[str]] = None,
     ) -> GaussiansCompositeReturn:
         assert rendering_data_cam is not None or rendering_data_lidar is not None, (
             f"{self.__class__.__name__} Either camera or lidar must be provided"
@@ -3256,6 +3801,7 @@ class GaussiansComposite(BaseModel, CompositeModel):
         # Clear cached ranges so they are recomputed with current gaussian counts.
         # Counts may change between steps due to densification/pruning strategies.
         self._visibility_local_ranges = None
+        self._visibility_local_ranges_lidar = None
 
         out_cam: Optional[GaussiansRenderReturn] = None
         out_lidar: Optional[GaussiansRenderReturn] = None
@@ -3269,6 +3815,10 @@ class GaussiansComposite(BaseModel, CompositeModel):
 
         has_cam = rendering_data_cam is not None
         has_lidar = rendering_data_lidar is not None
+
+        if rendering_data_cam is not None and rendering_data_cam.rays_in_camera_space:
+            if is_training_batch or not shared_camera_scene or not self.supports_tile_local_camera_rays():
+                raise ValueError("Camera-local rays require supported shared-scene camera inference")
 
         if has_cam:
             camera_batch = cast(RenderingData, rendering_data_cam).b if shared_camera_scene else 1
@@ -3292,6 +3842,26 @@ class GaussiansComposite(BaseModel, CompositeModel):
         if rendering_data_cam is not None and not shared_camera_scene:
             camera_frustum_cull = self._build_frustum_cull(rendering_data_cam)
 
+        # Simuli anchor: when `lidar_layers` restricts LiDAR rendering to a subset of layers, the two
+        # sensors use different node sets (LiDAR -> lidar_layers, camera -> the rest). Only applies when
+        # the caller did not already pin `gaussian_nodes`.
+        lidar_gaussian_nodes = gaussian_nodes
+        cam_gaussian_nodes = gaussian_nodes
+        # getattr: `lidar_layers` is a real ModelConfig field, but tests drive this path with lightweight
+        # config stand-ins that only populate what they exercise; an absent field means "no split".
+        configured_lidar_layers = getattr(self.config, "lidar_layers", None)
+        split_nodes_per_sensor = configured_lidar_layers is not None and gaussian_nodes is None
+        if split_nodes_per_sensor:
+            assert configured_lidar_layers is not None
+            all_node_ids = self.get_gaussians_node_ids()
+            lidar_gaussian_nodes = [n for n in all_node_ids if n in configured_lidar_layers]
+            cam_gaussian_nodes = [n for n in all_node_ids if n not in configured_lidar_layers]
+            # Under DDP the camera and LiDAR render different node subsets, so their all-gathered layouts
+            # differ and a single shared mapping cannot serve both. Each sensor therefore builds its own
+            # local ranges in collect_gaussian_parameters (camera/shared in
+            # `_visibility_local_ranges`, lidar in `_visibility_local_ranges_lidar`), applied per-sensor
+            # in the compaction step below. Single-GPU is unaffected (no compaction).
+
         lidar_frustum_cull = None
         gathered_parameters = None
         # Both sensors share one cached buffer, and each writes its own dynamic-layer
@@ -3308,13 +3878,23 @@ class GaussiansComposite(BaseModel, CompositeModel):
                 list(prefetched_parameter_gather.gaussian_nodes),
                 prefetched=prefetched_parameter_gather,
             )
-        elif has_cam and has_lidar:
+        # The shared single-gather optimization is only valid when both sensors use the same node set,
+        # which the Simuli `lidar_layers` split breaks (each sensor renders its own node subset).
+        elif has_cam and has_lidar and not split_nodes_per_sensor:
             if gaussian_nodes is not None:
                 used_gaussian_nodes = gaussian_nodes
             else:
                 used_gaussian_nodes = self.get_gaussians_node_ids()
             gathered_parameters = self._gather_gaussian_parameters_once(
                 used_gaussian_nodes,
+                prefetched=None,
+            )
+        # Under the split each sensor would otherwise gather only its own node subset, so ranks whose batches
+        # carry different modalities (validation shards camera and LiDAR frames independently) would issue
+        # mismatched collectives and hang. Gather every node on every rank; each collector reads its subset.
+        elif split_nodes_per_sensor and torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+            gathered_parameters = self._gather_gaussian_parameters_once(
+                self.get_gaussians_node_ids(),
                 prefetched=None,
             )
 
@@ -3344,7 +3924,7 @@ class GaussiansComposite(BaseModel, CompositeModel):
                 gaussian_lidar_parameters, lidar_segment_plan = self._collect_sensor(
                     rd_lidar,
                     is_training_batch,
-                    gaussian_nodes,
+                    lidar_gaussian_nodes,
                     track_transform_ids,
                     track_transforms,
                     edited_cuboid_tracks,
@@ -3352,6 +3932,14 @@ class GaussiansComposite(BaseModel, CompositeModel):
                     combined_sensor_forward=combined_sensor_forward,
                     frustum_cull=lidar_frustum_cull,
                     gathered_parameters=gathered_parameters,
+                    split_nodes_per_sensor=split_nodes_per_sensor,
+                    # Checked against the lidar render at construction. Only when the camera collect
+                    # shares the graph (it gives the appearance inputs their gradients) or no gradient is
+                    # taken at all: a lidar-only training forward keeps the full collect, so its appearance
+                    # gradients stay the zeros they are today.
+                    geometry_only=self._lidar_collect_geometry_only
+                    and ((has_cam and not split_nodes_per_sensor) or not torch.is_grad_enabled()),
+                    actor_scope_track_ids=actor_scope_track_ids,
                 )
                 # record stream so tensors created outside of lidar stream are not deallocated before lidar stream is done
                 # skip rd_lidar because it will be recorded in the _render_collected call below.
@@ -3360,7 +3948,9 @@ class GaussiansComposite(BaseModel, CompositeModel):
                 # gathered_parameters are created outside the lidar stream (on the default stream), so record them here.
                 self._record_gathered_parameters_stream(gathered_parameters, lidar_cuda_stream)
                 # Resolve to all nodes when None, matching collect_gaussian_parameters behavior.
-                used_gaussian_nodes = gaussian_nodes if gaussian_nodes is not None else self.get_gaussians_node_ids()
+                used_gaussian_nodes = (
+                    lidar_gaussian_nodes if lidar_gaussian_nodes is not None else self.get_gaussians_node_ids()
+                )
                 for node_id in used_gaussian_nodes:
                     gaussians = self.gaussians_nodes[node_id]
                     gaussians.record_stream(lidar_cuda_stream)
@@ -3374,7 +3964,7 @@ class GaussiansComposite(BaseModel, CompositeModel):
             gaussian_cam_parameters, camera_segment_plan = self._collect_sensor(
                 collection_data,
                 is_training_batch,
-                gaussian_nodes,
+                cam_gaussian_nodes,
                 track_transform_ids,
                 track_transforms,
                 edited_cuboid_tracks,
@@ -3382,6 +3972,9 @@ class GaussiansComposite(BaseModel, CompositeModel):
                 combined_sensor_forward=combined_sensor_forward,
                 frustum_cull=camera_frustum_cull,
                 gathered_parameters=gathered_parameters,
+                split_nodes_per_sensor=split_nodes_per_sensor,
+                requested_outputs=requested_camera_outputs,
+                actor_scope_track_ids=actor_scope_track_ids,
             )
 
         if has_lidar:
@@ -3422,6 +4015,7 @@ class GaussiansComposite(BaseModel, CompositeModel):
                 "cam",
                 segment_plan=camera_segment_plan,
                 shared_camera_scene=shared_camera_scene,
+                requested_outputs=requested_camera_outputs,
             )
 
         # Synchronize the lidar stream with the default stream to ensure lidar results are ready
@@ -3431,7 +4025,10 @@ class GaussiansComposite(BaseModel, CompositeModel):
             torch.cuda.current_stream().wait_stream(lidar_cuda_stream)
 
         selective_adam_visibility = None
-        if prepare_selective_adam_visibility:
+        # Simuli `lidar_layers` split: the camera and LiDAR each render only a subset of nodes, so a single
+        # union over their raw (subset-length, differently-ordered) visibilities does not span all nodes.
+        # Prepared below instead, from both sensors' layouts (_prepare_split_visibility_union).
+        if prepare_selective_adam_visibility and not split_nodes_per_sensor:
             # Prepare only after the camera/LiDAR render streams are ordered onto the
             # current stream. The renderer scene fields are still global here; they
             # are compacted for losses and MCMC immediately below without mutation.
@@ -3463,26 +4060,61 @@ class GaussiansComposite(BaseModel, CompositeModel):
                     positive_only=occlusion_aware,
                 )
 
+        split_sensors = (
+            (
+                (out_cam, cast(list[str], cam_gaussian_nodes), gaussian_cam_parameters),
+                (out_lidar, cast(list[str], lidar_gaussian_nodes), gaussian_lidar_parameters),
+            )
+            if split_nodes_per_sensor
+            else ()
+        )
+        if prepare_selective_adam_visibility and split_nodes_per_sensor:
+            # Simuli `lidar_layers` split: built before compaction, from each sensor's gathered layout, so the
+            # cross-rank union runs on rank-uniform lengths like main's single-render union above.
+            occlusion_aware = self.config.selective_adam_occlusion_aware
+            with ScopedTimer("GaussiansComposite/selective_adam_visibility/prepare_split_mask"):
+                selective_adam_visibility = self._prepare_split_visibility_union(
+                    split_sensors,
+                    source_names=("cumulated_weights",) if occlusion_aware else ("visibility",),
+                    positive_only=occlusion_aware,
+                )
+
         mcmc_visibility_union = None
         if is_training_batch and gaussian_nodes is None and uses_mcmc_visibility(self.config):
-            collected_parameters = (
-                gaussian_cam_parameters if gaussian_cam_parameters is not None else gaussian_lidar_parameters
-            )
-            rendered_for_device = out_cam if out_cam is not None else out_lidar
-            assert collected_parameters is not None
-            assert rendered_for_device is not None
-            with ScopedTimer("GaussiansComposite/mcmc_visibility/prepare_global_union"):
-                mcmc_visibility_union = self._prepare_mcmc_visibility_union(
-                    out_cam,
-                    out_lidar,
-                    element_count=collected_parameters["positions"].shape[0],
-                    device=rendered_for_device.opacity.device,
+            if split_nodes_per_sensor:
+                with ScopedTimer("GaussiansComposite/mcmc_visibility/prepare_split_union"):
+                    mcmc_visibility_union = self._prepare_split_visibility_union(
+                        split_sensors,
+                        source_names=("frustum_visibility", "visibility"),
+                        positive_only=False,
+                    )
+            else:
+                collected_parameters = (
+                    gaussian_cam_parameters if gaussian_cam_parameters is not None else gaussian_lidar_parameters
                 )
+                rendered_for_device = out_cam if out_cam is not None else out_lidar
+                assert collected_parameters is not None
+                assert rendered_for_device is not None
+                with ScopedTimer("GaussiansComposite/mcmc_visibility/prepare_global_union"):
+                    mcmc_visibility_union = self._prepare_mcmc_visibility_union(
+                        out_cam,
+                        out_lidar,
+                        element_count=collected_parameters["positions"].shape[0],
+                        device=rendered_for_device.opacity.device,
+                    )
 
         # Multi-GPU: slice scene_data (visibility, cumulated_weights) from global to local rank size.
         # The renderer operates on all-gathered gaussians, so these tensors have length = total gaussians
         # across all ranks. The losses expect them to match the local (sharded) parameter count.
-        if self._visibility_local_ranges is not None:
+        if split_nodes_per_sensor:
+            self._localize_split_scene_data(
+                out_cam,
+                out_lidar,
+                cast(list[str], cam_gaussian_nodes),
+                cast(list[str], lidar_gaussian_nodes),
+                is_training_batch=is_training_batch,
+            )
+        elif self._visibility_local_ranges is not None:
             self._compact_scene_data_to_local(out_cam)
             self._compact_scene_data_to_local(out_lidar)
 
@@ -3532,6 +4164,18 @@ class GaussiansComposite(BaseModel, CompositeModel):
         """Return whether one collected scene can render several cameras."""
         return self._camera_renderer.supports_shared_camera_batch
 
+    def supports_tile_local_camera_rays(self) -> bool:
+        """Return whether shared-scene camera inference can use camera-local rays."""
+        return (
+            not self.training
+            and isinstance(self._camera_renderer, GSplatRenderer)
+            and self._camera_renderer.config.name == "3dgut-gsplat"
+            and isinstance(self.background, SkyEnvMapBackground)
+            and self.background.textures.dtype == torch.float32
+            and self._component_only_mask_spec is None
+            and all(isinstance(pp, (PPISPPostProcessing, PPISPLegacyPostProcessing)) for pp in self.post_processings)
+        )
+
     def dynamic_track_ids(self) -> list[str]:
         """Return track IDs whose Gaussian state can vary with the camera frame."""
         track_ids: set[str] = set()
@@ -3540,9 +4184,195 @@ class GaussiansComposite(BaseModel, CompositeModel):
                 track_ids.update(unpack_optional(node.cuboid_tracks.tracks_id))
         return sorted(track_ids)
 
+    def actor_track_ids(self) -> set[str]:
+        """IDs addressable by the live owner/dependent collection path."""
+        track_ids: set[str] = set()
+        construction_tracks = self.get_construction_actor_tracks_by_layer()
+        for node_id in self.get_gaussians_node_ids():
+            node = self.gaussians_nodes[node_id]
+            if isinstance(node, RigidGaussianModel):
+                track_ids.update(node.get_motion_source().cuboid_tracks.tracks_id)
+            elif node_id in construction_tracks:
+                track_ids.update(construction_tracks[node_id].tracks_id)
+        return track_ids
+
     @property
     def controller_distillation_active(self) -> bool:
         return self._distillation_active
+
+    def _populate_camera_ray_flags(self, batch: DataAndRenderingBatch) -> None:
+        """Validate and attach label flags used by active camera tile masking."""
+        assert batch.rendering is not None
+        # Populate ray_flags on camera RenderingData for active tile mask computation.
+        # Gated on the feature toggle (both strategies derive the camera mask from these flags)
+        # because ray_flags is only ever read by the active-tile-mask path, which is the sole
+        # producer of the mask, and validated explicitly because this post-hoc attribute
+        # assignment does not re-run RenderingData.__post_init__.
+        if (
+            self.config.renderer.active_tile_mask.enabled
+            and batch.rendering.camera is not None
+            and batch.data.camera is not None
+            and batch.data.camera.labels.flags is not None
+        ):
+            camera_label_flags = batch.data.camera.labels.flags
+            camera_rays = batch.rendering.camera.rays
+            if (
+                camera_label_flags.ndim != 4
+                or camera_label_flags.shape[:3] != camera_rays.shape[:3]
+                or camera_label_flags.shape[3] != 1
+            ):
+                raise ValueError(
+                    "batch.data.camera.labels.flags must be a 4D tensor (B, height, width, 1) matching "
+                    "batch.rendering.camera.rays (B, height, width, 6), but got flags shape "
+                    f"{tuple(camera_label_flags.shape)} vs rays shape {tuple(camera_rays.shape)}"
+                )
+            batch.rendering.camera.ray_flags = camera_label_flags
+
+    def _collect_edited_camera_views(
+        self, rendering_data, edited_cuboid_tracks, actor_scope_track_ids, requested_outputs
+    ):
+        """Collect fallback views independently and snapshot mutable scene outputs before the next view."""
+        from nurec.models.gaussians.camera_batch_collection import camera_gaussian_node_ids
+
+        log.info(
+            "Camera batch uses per-view scene collection: actor edits, installed asset-edit overrides, "
+            "or no layer supported by fused collection."
+        )
+        collected = []
+        fourier_folds = []
+        for rd, edited_tracks, scope in zip(rendering_data, edited_cuboid_tracks, actor_scope_track_ids, strict=True):
+            parameters, segment_plan = self._collect_sensor(
+                rd,
+                False,
+                camera_gaussian_node_ids(self),
+                None,
+                None,
+                edited_tracks,
+                "cam",
+                combined_sensor_forward=False,
+                frustum_cull=self._build_frustum_cull(rd),
+                actor_scope_track_ids=scope,
+                requested_outputs=requested_outputs,
+            )
+            assert segment_plan is None
+            # Even an apparently immutable static-cache result contains dynamic
+            # windows that the next camera's collect writes in place.
+            parameters = {
+                name: value.clone() if isinstance(value, torch.Tensor) else value for name, value in parameters.items()
+            }
+            self._apply_collected_edits(rd, parameters, "cam")
+            fold = getattr(self._camera_renderer, "_fourier_fold_ref", None)
+            fourier_folds.append(dict(fold) if fold is not None else None)
+            collected.append(parameters)
+        return collected, fourier_folds
+
+    @ScopedTimer("GaussiansComposite/forward_camera_batch")
+    def forward_camera_batch(
+        self,
+        batches: Sequence[DataAndRenderingBatch],
+        *,
+        edited_cuboid_tracks: Optional[Sequence[Optional[CuboidTracks]]] = None,
+        actor_scope_track_ids: Optional[Sequence[Optional[List[str]]]] = None,
+        requested_camera_outputs: RequestedOutputs = EVERY_OUTPUT,
+    ) -> list[GaussiansCompositeReturn]:
+        """Render camera-indexed inference tensors with independent scene timing."""
+        if not batches:
+            return []
+        if self.training or torch.is_grad_enabled():
+            raise ValueError("Camera batching supports inference under torch.no_grad() only.")
+        if not isinstance(self._camera_renderer, GSplatRenderer):
+            raise ValueError("Camera batching requires the gsplat renderer.")
+        if self.config.renderer.sparse_segments and self.config.renderer.cache_static_gaussians:
+            raise ValueError("Camera batching requires dense rendering; disable renderer.sparse_segments.")
+        if torch.distributed.is_initialized() and torch.distributed.get_world_size() != 1:
+            raise ValueError("Camera batching does not support distributed rendering.")
+        if edited_cuboid_tracks is None:
+            edited_cuboid_tracks = [None] * len(batches)
+        if len(edited_cuboid_tracks) != len(batches):
+            raise ValueError("Each camera batch entry must have a corresponding actor edit entry.")
+        if actor_scope_track_ids is None:
+            actor_scope_track_ids = [None] * len(batches)
+        if len(actor_scope_track_ids) != len(batches):
+            raise ValueError("Each camera batch entry must have a corresponding actor scope entry.")
+
+        try:
+            from nurec.models.gaussians.camera_batch_collection import (
+                collect_camera_batch,
+                supports_camera_batch_collection,
+            )
+
+            rendering_data = []
+            frame_meta = []
+            for batch in batches:
+                if (
+                    batch.rendering is None
+                    or batch.rendering.camera is None
+                    or batch.rendering.lidar is not None
+                    or batch.data.camera is None
+                    or len(batch.data.camera.meta) != 1
+                    or batch.rendering.camera.b != 1
+                ):
+                    raise ValueError("Each batch entry must contain exactly one calibrated camera view.")
+                rd = batch.rendering.camera
+                self._visibility_local_ranges = None
+                self._populate_camera_ray_flags(batch)
+                if self.config.renderer.active_tile_mask.enabled:
+                    self._maybe_compute_active_tile_masks(rd, None, batch.data.camera.meta[0].unique_sensor_idx)
+                rendering_data.append(rd)
+                frame_meta.append(batch.data.camera.meta)
+
+            if (
+                supports_camera_batch_collection(self)
+                and all(edit is None for edit in edited_cuboid_tracks)
+                and all(scope is None for scope in actor_scope_track_ids)
+            ):
+                with (
+                    torch.cuda.nvtx.range(f"nurec.render.camera_batch.collect(cameras={len(batches)})")
+                    if rendering_data[0].rays.is_cuda
+                    else nullcontext()
+                ):
+                    collected, fourier_folds = collect_camera_batch(
+                        self, rendering_data, requested_outputs=requested_camera_outputs
+                    )
+            else:
+                collected, fourier_folds = self._collect_edited_camera_views(
+                    rendering_data, edited_cuboid_tracks, actor_scope_track_ids, requested_camera_outputs
+                )
+
+            with (
+                torch.cuda.nvtx.range(f"nurec.render.camera_batch.gsplat(cameras={len(batches)})")
+                if rendering_data[0].rays.is_cuda
+                else nullcontext()
+            ):
+                rendered = self._camera_renderer.render_batch(
+                    rendering_data=rendering_data,
+                    gaussian_parameters=collected,
+                    n_active_features=self.get_n_active_features(),
+                    extra_ray_signal_infos=self.camera_extra_ray_signal_infos,
+                    frame_meta=frame_meta,
+                    fourier_folds=fourier_folds,
+                    requested_outputs=requested_camera_outputs,
+                )
+            from nurec.models.gaussians.camera_batch_postprocessing import finish_camera_batch
+
+            results = [
+                GaussiansCompositeReturn(
+                    rendered_cam=camera_output,
+                    deform_smoothness=parameters.get("deform_smoothness"),
+                    deform_smoothness_mask=parameters.get("deform_smoothness_mask"),
+                )
+                for parameters, camera_output in zip(collected, rendered, strict=True)
+            ]
+            return finish_camera_batch(self, batches, results)
+        except BaseException as forward_error:
+            try:
+                self._invalidate_fused_gather_generation_plan()
+            except BaseException as invalidation_error:
+                forward_error.add_note(
+                    "Failed to invalidate cached Gaussian generation state after the primary error: "
+                    f"{invalidation_error!r}"
+                )
+            raise
 
     @ScopedTimer("GaussiansComposite/forward")
     def forward(
@@ -3563,9 +4393,18 @@ class GaussiansComposite(BaseModel, CompositeModel):
         lidar_stream: Optional[torch.cuda.Stream] = None,
         prepare_selective_adam_visibility: bool = False,
         shared_camera_scene: bool = False,
+        requested_camera_outputs: RequestedOutputs = EVERY_OUTPUT,
+        actor_scope_track_ids: Optional[List[str]] = None,
+        keep_rgb_before_post_processing: bool = False,
         **extra_rays_data,
     ) -> GaussiansCompositeReturn:
-        """Main forward pass logic"""
+        """Main forward pass logic.
+
+        ``requested_camera_outputs`` names the gated camera outputs the caller reads from this
+        forward (see ``RequestedOutputs``). ``keep_rgb_before_post_processing`` copies the camera RGB
+        the post-processing receives into ``extra_ray_signals.rgb_before_post_processing``, for a
+        caller that reads it.
+        """
 
         prefetched_parameter_gather: Optional[_PendingGaussianParameterGather] = None
         try:
@@ -3584,30 +4423,7 @@ class GaussiansComposite(BaseModel, CompositeModel):
                         batch.data, skip_calib=not enable_calib, global_step_for_prober=global_step
                     )
 
-            # Populate ray_flags on camera RenderingData for active tile mask computation.
-            # Gated on the feature toggle (both strategies derive the camera mask from these flags)
-            # because ray_flags is only ever read by the active-tile-mask path, which is the sole
-            # producer of the mask, and validated explicitly because this post-hoc attribute
-            # assignment does not re-run RenderingData.__post_init__.
-            if (
-                self.config.renderer.active_tile_mask.enabled
-                and batch.rendering.camera is not None
-                and batch.data.camera is not None
-                and batch.data.camera.labels.flags is not None
-            ):
-                camera_label_flags = batch.data.camera.labels.flags
-                camera_rays = batch.rendering.camera.rays
-                if (
-                    camera_label_flags.ndim != 4
-                    or camera_label_flags.shape[:3] != camera_rays.shape[:3]
-                    or camera_label_flags.shape[3] != 1
-                ):
-                    raise ValueError(
-                        "batch.data.camera.labels.flags must be a 4D tensor (B, height, width, 1) matching "
-                        "batch.rendering.camera.rays (B, height, width, 6), but got flags shape "
-                        f"{tuple(camera_label_flags.shape)} vs rays shape {tuple(camera_rays.shape)}"
-                    )
-                batch.rendering.camera.ray_flags = camera_label_flags
+            self._populate_camera_ray_flags(batch)
 
             # Gaussians forward
             out = self.forward_gaussians(
@@ -3620,10 +4436,12 @@ class GaussiansComposite(BaseModel, CompositeModel):
                 track_transform_ids=track_transform_ids,
                 track_transforms=track_transforms,
                 edited_cuboid_tracks=edited_cuboid_tracks,
+                actor_scope_track_ids=actor_scope_track_ids,
                 lidar_stream=lidar_stream,
                 prepare_selective_adam_visibility=prepare_selective_adam_visibility,
                 prefetched_parameter_gather=prefetched_parameter_gather,
                 shared_camera_scene=shared_camera_scene,
+                requested_camera_outputs=requested_camera_outputs,
                 **extra_rays_data,
             )
         except BaseException as forward_error:
@@ -3675,12 +4493,46 @@ class GaussiansComposite(BaseModel, CompositeModel):
                     tile_mapping,
                 )
 
+        return self._finish_render(
+            batch,
+            out,
+            global_step=global_step,
+            enable_pp=enable_pp,
+            clamp_output=clamp_output,
+            is_training_batch=is_training_batch,
+            render_background=render_background,
+            shared_camera_scene=shared_camera_scene,
+            keep_rgb_before_post_processing=keep_rgb_before_post_processing,
+        )
+
+    def _finish_render(
+        self,
+        batch: DataAndRenderingBatch,
+        out: GaussiansCompositeReturn,
+        *,
+        global_step: int = 0,
+        enable_pp: bool = True,
+        clamp_output: bool = True,
+        is_training_batch: bool = False,
+        render_background: bool = True,
+        shared_camera_scene: bool = False,
+        keep_rgb_before_post_processing: bool = False,
+    ) -> GaussiansCompositeReturn:
+        """Apply background, masks and postprocessing to one view or a shared-scene camera group."""
+        assert batch.rendering is not None
         # Apply the background if selected
         rendering_camera = unpack_optional(batch.rendering).camera
         if render_background and rendering_camera is not None:
             with ScopedTimer(f"GaussiansComposite/background/{self.background.__class__.__name__}"):
                 background_rays_d = rendering_camera.rays[..., 3:]
-                if isinstance(self.background, SkyEnvMapBackground):
+                if rendering_camera.rays_in_camera_space:
+                    assert isinstance(self.background, SkyEnvMapBackground)
+                    self.background.forward_camera_rays(
+                        background_rays_d[0].reshape(-1, 3),
+                        rendering_camera.poses_tquat_startend[:, 0, 3:],
+                        out,
+                    )
+                elif isinstance(self.background, SkyEnvMapBackground):
                     texture_update_mask = None
                     if is_training_batch and self.background.config.filter_texture_updates_by_sky:
                         data_camera = batch.data.camera
@@ -3699,6 +4551,18 @@ class GaussiansComposite(BaseModel, CompositeModel):
                     )
                 else:
                     self.background(background_rays_d.reshape(-1, 3), out, is_training_batch)
+        elif (
+            is_training_batch
+            and render_background
+            and rendering_camera is None
+            and isinstance(background := getattr(self, "background", None), SkyEnvMapBackground)
+        ):
+            # Mixed camera/LiDAR sampling can leave some DDP ranks without a
+            # camera render. SkyEnvMapBackground gradient tracking contains a
+            # WORLD all-reduce, so those ranks must contribute zeros and advance
+            # the same tracking gate rather than skipping the collective.
+            with ScopedTimer(f"GaussiansComposite/background/{background.__class__.__name__}/empty_tracking"):
+                background.participate_in_empty_training_gradient_tracking()
 
         # Inactive-tile contract: pixels covered by an inactive tile are deliberately forced to
         # BLACK (0.0). When background rendering is on this runs *after* self.background(...), so
@@ -3760,6 +4624,10 @@ class GaussiansComposite(BaseModel, CompositeModel):
                     raise ValueError("Multiple camera views require shared_camera_scene=True")
                 if any(frame_meta.subsample is not None for frame_meta in batch.data.camera.meta):
                     raise ValueError("Multi-view post-processing does not support subsampled frames")
+            if keep_rgb_before_post_processing and out.rendered_cam is not None and out.rendered_cam.rgb is not None:
+                if out.rendered_cam.extra_ray_signals is None:
+                    out.rendered_cam.extra_ray_signals = ExtraSignal()
+                out.rendered_cam.extra_ray_signals.rgb_before_post_processing = out.rendered_cam.rgb.clone()
             pixels_per_frame = camera_rendering.h * camera_rendering.w
             for batch_index, frame_meta in enumerate(batch.data.camera.meta):
                 with ScopedTimer("GaussiansComposite/post_processing/subsample"):
@@ -3770,15 +4638,20 @@ class GaussiansComposite(BaseModel, CompositeModel):
                             f"This indicates a validation holdout frame leaked into the training sampler."
                         )
                     subsample = frame_meta.subsample
-                    if subsample is None:
-                        subsample = RectSubsampled.from_subsample(
-                            original_width=camera_rendering.w,
-                            original_height=camera_rendering.h,
-                            width=camera_rendering.w,
-                            height=camera_rendering.h,
+                    if subsample is None and not self.training and not torch.is_grad_enabled():
+                        pixel_coords, resolution = self._full_frame_pixel_coords_and_resolution(
+                            camera_rendering.w, camera_rendering.h, camera_rendering.rays.device
                         )
-                    pixel_coords = subsample.pixel_coordinates(device=camera_rendering.rays.device)
-                    resolution = subsample.downsampled_resolution()
+                    else:
+                        if subsample is None:
+                            subsample = RectSubsampled.from_subsample(
+                                original_width=camera_rendering.w,
+                                original_height=camera_rendering.h,
+                                width=camera_rendering.w,
+                                height=camera_rendering.h,
+                            )
+                        pixel_coords = subsample.pixel_coordinates(device=camera_rendering.rays.device)
+                        resolution = subsample.downsampled_resolution()
 
                 start = batch_index * pixels_per_frame
                 stop = start + pixels_per_frame
@@ -3817,13 +4690,79 @@ class GaussiansComposite(BaseModel, CompositeModel):
         if out.rendered_cam is not None and out.rendered_cam.rgb is not None and self.saturate_radiance:
             out.rendered_cam.rgb = out.rendered_cam.rgb.clamp(0.0, 1.0)
 
+    @staticmethod
+    def _thin_3dgut_track_offsets(node: BaseGaussianModel) -> torch.Tensor | None:
+        if isinstance(node, RigidGaussianModel) and node.track_scales is not None:
+            return node.track_scales[node.gaussian_cuboid_ids.long()]
+        return None
+
+    @torch.no_grad()
+    def enforce_thin_3dgut_parameters(self, *, preserve_teacher: bool = False) -> None:
+        """Project selected materialized layers, preserving parameter/optimizer ownership.
+
+        This opt-in representation constraint also applies to frozen layers.
+        It does not change topology or the cached gather schema. MCMC scene
+        bindings continue to reference the same Parameter objects.
+        """
+        config = self.config.renderer.thin_3dgut
+        if not config.enabled:
+            return
+        for layer_id, node in self.gaussians_nodes.items():
+            if config.layer_names is not None and layer_id not in config.layer_names:
+                continue
+            if isinstance(node.scales, torch.nn.UninitializedParameter):
+                continue
+            node.raise_if_publication_failed()
+            if node.config.scale_activation != "exp":
+                raise ValueError(f"{layer_id}: thin_3dgut parameter constraints require scale_activation='exp'")
+            if self._distillation_active or preserve_teacher:
+                projected = constrained_log_scales(node.scales, config, self._thin_3dgut_track_offsets(node))
+                if not torch.equal(projected, node.scales):
+                    raise ValueError(f"{layer_id}: thin constraints would change the fixed PPISP teacher")
+                continue
+            project_log_scales_(
+                node.scales,
+                config,
+                (entry["optimizer"] for entry in getattr(node, "optimizers", ())),
+                self._thin_3dgut_track_offsets(node),
+            )
+
+    @torch.no_grad()
+    def gaussian_serialization_state_dict_overrides(self) -> dict[str, torch.Tensor]:
+        """Compose the strategy's max-scale guard with the thin representation.
+
+        Bound copied state after the max-scale guard, since it can reduce a
+        tangential scale and thus tighten the allowed thickness. Live model
+        and optimizer state are not changed by a state_dict/export request.
+        """
+        overrides = self.gaussians_strategy.serialization_state_dict_overrides(self.gaussians_nodes)
+        config = self.config.renderer.thin_3dgut
+        if not config.enabled:
+            return overrides
+        for layer_id, node in self.gaussians_nodes.items():
+            if config.layer_names is not None and layer_id not in config.layer_names:
+                continue
+            if isinstance(node.scales, torch.nn.UninitializedParameter):
+                continue
+            if node.config.scale_activation != "exp":
+                raise ValueError(f"{layer_id}: thin_3dgut parameter constraints require scale_activation='exp'")
+            key = f"{layer_id}.scales"
+            overrides[key] = constrained_log_scales(
+                overrides.get(key, node.scales), config, self._thin_3dgut_track_offsets(node)
+            )
+        return overrides
+
     @ScopedTimer("GaussiansComposite/update_step_train_batch_start")
     def update_step_train_batch_start(self, epoch: int, global_step: int, system, **kwargs) -> dict[str, torch.Tensor]:
-        if (
+        starting_distillation = (
             self._distillation_start_step >= 0
             and global_step >= self._distillation_start_step
             and not self._distillation_active
-        ):
+        )
+        if self.training and (starting_distillation or self.config.renderer.thin_3dgut.enabled):
+            # Establish the teacher bounds before freezing. Thin bounds also depend on track scales.
+            system._apply_training_constraints()
+        if starting_distillation:
             # ``requires_grad`` is part of the cached gather schema.
             self._invalidate_fused_gather_generation_plan()
             self._distillation_active = True
@@ -3832,8 +4771,9 @@ class GaussiansComposite(BaseModel, CompositeModel):
 
         additional_parameters: dict[str, torch.Tensor] = {}
         # A frozen component must stay static, but each module's own
-        # ``update_step_train_batch_start`` re-asserts ``requires_grad_(True)``
-        # on its scheduled params (see ``calib.py`` / ``tracks_calib.py``),
+        # ``update_step_train_batch_start`` sets ``requires_grad_(True)``
+        # on its scheduled params (every step in ``calib.py``, on the first
+        # step and at the start step in ``tracks_calib.py``),
         # which would silently unfreeze them the batch after
         # ``_apply_component_only_freeze`` ran. Skip the step for any
         # WHOLE-frozen component. (Per-track frozen layers are not
@@ -3882,7 +4822,8 @@ class GaussiansComposite(BaseModel, CompositeModel):
         if not self._distillation_active:
             # Retire on every rank before any local empty/no-donor decision or
             # tensor replacement, including independent and cuboid-local pools.
-            if self.gaussians_strategy.may_mutate_topology_at(global_step):
+            topology_update = self.gaussians_strategy.may_mutate_topology_at(global_step)
+            if topology_update:
                 self._invalidate_fused_gather_generation_plan()
             for child in self.get_base_model_children():
                 with ScopedTimer(f"{child.__class__.__name__}/update_step_train_batch_end"):
@@ -3892,8 +4833,17 @@ class GaussiansComposite(BaseModel, CompositeModel):
                     node.update_step_train_batch_end(epoch, global_step, batch, system, **kwargs)
             with ScopedTimer(f"{self.gaussians_strategy.__class__.__name__}/update_step_train_batch_end"):
                 self.gaussians_strategy.update_step_train_batch_end(
-                    epoch, global_step, batch, system, self.gaussians_nodes, **kwargs
+                    epoch,
+                    global_step,
+                    batch,
+                    system,
+                    self.gaussians_nodes,
+                    parameter_constraint=system._apply_training_constraints,
+                    **kwargs,
                 )
+
+            if topology_update:
+                system._apply_training_constraints()
 
         # Every Gaussian mutation is complete.  A rare metadata refresh can
         # overlap the scalar logging below and is consumed by the next forward.
@@ -3944,15 +4894,14 @@ class GaussiansComposite(BaseModel, CompositeModel):
             gaussians_node = self.gaussians_nodes[node_id]
             per_node_optims.extend(gaussians_node.configure_optimizers(name_prefix=node_id))
 
-        # Seed each SelectiveAdam's selective_enabled from config so the very first step
-        # (before GaussiansSystem._sync_selective_enabled runs) already has the right flag.
+        # Seed every parameter group before the first training-step synchronization.
         for entry in per_node_optims:
             opt = entry["optimizer"]
             if isinstance(opt, SelectiveAdam):
-                group = classify_gaussian_optimizer_group(opt.param_groups)
-                selective_enabled = self._initial_selective_enabled(group)
-                opt.selective_enabled = selective_enabled
                 for param_group in opt.param_groups:
+                    group = classify_gaussian_optimizer_group([param_group])
+                    selective_enabled = self._initial_selective_enabled(group)
+                    SelectiveAdam.set_group_selective(param_group, selective_enabled)
                     param_name = str(param_group.get("name", "?"))
                     log.info(
                         "Optimizer/selective_adam/%s: selective_enabled=%s",
@@ -4029,6 +4978,16 @@ class GaussiansComposite(BaseModel, CompositeModel):
 
         """
         self._segment_tables = {}
+        # Model-owned collector specialization; None until batch collection is first requested.
+        self._camera_batch_collector: SlangGaussianParameterCollector | None = None
+        # Layer-keyed static collection results, retaining their device tensor allocations.
+        self._camera_batch_static_cache: dict[str, collect.CollectorResult] = {}
+        # At most two camera-major scratch layouts; None disables assembly reuse.
+        self._camera_batch_assembly_cache: OrderedDict[tuple, _CameraBatchAssembly] | None = None
+        # Layer-keyed fixed parameter repetitions, guarded by source identity and tensor version.
+        self._camera_batch_parameter_cache: dict[str, CameraBatchParameterCache] = {}
+        # CUDA stream associated with collection caches; None until the first CUDA collect.
+        self._camera_batch_collect_stream: torch.cuda.Stream | None = None
         self._static_collect_cache: Optional[collect.CollectorResult] = None
         # CUDA stream the cached tensors were allocated on, so a later use from a
         # different stream can record itself against them (see _record_cache_stream).
@@ -4062,7 +5021,7 @@ class GaussiansComposite(BaseModel, CompositeModel):
         """The renderer that will consume this sensor's collect."""
         return getattr(self, "_camera_renderer" if is_camera else "_lidar_renderer", None)
 
-    def _sensor_render_honors_fold(self, is_camera: bool) -> bool:
+    def _sensor_render_honors_fold(self, is_camera: bool, requested_outputs: RequestedOutputs = EVERY_OUTPUT) -> bool:
         """Whether this sensor's renderer will honor a band-0 fold this frame.
 
         The renderer owns the predicate; the collector only supplies the collected
@@ -4083,7 +5042,25 @@ class GaussiansComposite(BaseModel, CompositeModel):
             sensor_extra_signal_dim=(
                 layers_config.camera_extra_signal_dim if is_camera else layers_config.lidar_extra_signal_dim
             ),
+            requested_outputs=requested_outputs,
         )
+
+    def _full_frame_pixel_coords_and_resolution(
+        self, width: int, height: int, device: torch.device
+    ) -> tuple[torch.Tensor, tuple[int, int]]:
+        """Return full-frame pixel coordinates and resolution, reused while the resolution and stream are unchanged."""
+        stream = torch.cuda.current_stream(device) if device.type == "cuda" else None
+        key = (width, height, device, stream)
+        cached = self._full_frame_pixel_coords
+        if cached is not None and cached[0] == key:
+            return cached[1], cached[2]
+        subsample = RectSubsampled.from_subsample(
+            original_width=width, original_height=height, width=width, height=height
+        )
+        pixel_coords = subsample.pixel_coordinates(device=device)
+        resolution = subsample.downsampled_resolution()
+        self._full_frame_pixel_coords = (key, pixel_coords, resolution)
+        return pixel_coords, resolution
 
     def _record_cache_stream(self, cache: collect.CollectorResult) -> None:
         """Keep the cached tensors alive across a stream switch.
@@ -4113,6 +5090,27 @@ class GaussiansComposite(BaseModel, CompositeModel):
             self._invalidate_collect_caches()
         return super().train(mode)
 
+    def _static_collect_cache_enabled(self, layer_indices: Optional[List[int]], combined_sensor_forward: bool) -> bool:
+        """Whether a collect with these layer indices takes the static-layer cache path.
+
+        The predicate ``_collect_maybe_static_cached`` branches on, also read by
+        ``_collect_gaussian_parameters_with_segment_plan`` before it builds the layer data (a
+        geometry-only collect is turned into a full one on the cached path).
+        """
+        # A bare composite may carry no renderer config at all; fall through to the
+        # dense collect rather than assuming one.
+        renderer_cfg = getattr(getattr(self, "config", None), "renderer", None)
+        return bool(
+            getattr(renderer_cfg, "cache_static_gaussians", False)
+            # not self.training rather than a grad check alone: the controller
+            # distillation step runs under no_grad on a combined camera+lidar batch,
+            # where the shared buffer would be written by both sensors.
+            and not self.training
+            and not torch.is_grad_enabled()
+            and not combined_sensor_forward
+            and layer_indices is None
+        )
+
     def _collect_maybe_static_cached(
         self,
         layers_data,
@@ -4120,6 +5118,9 @@ class GaussiansComposite(BaseModel, CompositeModel):
         is_camera: bool = False,
         combined_sensor_forward: bool = False,
         selections: Optional[Sequence[np.ndarray]] = None,
+        construction_edits: bool = False,
+        geometry_only: bool = False,
+        requested_outputs: RequestedOutputs = EVERY_OUTPUT,
     ) -> tuple[collect.CollectorResult, Optional[SegmentPlan], Optional[list[np.ndarray]]]:
         """Collect with static-layer caching (the cache_static_gaussians path).
 
@@ -4134,6 +5135,12 @@ class GaussiansComposite(BaseModel, CompositeModel):
         drawn through its ranges either way. Returns the collected rows, the draw plan
         (``None`` when every row is live), and the rows this frame wrote per layer
         (``None`` on the dense path, where that is every row).
+
+        ``geometry_only`` acts on the dense collect only. The cached path's buffer is shared by
+        both sensors and must hold every field for the camera, so
+        ``_collect_gaussian_parameters_with_segment_plan`` turns a lidar collect that takes the
+        cached path into a full one (the same geometry either way) before it builds the layer
+        data; reaching the cached path with ``geometry_only`` is a caller error.
         """
         layers = layers_data.layers
         layer_sizes = [int(ld.positions.shape[0]) for ld in layers]
@@ -4179,19 +5186,20 @@ class GaussiansComposite(BaseModel, CompositeModel):
         sensor_renderer = self._renderer_for_sensor(is_camera)
         if sensor_renderer is not None:
             sensor_renderer._fourier_fold_ref = None
-        # A bare composite may carry no renderer config at all; fall through to the
-        # dense collect rather than assuming one.
         renderer_cfg = getattr(getattr(self, "config", None), "renderer", None)
-        cache_enabled = (
-            getattr(renderer_cfg, "cache_static_gaussians", False)
-            # not self.training rather than a grad check alone: the controller
-            # distillation step runs under no_grad on a combined camera+lidar batch,
-            # where the shared buffer would be written by both sensors.
-            and not self.training
-            and not torch.is_grad_enabled()
-            and not combined_sensor_forward
-            and layer_indices is None
+        # Barrier actors remain SH layers, but edited parameters are not
+        # functions of checkpoint tensors alone. Keep edited frames out of
+        # the unedited static cache, including consecutive same-size edits.
+        # (_collect_gaussian_parameters_with_segment_plan asks the predicate without the
+        # edits, so such a frame's geometry-only collect has already become a full one.)
+        cache_enabled = not construction_edits and self._static_collect_cache_enabled(
+            layer_indices, combined_sensor_forward
         )
+        if cache_enabled and geometry_only:
+            raise RuntimeError(
+                "a geometry-only collect reached the static-layer cache, whose buffer both sensors share; "
+                "_collect_gaussian_parameters_with_segment_plan must turn it into a full collect first"
+            )
         if not cache_enabled:
             # Log once per process: a combined forward silently costing the cache is
             # worth knowing about, since today only training builds one.
@@ -4205,7 +5213,16 @@ class GaussiansComposite(BaseModel, CompositeModel):
                     "falling back to the dense collect for both sensors."
                 )
                 GaussiansComposite._logged_combined_forward_cache = True  # type: ignore[attr-defined]
-            return self.collector.collect(layers_data, layer_indices=layer_indices, segments=None), None, None
+            return (
+                self.collector.collect(
+                    layers_data,
+                    layer_indices=layer_indices,
+                    segments=None,
+                    geometry_only=geometry_only,
+                ),
+                None,
+                None,
+            )
 
         def _holistic_fourier_foldable(i, ld) -> bool:
             # Static SH layer with Fourier temporal features under a holistic time
@@ -4245,7 +5262,7 @@ class GaussiansComposite(BaseModel, CompositeModel):
             # Only a single folded layer is supported, and it needs the frame
             # timestamp; anything else re-collects those layers per frame instead.
             fold_ids = []
-        if fold_ids and not self._sensor_render_honors_fold(is_camera):
+        if fold_ids and not self._sensor_render_honors_fold(is_camera, requested_outputs):
             # This sensor's render would drop the fold, so folding here would render a
             # stale band-0. Leave the layer in variant_ids for a real dense per-frame
             # collect -- the fallback, not the divergence backstop in renderers.py.
@@ -4355,6 +5372,32 @@ class GaussiansComposite(BaseModel, CompositeModel):
 
         return result, draw_plan, written
 
+    @staticmethod
+    def _transform_actor_tracks(
+        cuboid_tracks: CuboidTracks,
+        track_transform_ids: list[str],
+        track_transforms: torch.Tensor,
+    ) -> CuboidTracks:
+        """Apply track-local pose deltas consistently to rigid and barrier actors."""
+        if len(track_transform_ids) != len(track_transforms):
+            raise ValueError("Actor transform IDs and poses must have the same length")
+        pose_deltas = se3_matrix_to_tquat(
+            torch.eye(4, device=cuboid_tracks.device)
+            .unsqueeze(0)
+            .expand(cuboid_tracks.tracks_data.tracks_poses.shape[0], -1, -1)
+        )
+        track_indices: dict[str, int] = {}
+        for index, track_id in enumerate(cuboid_tracks.tracks_id):
+            track_indices.setdefault(track_id, index)
+        for track_id, transform in zip(track_transform_ids, track_transforms):
+            track_index = track_indices.get(track_id)
+            if track_index is not None:
+                start, count = cuboid_tracks.tracks_packinfo[track_index]
+                pose_deltas[int(start) : int(start + count)] = transform
+        return CuboidTracks.Ops.transform_with_delta_poses(
+            cuboid_tracks, lt.SE3.InitFromVec(pose_deltas), left_multiply=False
+        )
+
     def _collect_gaussian_parameters_with_segment_plan(
         self,
         rendering_data: RenderingData,
@@ -4366,16 +5409,30 @@ class GaussiansComposite(BaseModel, CompositeModel):
         frustum_cull: Optional[collect.TracksFrustumCullData] = None,
         gathered_parameters: Optional[GatheredGaussianParameters] = None,
         is_camera: bool = False,
+        visibility_slice_key: Optional[str] = None,
         sensor_name: str = "cam",
         combined_sensor_forward: bool = False,
         build_segment_plan: bool = False,
+        geometry_only: bool = False,
+        requested_outputs: RequestedOutputs = EVERY_OUTPUT,
+        actor_scope_track_ids: Optional[List[str]] = None,
     ) -> tuple[dict[str, torch.Tensor], SegmentPlan | None]:
         """Collects gaussian parameters from all nodes.
+
+        ``visibility_slice_key`` selects which DDP local->global scene_data mapping this collection
+        populates: ``"lidar"`` targets ``_visibility_local_ranges_lidar`` (the ``lidar_layers`` split's
+        LiDAR subset), and ``None`` targets the shared ``_visibility_local_ranges`` (camera, or both
+        sensors when they render the same node set).
 
         ``is_camera`` selects which sensor's renderer the static-layer cache asks
         about band-0 fold eligibility, and which renderer receives the resulting fold.
         ``sensor_name`` labels the collected-layout record this publishes for the
         matching ``_render_collected`` call (see ``_collected_edit_layouts``).
+        ``geometry_only`` collects the geometry only (see ``GaussianParameterCollector.collect``);
+        the appearance fields of the result are stand-ins that carry no data. Such a collect skips
+        the layers' ``post_process`` (only the rigid layer's track albedo has one, and it edits the
+        features). With asset-edit overrides installed (they edit the collected features in place) and
+        on the static-layer cache path it runs as a full collect.
 
         The returned dictionary uses Gaussian rows on axis 0. The optional plan selects
         ranges on the same axis.
@@ -4409,6 +5466,25 @@ class GaussiansComposite(BaseModel, CompositeModel):
             "sparse_segments cannot plan a subset of the Gaussian nodes"
         )
 
+        # The static-layer cache (inference) shares one buffer between the sensors, which must hold
+        # every field for the camera: a collect that takes it stays a full one, with the
+        # post-processes, exactly as with model.lidar_collect=full.
+        if geometry_only and self._static_collect_cache_enabled(layer_indices, combined_sensor_forward):
+            geometry_only = False
+        # Installed asset-edit overrides edit the collected features in place, which a geometry-only
+        # collect does not produce. The leaf travels with the checkpoint into rendering and serving,
+        # where the overrides are installed, so such a collect falls back to a full one (always
+        # correct, as on the cache path above) instead of failing every frame.
+        if geometry_only and self._edit_overrides is not None:
+            geometry_only = False
+            if not self._geometry_only_edit_fallback_logged:
+                self._geometry_only_edit_fallback_logged = True
+                log.warning(
+                    "model.lidar_collect=geometry_only is set, but asset-edit overrides are installed: the %r "
+                    "collect runs as a full collect while they are installed (logged once)",
+                    sensor_name,
+                )
+
         # Scene-data slicing is a training/optimizer contract: visibility and
         # cumulated_weights are only read by SelectiveAdam and the
         # visibility_filter losses. No entrypoint reaches this with a tracks
@@ -4420,6 +5496,8 @@ class GaussiansComposite(BaseModel, CompositeModel):
         world_size = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
         world_rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
         should_slice_scene_data = is_training_batch and world_size > 1
+        # Which per-sensor range slot this collection populates (see `visibility_slice_key`).
+        slice_into_lidar_slot = visibility_slice_key == "lidar"
         visibility_local_ranges: list[tuple[int, int]] = []
 
         frame_start_us, frame_end_us = BaseGaussianModel.get_frame_window(rendering_data)
@@ -4452,6 +5530,11 @@ class GaussiansComposite(BaseModel, CompositeModel):
         # Gaussian rows. These maps are local so the next view/edit prepares fresh motion.
         prepared_motions: dict[RigidGaussianModel, PreparedRigidMotion] = {}
         owner_edits: dict[RigidGaussianModel, LayerTrackIds.Edit | None] = {}
+        construction_actor_tracks = (
+            self.get_construction_actor_tracks_by_layer()
+            if edited_cuboid_tracks is not None or track_transform_ids is not None
+            else {}
+        )
         # Prepare each selected layer's owner once for this sensor view, before
         # collecting any Gaussian rows. An owner need not itself be selected.
         for node_id in gaussian_nodes:
@@ -4459,12 +5542,43 @@ class GaussiansComposite(BaseModel, CompositeModel):
 
             tracks_edit = None
             prepared_motion = None
+            if isinstance(gaussians, ConstructionBarriersGaussianModel) and node_id in construction_actor_tracks:
+                if edited_cuboid_tracks is not None:
+                    tracks_edit = gaussians.create_tracks_edit_from_cuboid_tracks(
+                        edited_cuboid_tracks, scope_track_ids=actor_scope_track_ids
+                    )
+                    # Legacy unmatched owners retain their captured geometry.
+                    if actor_scope_track_ids is None and tracks_edit is not None and tracks_edit.mapping.numel() == 0:
+                        tracks_edit = None
+                if track_transform_ids is not None:
+                    barrier_tracks = (
+                        tracks_edit.cuboid_tracks if tracks_edit is not None else construction_actor_tracks[node_id]
+                    )
+                    # Vehicle-only transforms must not turn this static SH layer
+                    # into an edited layer or bypass the scene's static cache.
+                    if any(track_id in barrier_tracks.tracks_id for track_id in track_transform_ids):
+                        adjusted_tracks = self._transform_actor_tracks(
+                            barrier_tracks, track_transform_ids, unpack_optional(track_transforms)
+                        )
+                        tracks_edit = gaussians.create_tracks_edit_from_cuboid_tracks(adjusted_tracks)
             if isinstance(gaussians, RigidGaussianModel):
                 source = gaussians.get_motion_source()
                 if source not in prepared_motions:
-                    if edited_cuboid_tracks is not None:
-                        tracks_edit = source.create_tracks_edit_from_cuboid_tracks(edited_cuboid_tracks)
-                    if track_transform_ids is not None:
+                    if edited_cuboid_tracks is not None and (actor_scope_track_ids is not None or not source.is_static):
+                        tracks_edit = (
+                            source.create_tracks_edit_from_cuboid_tracks(edited_cuboid_tracks)
+                            if actor_scope_track_ids is None
+                            else source.create_tracks_edit_from_cuboid_tracks(
+                                edited_cuboid_tracks, scope_track_ids=actor_scope_track_ids
+                            )
+                        )
+                    # No selected poses means there is nothing to transform: keep
+                    # omission-only scope intact and avoid touching an empty SE3.
+                    if (
+                        track_transform_ids is not None
+                        and source.cuboid_tracks.n_tracks > 0
+                        and (tracks_edit is None or tracks_edit.mapping.numel() > 0)
+                    ):
                         # Supplied edited trajectories are authoritative. Only a
                         # transform-only request starts from calibrated owner motion.
                         cuboid_tracks = (
@@ -4477,26 +5591,14 @@ class GaussiansComposite(BaseModel, CompositeModel):
                             if tracks_edit is not None
                             else torch.arange(cuboid_tracks.n_tracks, device=cuboid_tracks.device)
                         )
-                        pose_deltas = se3_matrix_to_tquat(
-                            torch.eye(4, device=cuboid_tracks.device)
-                            .unsqueeze(0)
-                            .expand(cuboid_tracks.tracks_data.tracks_poses.shape[0], -1, -1)
+                        adjusted_tracks = self._transform_actor_tracks(
+                            cuboid_tracks, track_transform_ids, unpack_optional(track_transforms)
                         )
-                        track_indices: dict[str, int] = {}
-                        for index, track_id in enumerate(cuboid_tracks.tracks_id):
-                            track_indices.setdefault(track_id, index)
-                        for track_transform_id, track_transform in zip(
-                            track_transform_ids, unpack_optional(track_transforms)
-                        ):
-                            track_index = track_indices.get(track_transform_id)
-                            if track_index is not None:
-                                pack_info = cuboid_tracks.tracks_data.tracks_packinfo[track_index]
-                                pose_deltas[int(pack_info[0]) : int(pack_info[0] + pack_info[1])] = track_transform
-
-                        adjusted_tracks = CuboidTracks.Ops.transform_with_delta_poses(
-                            cuboid_tracks, lt.SE3.InitFromVec(pose_deltas), left_multiply=False
+                        tracks_edit = LayerTrackIds.Edit(
+                            cuboid_tracks=adjusted_tracks,
+                            mapping=mapping,
+                            scope_mapping=tracks_edit.scope_mapping if tracks_edit is not None else None,
                         )
-                        tracks_edit = LayerTrackIds.Edit(cuboid_tracks=adjusted_tracks, mapping=mapping)
 
                     # Attribute preparation to the owner even when only its lights are selected.
                     source_layer_id = node_id if source is gaussians else gaussians.config.motion_source_layer
@@ -4576,8 +5678,11 @@ class GaussiansComposite(BaseModel, CompositeModel):
                 # Multi-GPU: compute this rank's contiguous range within the all-gathered layer.
                 # evenly_divisible_all_gather produces contiguous blocks [rank0 | rank1 | ...],
                 # so rank R's portion starts at sum(counts[:R]) within the layer.
-                # Skip if already computed (ranges are identical across camera/lidar collections).
-                if should_slice_scene_data and self._visibility_local_ranges is None:
+                # Skip if already computed (ranges are identical across collections targeting the same slot).
+                current_slot = (
+                    self._visibility_local_ranges_lidar if slice_into_lidar_slot else self._visibility_local_ranges
+                )
+                if should_slice_scene_data and current_slot is None:
                     device = layer_data.positions.device
                     all_counts = self._resolve_visibility_counts(
                         node_id=node_id,
@@ -4603,11 +5708,18 @@ class GaussiansComposite(BaseModel, CompositeModel):
                         additional_gaussian_parameters[name].append(value[0])
             offsets.append(offset)
 
-        # Store local ranges for multi-GPU visibility/cumulated_weights compaction.
-        # This is used by forward_gaussians to compact renderer scene_data back to local rank size.
-        # Only set on the first call; subsequent calls (e.g., lidar after camera) reuse the existing mapping.
-        if self._visibility_local_ranges is None and visibility_local_ranges:
-            self._visibility_local_ranges = tuple(visibility_local_ranges)
+        # Store local ranges for multi-GPU scene-data compaction. Used by forward_gaussians to compact
+        # renderer scene_data back to local rank size. Each slot is set on the first collection that targets
+        # it; a later collection with the same node set (e.g. lidar after camera outside the split) reuses
+        # the existing ranges. Under the `lidar_layers` split the two sensors target different slots, so both
+        # get their own ranges.
+        current_slot = self._visibility_local_ranges_lidar if slice_into_lidar_slot else self._visibility_local_ranges
+        if current_slot is None and visibility_local_ranges:
+            new_ranges = tuple(visibility_local_ranges)
+            if slice_into_lidar_slot:
+                self._visibility_local_ranges_lidar = new_ranges
+            else:
+                self._visibility_local_ranges = new_ranges
 
         # Handed to the override hook by _render_collected. Keyed BY SENSOR and consumed
         # (popped) there: a combined camera+lidar forward runs both collects before either
@@ -4631,10 +5743,22 @@ class GaussiansComposite(BaseModel, CompositeModel):
                 is_camera=is_camera,
                 combined_sensor_forward=combined_sensor_forward,
                 selections=segment_selections if build_segment_plan else None,
+                construction_edits=any(
+                    isinstance(self.gaussians_nodes[node_id], ConstructionBarriersGaussianModel)
+                    and collection_contexts[node_id].tracks_edit is not None
+                    for node_id in gaussian_nodes
+                ),
+                geometry_only=geometry_only,
+                requested_outputs=requested_outputs,
             )
 
         for i, node_id in enumerate(gaussian_nodes):
             gaussians = self.gaussians_nodes[node_id]
+
+            if geometry_only:
+                # Every layer's post_process touches appearance only: _check_lidar_collect_geometry_only
+                # refuses any other where the leaf resolves.
+                continue
 
             # post_process reads back what the collect wrote, so it gets the same row
             # list. Handing it the whole layer on a windowed frame would re-apply the
@@ -4680,6 +5804,7 @@ class GaussiansComposite(BaseModel, CompositeModel):
         gathered_parameters: Optional[GatheredGaussianParameters] = None,
         is_camera: bool = False,
         sensor_name: str = "cam",
+        actor_scope_track_ids: Optional[List[str]] = None,
     ) -> dict[str, torch.Tensor]:
         """Dict-only view of ``_collect_gaussian_parameters_with_segment_plan``.
 
@@ -4693,6 +5818,7 @@ class GaussiansComposite(BaseModel, CompositeModel):
             track_transform_ids=track_transform_ids,
             track_transforms=track_transforms,
             edited_cuboid_tracks=edited_cuboid_tracks,
+            actor_scope_track_ids=actor_scope_track_ids,
             frustum_cull=frustum_cull,
             gathered_parameters=gathered_parameters,
             is_camera=is_camera,
@@ -4917,20 +6043,6 @@ class GaussiansComposite(BaseModel, CompositeModel):
                     [gaussian_node.cuboid_tracks, inserted_cuboid_tracks]
                 )
                 fallback_obj_track_ids = LayerTrackIds(config=self.obj_track_ids[fallback_layer_id].config)
-                fallback_obj_track_ids.initialize_from_tracks(concatenated_cuboid_tracks)
-                fallback_track_ids = unpack_optional(fallback_obj_track_ids.track_ids)
-                if track_id not in fallback_track_ids:
-                    fallback_track_ids.append(track_id)
-                    fallback_obj_track_ids.global_unique_track_idx = torch.cat(
-                        [
-                            unpack_optional(fallback_obj_track_ids.global_unique_track_idx),
-                            torch.tensor(
-                                [concatenated_cuboid_tracks.tracks_id.index(track_id)],
-                                device=concatenated_cuboid_tracks.device,
-                                dtype=torch.long,
-                            ),
-                        ]
-                    )
                 insertion_plans.append(
                     _AssetInsertionPlan(
                         layer_id=fallback_layer_id,
@@ -4942,7 +6054,17 @@ class GaussiansComposite(BaseModel, CompositeModel):
 
         # All candidate layers must accept the topology change before any
         # calibration, track table, Gaussian parameter, or cache is mutated.
+        global_track_indices = {value: index for index, value in enumerate(concatenated_cuboid_tracks.tracks_id)}
         for plan in insertion_plans:
+            # Filters decide which layer accepts the NEW actor, not whether
+            # previous fallback actors still exist. Keep the owner's complete
+            # track order when another cone or an ordinary vehicle is inserted.
+            plan.obj_track_ids.track_ids = list(plan.layer_cuboid_tracks.tracks_id)
+            plan.obj_track_ids.global_unique_track_idx = torch.tensor(
+                [global_track_indices[value] for value in plan.obj_track_ids.track_ids],
+                device=concatenated_cuboid_tracks.device,
+                dtype=torch.long,
+            )
             plan.gaussian_node.validate_external_gaussian_topology_edit("asset insertion")
 
         # Materialize every layer and validate every collector table before publishing
@@ -5130,6 +6252,7 @@ class GaussiansComposite(BaseModel, CompositeModel):
         export_dir: Path,
         format: GaussianExportFormat = GaussianExportFormat._3DGS,
         percentage_gaussians: float = 100,
+        include_lidar_layers: bool = False,
     ) -> None:
         """
         Exports point clouds (PLY files) in the original 3DGS format or in the 3DGRT format for each node.
@@ -5146,25 +6269,50 @@ class GaussiansComposite(BaseModel, CompositeModel):
                 Default is GaussianExportFormat._3DGS.
             percentage_gaussians (float, optional): The percentage (0, 100] of gaussians to export.
                 Allows for subsampling the exported gaussians. Default is 100 (all gaussians).
+            include_lidar_layers (bool, optional): Also export the Simuli ``lidar_layers``, which are rendered
+                for LiDAR only and are not part of the camera scene. Default is False.
 
         Returns:
             None
 
         """
+        lidar_only_layers = set(self.config.lidar_layers or ())
+        skipped = sorted(lidar_only_layers & set(self.gaussians_nodes)) if not include_lidar_layers else []
+        if skipped:
+            log.info(f"Not exporting LiDAR-only layers {skipped} (pass include_lidar_layers to export them)")
         for key, gaussian_node in self.gaussians_nodes.items():
+            if key in skipped:
+                continue
             if isinstance(gaussian_node, SHGaussianModel):
                 gaussian_node.export_ply(export_dir / key, format=format, percentage_gaussians=percentage_gaussians)
 
     @ScopedTimer("GaussiansComposite/get_updated_cuboid_tracks")
     @torch.no_grad()
     def get_updated_cuboid_tracks(self) -> CuboidTracks:
-        """return the updated tracks of every primitives"""
+        """Return the calibrated actor registry, including model-only static barriers."""
+        return self._get_actor_cuboid_tracks(calibrated=True)
+
+    @torch.no_grad()
+    def get_actor_edit_cuboid_tracks(self, *, include_static: bool = False) -> CuboidTracks:
+        """Return edit metadata without calibrating poses the request overwrites.
+
+        Explicit scopes can address static rigid owners without broadening the
+        legacy actor-discovery registry.
+        """
+        return self._get_actor_cuboid_tracks(calibrated=False, include_static=include_static)
+
+    def _get_actor_cuboid_tracks(self, *, calibrated: bool, include_static: bool = False) -> CuboidTracks:
         updated_cuboid_tracks = []
-        for gaussian_node in self.gaussians_nodes.values():
-            if (
+        construction_actor_tracks = self.get_construction_actor_tracks_by_layer()
+        for node_id, gaussian_node in self.gaussians_nodes.items():
+            if isinstance(gaussian_node, ConstructionBarriersGaussianModel):
+                if node_id not in construction_actor_tracks:
+                    continue
+                tracks = construction_actor_tracks[node_id]
+            elif (
                 isinstance(gaussian_node, RigidGaussianModel)
                 and gaussian_node.owns_tracks
-                and not gaussian_node.is_static
+                and (include_static or not gaussian_node.is_static)
             ):
                 # The node's own tracks — NOT a recomputed layer subset:
                 # under component-only per-track selection the node (and
@@ -5173,13 +6321,79 @@ class GaussiansComposite(BaseModel, CompositeModel):
                 # node.cuboid_tracks and the calib in sync. Feeding the
                 # full layer subset here would shape-mismatch the calib
                 # (and disabled tracks were never calibrated anyway).
-                updated_cuboid_tracks.append(gaussian_node.get_calibrated_cuboid_tracks())
+                tracks = gaussian_node.get_calibrated_cuboid_tracks() if calibrated else gaussian_node.cuboid_tracks
+            else:
+                continue
+            updated_cuboid_tracks.append(tracks)
 
         return (
             CuboidTracks.Ops.concatenate(updated_cuboid_tracks)
             if len(updated_cuboid_tracks) > 0
             else CuboidTracks.Factory.empty()
         )
+
+    def get_construction_actor_tracks_by_layer(self) -> dict[str, CuboidTracks]:
+        """Build an unambiguous construction registry once per scene topology.
+
+        Legacy dynamic @source variants keep their existing behavior. If a
+        construction layer has invalid metadata or overlaps another owner's ID
+        space, do not advertise or edit that layer: retain its original SH
+        rendering instead of failing every edited frame or moving the wrong
+        object. Repairing/reloading metadata re-enables it. Other layers remain
+        editable. No Gaussian rows or training metadata are modified here.
+        """
+        barriers = {
+            node_id: node
+            for node_id, node in self.gaussians_nodes.items()
+            if isinstance(node, ConstructionBarriersGaussianModel)
+        }
+        if not barriers:
+            return {}
+        dynamic_ids = tuple(
+            (node_id, tuple(node.cuboid_tracks.tracks_id))
+            for node_id, node in self.gaussians_nodes.items()
+            if isinstance(node, RigidGaussianModel) and node.owns_tracks and not node.is_static
+        )
+        key = dynamic_ids, tuple((node_id, node.get_actor_registry_key()) for node_id, node in barriers.items())
+        cached = getattr(self, "_construction_actor_registry_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+
+        def canonical(track_id: str) -> str:
+            cleaned = DataSourceSummary._clean_track_id_str(track_id)
+            return str(int(cleaned)) if cleaned.isdecimal() else cleaned
+
+        dynamic_clean_ids = {canonical(track_id) for _, ids in dynamic_ids for track_id in ids}
+        tracks_by_layer = {}
+        owners: dict[str, set[str]] = defaultdict(set)
+        for node_id, node in barriers.items():
+            try:
+                tracks = node.get_actor_cuboid_tracks()
+            except (ValueError, TypeError, KeyError, OverflowError) as error:
+                log.warning(
+                    "Construction layer %r is not editable/exported as actors: %s; retaining original rendering",
+                    node_id,
+                    error,
+                )
+                continue
+            tracks_by_layer[node_id] = tracks
+            for track_id in tracks.tracks_id:
+                owners[canonical(track_id)].add(node_id)
+        blocked_layers = {
+            node_id
+            for track_id, layer_ids in owners.items()
+            if track_id in dynamic_clean_ids or len(layer_ids) > 1
+            for node_id in layer_ids
+        }
+        for node_id in blocked_layers:
+            log.warning(
+                "Construction layer %r has ambiguous actor IDs; disabling its actor export/editing and "
+                "retaining original rendering. Repair the checkpoint IDs before editing this layer.",
+                node_id,
+            )
+            del tracks_by_layer[node_id]
+        self._construction_actor_registry_cache = (key, tracks_by_layer)
+        return tracks_by_layer
 
     def get_number_of_gaussians_per_track(self) -> dict[str, dict[str, int]]:
         """

@@ -1,0 +1,92 @@
+# @package _global_
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# position_lr_4e-5 with two changes: the colour-feature (features_albedo) rate the 20-band temporal-appearance option
+# intends, 0.0025 / 4, and a late anneal of the appearance group (optimizers.1: densities, features_albedo,
+# features_specular, rotations, scales and the extra signals): full rate until config step 20,000, then an exponential
+# decay to a tenth of it at config step 30,000 (the last third of the run). The position group is unchanged.
+#
+# Why the albedo rate: a preset that selects temporal_appearance fourier_features_dim_20 for the dynamic rigids and then
+# position_lr_4e-5 gets position_lr_4e-5's albedo rate of 0.0025, because this group comes later in the defaults list
+# and replaces the 20-band option's whole optimizer list. That undoes the 4x reduction the 20-band option makes for its
+# higher Fourier dimension (car2sim_6cam trains with it undone); this file restores it.
+#
+# Why the late anneal: in a shortened run (car2sim_15k, 15k optimizer steps) each vehicle track's temporal colour bands
+# get half the visits, and the constant rate leaves step noise on the smooth vehicle bodies: a frame-to-frame brightness
+# jitter of the whole body that the 30k reference does not have, worst on the easy vehicle-interior tiles of the side and
+# rear cameras. Lower constant rates remove only a third of it (x0.5) and saturate (x0.25); the late anneal keeps the
+# full rate while the brightness-over-time curves are fitted and removes the noise from the end state. Measured on six
+# clips against the same recipe without the anneal: dynamic-object tiles +0.37 to +1.43 dB (mean +0.96), vehicle tiles
+# mean +0.85, frame PSNR mean +0.035, +2 s per run; a second seed on one clip agrees (dynamic tiles +1.19). Decaying to a
+# hundredth, to 0.3, or starting at config step 15,000 each reads lower.
+#
+# Step units: the milestone and the decay length are config steps (written on the 30k-step scale; the trainer divides
+# them by training_step_scaling_factor with the rest of the schedule, so in car2sim_15k the anneal runs over trainer
+# steps 10,000 to 15,000).
+#
+# The full optimizer list is one atomic option because OmegaConf replaces
+# optimizer lists instead of merging individual parameter entries; keep the lists identical to
+# position_lr_4e-5 apart from the albedo rate and the appearance group's scheduler.
+
+model:
+  layers:
+    dynamic_rigids:
+      optimizers:
+        - name: fused_adam
+          args:
+            lr: 0.01
+            eps: 1.e-15
+            betas: [0.9, 0.99]
+          params:
+            positions:
+              args:
+                lr: 4e-5
+          scheduler:
+            name: ExponentialLR
+            interval: step
+            args:
+              gamma: ${calc_exp_lr_decay_rate:0.01,${mul:${trainer.max_epochs},${dataset.n_samples_per_epoch}}}
+        - name: fused_adam
+          args:
+            lr: 0.01
+            eps: 1.e-15
+            betas: [0.9, 0.99]
+          params:
+            densities:
+              args:
+                lr: 0.05
+            features_albedo:
+              args:
+                # 4x smaller for fourier_features_dim=20, as in temporal_appearance/fourier_features_dim_20.yaml.
+                lr: ${div:0.0025,4}
+            features_specular:
+              args:
+                lr: ${div:0.0025,20}
+            rotations:
+              args:
+                lr: 0.001
+            scales:
+              args:
+                lr: 0.005
+            extra_signal:
+              args:
+                lr: 0.01
+            camera_extra_signal:
+              args:
+                lr: 0.01
+            lidar_extra_signal:
+              args:
+                lr: 0.01
+          scheduler:
+            name: SequentialLR
+            interval: step
+            milestones: [20000]
+            schedulers:
+              - name: ConstantLR
+                args:
+                  factor: 1.0
+                  total_iters: 20000
+              - name: ExponentialLR
+                args:
+                  gamma: ${calc_exp_lr_decay_rate:0.1,10000}

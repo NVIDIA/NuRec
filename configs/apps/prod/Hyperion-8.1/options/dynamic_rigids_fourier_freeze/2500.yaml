@@ -1,0 +1,12 @@
+# @package _global_
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Keep temporal Fourier coefficients frozen for the first 2,500 trainer steps (optimizer steps; the trainer does not
+# divide this leaf by training_step_scaling_factor, so in a 15k-step run the bands then train for 12,500 steps instead
+# of the 5,000 that 10000.yaml leaves them).
+
+model:
+  layers:
+    dynamic_rigids:
+      fourier_freeze_until_step: 2_500

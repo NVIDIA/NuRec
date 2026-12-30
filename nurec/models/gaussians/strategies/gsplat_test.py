@@ -16,6 +16,7 @@ from nurec.models.gaussians.gaussians_model import BaseGaussianModel
 from nurec.models.gaussians.strategies.gsplat import GSplatStrategy
 from nurec.models.gaussians.strategies.test_utils import make_trainer_cfg
 from nurec.models.nn_extensions import TypedModuleDict
+from nurec.utils.optim import OptimizerLRSchedulerConfig
 
 
 class _GaussianNode(torch.nn.Module):
@@ -178,6 +179,7 @@ class TestGSplatPermuteGaussianRows(unittest.TestCase):
 
 class _OpsGaussianNode(torch.nn.Module):
     row_ids: torch.Tensor
+    deformation_optimizers: list[OptimizerLRSchedulerConfig]
 
     def raise_if_publication_failed(self) -> None:
         BaseGaussianModel.raise_if_publication_failed(cast(BaseGaussianModel, self))
@@ -227,6 +229,12 @@ class _OpsGaussianNode(torch.nn.Module):
 
     def get_scales(self) -> torch.Tensor:
         return self.scales.exp()
+
+    def get_mcmc_row_parameters(self) -> dict[str, nn.Parameter]:
+        return {name: value for name, value in self.get_parameters().items() if isinstance(value, nn.Parameter)}
+
+    def get_parameters(self) -> dict[str, torch.Tensor]:
+        return {name: getattr(self, name) for name in ("positions", "scales", "rotations", "densities")}
 
     def get_additional_buffers(self) -> dict[str, torch.Tensor]:
         return {"row_ids": self.row_ids}
@@ -829,3 +837,449 @@ class TestGSplatOpsIntegration(unittest.TestCase):
                     _make_ops_strategy(model)
                 # Excluded layers never enter gsplat's storage-specific operations.
                 _make_ops_strategy(model, exclude_layer_ids=["included"])
+
+    def test_common_adapter_completes_default_updates(self) -> None:
+        from nurec.models.gaussians.strategies.gsplat import _LayerScene
+        from nurec.models.gaussians.strategies.gsplat_adapter import run_densification
+
+        model = _OpsGaussianNode()
+        host = _make_ops_strategy(model)
+        state = host._gsplat_state("included", stage=True)
+        result = run_densification(
+            host._gsplat_default,
+            cast(BaseGaussianModel, model),
+            host._update_param_with_optimizer,
+            state,
+            1,
+            model_storage="row_aligned",
+            operation="prune",
+            scene=_LayerScene("included"),
+            publish_history=lambda: host._publish_gsplat_history("included", state),
+        )
+        self.assertEqual(result, 1)
+        self.assertEqual(model.get_num_gaussians(), 2)
+        self.assertEqual(host.densify_grad_norm_accum["included"].shape[0], 2)
+        self.assertEqual(model.hook_refresh_count, 1)
+        self.assert_optimizer_bound(model)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_common_adapter_completes_mcmc_relocation(self) -> None:
+        from gsplat.strategy import DensificationResult, MCMCStrategy
+
+        from nurec.models.gaussians.strategies.gsplat_adapter import bind_history, publish_history, run_densification
+
+        model = _OpsGaussianNode("cuda")
+        host = _make_ops_strategy(model)
+        algorithm = MCMCStrategy(min_opacity=0.2, cap_max=3, max_invisible_steps=2)
+        counters = nn.ParameterDict(
+            {"included": nn.Parameter(torch.tensor([2, 1, 1], device="cuda", dtype=torch.int32), requires_grad=False)}
+        )
+        histories = {"invisible_steps": counters}
+        state = bind_history(algorithm.initialize_state(), histories, "included")
+        result = run_densification(
+            algorithm,
+            cast(BaseGaussianModel, model),
+            host._update_param_with_optimizer,
+            state,
+            1,
+            model_storage="row_aligned",
+            publish_history=lambda: publish_history(state, histories, "included"),
+        )
+        assert isinstance(result, DensificationResult)
+        self.assertEqual(result.relocated, 1)
+        self.assertEqual(result.added, 0)
+        torch.testing.assert_close(counters["included"], torch.tensor([0, 1, 1], device="cuda", dtype=torch.int32))
+        self.assertIn(model.row_ids[0].item(), (1, 2))
+        self.assertEqual(model.get_num_gaussians(), 3)
+        self.assertEqual(model.hook_refresh_count, 1)
+        self.assert_optimizer_bound(model)
+        torch.stack([p.square().sum() for p in model.parameters()]).sum().backward()
+        model.optimizers[0]["optimizer"].step()
+        self.assertTrue(all(torch.isfinite(p).all() for p in model.parameters()))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_common_mcmc_layer_participation_and_caps(self) -> None:
+        from gsplat.strategy import DensificationResult, MCMCStrategy
+
+        from nurec.models.gaussians.strategies.gsplat import _LayerScene
+        from nurec.models.gaussians.strategies.gsplat_adapter import run_densification
+
+        for excluded, fixed, cap, expected_count in (
+            (False, False, 21, 21),
+            (False, True, 21, 20),
+            (False, False, 20, 20),
+            (False, False, 19, 20),
+            (True, False, 21, 20),
+        ):
+            with self.subTest(excluded=excluded, fixed=fixed, cap=cap):
+                model = _OpsGaussianNode("cuda", count=20)
+                host = _make_ops_strategy(model)
+                algorithm = MCMCStrategy(
+                    min_opacity=0.15,
+                    cap_max=cap,
+                    exclude_layer_ids=("included",) if excluded else (),
+                    fixed_count_layer_ids=("included",) if fixed else (),
+                )
+                result = run_densification(
+                    algorithm,
+                    cast(BaseGaussianModel, model),
+                    host._update_param_with_optimizer,
+                    algorithm.initialize_state(),
+                    1,
+                    model_storage="row_aligned",
+                    scene=_LayerScene("included"),
+                )
+                assert isinstance(result, DensificationResult)
+                self.assertEqual(result.relocated, 0 if excluded else 2)
+                self.assertEqual(model.get_num_gaussians(), expected_count)
+                self.assertEqual(len(model.row_ids), expected_count)
+                self.assert_optimizer_bound(model)
+
+    def test_common_adapter_rejects_missing_layer_identity_before_binding(self) -> None:
+        from gsplat.strategy import MCMCStrategy
+
+        from nurec.models.gaussians.strategies.gsplat_adapter import run_densification
+
+        model = _OpsGaussianNode()
+        host = _make_ops_strategy(model)
+        for algorithm in (host._gsplat_default, MCMCStrategy(fixed_count_layer_ids=("included",))):
+            with self.subTest(strategy=type(algorithm).__name__):
+                with patch.object(model, "get_additional_buffers", side_effect=AssertionError("must not bind")):
+                    with self.assertRaisesRegex(ValueError, "scene is required"):
+                        run_densification(
+                            algorithm,
+                            cast(BaseGaussianModel, model),
+                            host._update_param_with_optimizer,
+                            {},
+                            1,
+                            model_storage="row_aligned",
+                        )
+                model.raise_if_publication_failed()
+
+    def test_owner_entry_keeps_default_completion_and_history(self) -> None:
+        from nurec.models.gaussians.strategies.gsplat_adapter import run_densification_owners
+
+        models = {name: _OpsGaussianNode() for name in ("a", "b")}
+        hosts = {name: _make_ops_strategy(model) for name, model in models.items()}
+        states = {name: host._gsplat_state("included", stage=True) for name, host in hosts.items()}
+        result = run_densification_owners(
+            hosts["a"]._gsplat_default,
+            cast(Any, models),
+            hosts["a"]._update_param_with_optimizer,
+            states,
+            1,
+            model_storage={name: "row_aligned" for name in models},
+            operation="prune",
+            publish_history=lambda name: hosts[name]._publish_gsplat_history("included", states[name]),
+        )
+        self.assertEqual(result.pruned, 2)
+        for name, model in models.items():
+            self.assertEqual(model.get_num_gaussians(), 2)
+            torch.testing.assert_close(model.row_ids, torch.tensor([1, 2]))
+            self.assertEqual(hosts[name].densify_grad_norm_accum["included"].shape, (2, 1))
+            self.assert_optimizer_bound(model)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_owner_entry_mcmc_shared_relocation_installs_survivors_and_history(self) -> None:
+        from gsplat.strategy import MCMCStrategy
+
+        from nurec.models.gaussians.strategies.gsplat_adapter import (
+            bind_history,
+            publish_history,
+            run_densification_owners,
+        )
+
+        models = {"dead": _OpsGaussianNode("cuda", count=3), "live": _OpsGaussianNode("cuda", count=20)}
+        with torch.no_grad():
+            models["dead"].densities.fill_(torch.logit(torch.tensor(0.01)).item())
+            models["live"].densities.fill_(torch.logit(torch.tensor(0.8)).item())
+        algorithm = MCMCStrategy(min_opacity=0.1, max_invisible_steps=2)
+        history = nn.ParameterDict(
+            {
+                name: nn.Parameter(
+                    torch.ones(model.get_num_gaussians(), dtype=torch.int32, device="cuda"), requires_grad=False
+                )
+                for name, model in models.items()
+            }
+        )
+        histories = {"invisible_steps": history}
+        states = {name: bind_history(algorithm.initialize_state(), histories, name) for name in models}
+        host = _make_ops_strategy(models["live"])
+        result = run_densification_owners(
+            algorithm,
+            cast(Any, models),
+            host._update_param_with_optimizer,
+            states,
+            1,
+            model_storage={name: "row_aligned" for name in models},
+            operation="relocate",
+            generator=torch.Generator(device="cuda").manual_seed(8),
+            publish_history=lambda name: publish_history(states[name], histories, name),
+        )
+        self.assertEqual(result.relocated, 2)
+        self.assertEqual([models[name].get_num_gaussians() for name in ("dead", "live")], [1, 22])
+        torch.testing.assert_close(models["dead"].row_ids, torch.tensor([0], device="cuda"))
+        torch.testing.assert_close(history["dead"], torch.ones(1, dtype=torch.int32, device="cuda"))
+        torch.testing.assert_close(history["live"], torch.tensor([1] * 20 + [0, 0], dtype=torch.int32, device="cuda"))
+        for model in models.values():
+            self.assertEqual(len(model.row_ids), model.get_num_gaussians())
+            self.assert_optimizer_bound(model)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_track_owner_keeps_per_track_optimizer_slots_unchanged(self) -> None:
+        from gsplat.strategy import MCMCStrategy
+
+        from nurec.models.gaussians.strategies.gsplat_adapter import run_densification_owners
+
+        model = _OpsGaussianNode("cuda", count=8)
+        model.register_buffer("gaussian_cuboid_ids", torch.tensor([0, 0, 0, 1, 1, 1, 1, 1], device="cuda"))
+        # Deliberately match the Gaussian count: shape cannot identify row fields.
+        model.track_scales = nn.Parameter(torch.ones((8, 3), device="cuda"))
+        optimizer = model.optimizers[0]["optimizer"]
+        optimizer.add_param_group({"name": "track_scales", "params": [model.track_scales]})
+        model.track_scales.sum().backward()
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+        track_parameter = model.track_scales
+        track_state = optimizer.state[track_parameter]
+        track_values = track_parameter.detach().clone()
+        track_moments = {key: value.clone() for key, value in track_state.items()}
+        with torch.no_grad():
+            model.densities.copy_(
+                torch.logit(torch.tensor([0.01, 0.01, 0.01, 0.8, 0.01, 0.01, 0.01, 0.01], device="cuda")).reshape(-1, 1)
+            )
+        host = _make_ops_strategy(model)
+        algorithm = MCMCStrategy(
+            min_opacity=0.1, same_track_layer_ids=("tracked",), min_gaussians_per_track={"tracked": 2}
+        )
+        with patch.object(
+            model,
+            "get_additional_buffers",
+            side_effect=lambda: {"row_ids": model.row_ids, "gaussian_cuboid_ids": model.gaussian_cuboid_ids},
+        ):
+            result = run_densification_owners(
+                algorithm,
+                cast(Any, {"tracked": model}),
+                host._update_param_with_optimizer,
+                {"tracked": algorithm.initialize_state()},
+                1,
+                model_storage={"tracked": "row_aligned"},
+                operation="relocate",
+                generator=torch.Generator(device="cuda").manual_seed(4),
+            )
+        self.assertEqual(result.relocated, 4)
+        torch.testing.assert_close(model.row_ids[:4], torch.tensor([0, 1, 3, 4], device="cuda"))
+        torch.testing.assert_close(model.gaussian_cuboid_ids, torch.tensor([0, 0, 1, 1, 0, 1, 1, 1], device="cuda"))
+        self.assertIs(model.track_scales, track_parameter)
+        self.assertIs(optimizer.state[track_parameter], track_state)
+        torch.testing.assert_close(track_parameter, track_values)
+        for key, value in track_moments.items():
+            torch.testing.assert_close(track_state[key], value)
+        self.assert_optimizer_bound(model)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_temporal_owner_relocates_interleaved_tracks_without_replacing_columns(self) -> None:
+        from gsplat.strategy import MCMCStrategy
+
+        from nurec.models.gaussians.interpolated_table_gaussians import InterpolatedDeformationTable
+        from nurec.models.gaussians.strategies.gsplat_adapter import run_densification_owners
+
+        model = _OpsGaussianNode("cuda", count=4)
+        table = InterpolatedDeformationTable(
+            reference_positions=torch.zeros(4, 3, device="cuda"),
+            gaussian_cuboid_ids=torch.tensor([0, 0, 1, 1], device="cuda"),
+            track_timestamp_ranges_us=torch.tensor([[0, 200_000], [100_000, 300_000]], device="cuda"),
+            start_timestamp_us=0,
+            end_timestamp_us=300_000,
+            frame_period_us=100_000,
+            interpolation="linear_slerp",
+            storage_backend="frame_major",
+        )
+        with torch.no_grad():
+            for index in range(table.num_frames):
+                column = table.storage.gather_compressed_column(index)
+                column.values[:, :3] = column.row_indices[:, None].float() + index
+            model.densities.copy_(torch.logit(torch.tensor([0.8, 0.8, 0.01, 0.01], device="cuda"))[:, None])
+        table.apply_row_permutation(torch.tensor([2, 0, 3, 1], device="cuda"))
+        model.deformation_table = table
+        model.deformation_optimizers = []
+        model.register_buffer("gaussian_cuboid_ids", torch.tensor([1, 0, 1, 0], device="cuda"))
+        columns = {i: table.storage.gather_compressed_column(i).values for i in range(table.num_frames)}
+        host = _make_ops_strategy(model)
+        algorithm = MCMCStrategy(min_opacity=0.1, same_track_layer_ids=("tracked",), fixed_count_layer_ids=("tracked",))
+        with patch.object(
+            model,
+            "get_additional_buffers",
+            side_effect=lambda: {
+                "row_ids": model.row_ids,
+                "gaussian_cuboid_ids": model.gaussian_cuboid_ids,
+            },
+        ):
+            result = run_densification_owners(
+                algorithm,
+                cast(Any, {"tracked": model}),
+                host._update_param_with_optimizer,
+                {"tracked": algorithm.initialize_state()},
+                1,
+                model_storage={"tracked": "compressed_temporal"},
+                operation="densify",
+                generator=torch.Generator(device="cuda").manual_seed(8),
+            )
+        self.assertEqual((result.relocated, result.added), (2, 0))
+        torch.testing.assert_close(table.global_row_ids, torch.tensor([2, 0, 1, 3], device="cuda"))
+        torch.testing.assert_close(table.current_row_for_global_id, torch.tensor([1, 2, 0, 3], device="cuda"))
+        torch.testing.assert_close(model.gaussian_cuboid_ids, torch.tensor([1, 0, 0, 1], device="cuda"))
+        for index, original in columns.items():
+            column = table.storage.gather_compressed_column(index)
+            self.assertIs(column.values, original)
+            expected = (column.row_indices // 2 * 2).float() + index
+            torch.testing.assert_close(column.values[:, 0], expected)
+        self.assert_optimizer_bound(model)
+        model.raise_if_publication_failed()
+
+    def test_owner_entry_remaps_unoptimized_row_parameters(self) -> None:
+        from nurec.models.gaussians.strategies.gsplat_adapter import run_densification_owners
+
+        for requires_grad in (False, True):
+            with self.subTest(requires_grad=requires_grad):
+                model = _OpsGaussianNode()
+                optimizer = model.optimizers[0]["optimizer"]
+                original = model.rotations
+                original.requires_grad_(requires_grad)
+                BaseGaussianModel.mark_as_sharded(original)
+                optimizer.param_groups = [group for group in optimizer.param_groups if group["name"] != "rotations"]
+                optimizer.state.pop(original)
+                expected = original.detach()[1:].clone()
+                host = _make_ops_strategy(model)
+                result = run_densification_owners(
+                    host._gsplat_default,
+                    cast(Any, {"included": model}),
+                    host._update_param_with_optimizer,
+                    {"included": host._gsplat_state("included", stage=True)},
+                    1,
+                    model_storage={"included": "row_aligned"},
+                    operation="prune",
+                )
+                self.assertEqual(result.pruned, 1)
+                torch.testing.assert_close(model.rotations, expected)
+                self.assertEqual(model.rotations.requires_grad, requires_grad)
+                self.assertTrue(BaseGaussianModel.is_sharded(model.rotations))
+                self.assertNotIn(model.rotations, optimizer.state)
+                self.assert_optimizer_bound(model)
+
+    def test_owner_entry_excluded_models_do_not_install(self) -> None:
+        from nurec.models.gaussians.strategies.gsplat_adapter import run_densification_owners
+
+        model = _OpsGaussianNode()
+        host = _make_ops_strategy(model, exclude_layer_ids=["included"])
+        state = host._gsplat_state("included", stage=True)
+        with patch.object(model, "_reinstall_grad_hooks", side_effect=AssertionError("must not install")):
+            result = run_densification_owners(
+                host._gsplat_default,
+                cast(Any, {"included": model}),
+                host._update_param_with_optimizer,
+                {"included": state},
+                1,
+                model_storage={"included": "row_aligned"},
+                operation="prune",
+            )
+        self.assertEqual(result.pruned, 0)
+        self.assertEqual(model.get_num_gaussians(), 3)
+
+    def test_owner_entry_preflights_all_storage_before_binding(self) -> None:
+        from nurec.models.gaussians.strategies.gsplat_adapter import run_densification_owners
+
+        models = {name: _OpsGaussianNode() for name in ("a", "b")}
+        host = _make_ops_strategy(models["a"])
+        with patch.object(models["a"], "get_additional_buffers", side_effect=AssertionError("must not bind")):
+            with self.assertRaises(NotImplementedError):
+                run_densification_owners(
+                    host._gsplat_default,
+                    cast(Any, models),
+                    host._update_param_with_optimizer,
+                    {name: {} for name in models},
+                    1,
+                    model_storage={"a": "row_aligned", "b": "compressed_temporal"},
+                )
+        for model in models.values():
+            model.raise_if_publication_failed()
+
+    def test_common_adapter_rejects_storage_before_binding(self) -> None:
+        from nurec.models.gaussians.strategies.gsplat_adapter import run_densification
+
+        model = _OpsGaussianNode()
+        host = _make_ops_strategy(model)
+        with patch.object(model, "get_additional_buffers") as bind:
+            with self.assertRaisesRegex(NotImplementedError, "storage"):
+                run_densification(
+                    host._gsplat_default,
+                    cast(BaseGaussianModel, model),
+                    host._update_param_with_optimizer,
+                    {},
+                    1,
+                    model_storage="compressed_temporal",
+                )
+            bind.assert_not_called()
+        model.raise_if_publication_failed()
+
+    def test_common_adapter_blocks_continuation_after_live_mutation_failure(self) -> None:
+        from nurec.models.gaussians.strategies.gsplat_adapter import run_operation
+
+        model = _OpsGaussianNode()
+        host = _make_ops_strategy(model)
+
+        def mutate_then_fail(params, optimizers):
+            with torch.no_grad():
+                params["means"].add_(1)
+            raise RuntimeError("partial native update")
+
+        with self.assertRaisesRegex(RuntimeError, "partial native update"):
+            run_operation(cast(BaseGaussianModel, model), mutate_then_fail, host._update_param_with_optimizer)
+        with self.assertRaisesRegex(RuntimeError, "unsafe"):
+            host.prune_gaussians_opacity("included", cast(BaseGaussianModel, model))
+
+    def test_common_adapter_rejects_unsupported_operation_without_failure_latch(self) -> None:
+        from gsplat.strategy import MCMCStrategy
+
+        from nurec.models.gaussians.strategies.gsplat_adapter import run_densification
+
+        model = _OpsGaussianNode()
+        host = _make_ops_strategy(model)
+        with self.assertRaisesRegex(NotImplementedError, "pruning"):
+            run_densification(
+                MCMCStrategy(),
+                cast(BaseGaussianModel, model),
+                host._update_param_with_optimizer,
+                {},
+                1,
+                model_storage="row_aligned",
+                operation="prune",
+            )
+        model.raise_if_publication_failed()
+
+    def test_common_adapter_rejects_mcmc_options_before_binding(self) -> None:
+        from gsplat.strategy import MCMCStrategy
+
+        from nurec.models.gaussians.strategies.gsplat_adapter import run_densification
+
+        cases: list[tuple[dict[str, Any], type[Exception]]] = [
+            ({"generator": torch.Generator()}, ValueError),
+            ({"reset_history": True}, NotImplementedError),
+        ]
+        for options, error in cases:
+            with self.subTest(options=options):
+                model = _OpsGaussianNode()
+                host = _make_ops_strategy(model)
+                with patch.object(model, "get_additional_buffers") as bind:
+                    with self.assertRaises(error):
+                        run_densification(
+                            MCMCStrategy(),
+                            cast(BaseGaussianModel, model),
+                            host._update_param_with_optimizer,
+                            {},
+                            1,
+                            model_storage="row_aligned",
+                            **options,
+                        )
+                    bind.assert_not_called()
+                model.raise_if_publication_failed()

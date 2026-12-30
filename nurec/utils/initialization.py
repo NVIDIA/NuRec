@@ -14,6 +14,8 @@ from typing import Any, Callable
 import numpy as np
 import torch
 
+from nurec.utils.cleanup import run_cleanup
+
 
 _active: ContextVar[InitializationResources | None] = ContextVar("initialization_resources", default=None)
 # Torch's CPU thread count is process-wide, so only one open scope may own it.
@@ -124,12 +126,7 @@ class InitializationResources:
 
     def __exit__(self, exc_type, exc, traceback) -> None:
         try:
-            self.close()
-        except BaseException as cleanup_error:
-            if exc is None:
-                raise
-            # The caller's exception stays primary; keep the worker failure visible on it.
-            exc.add_note(f"Initialization worker cleanup also failed: {cleanup_error!r}")
+            run_cleanup(self.close, exc)
         finally:
             _active.reset(self._token)
 

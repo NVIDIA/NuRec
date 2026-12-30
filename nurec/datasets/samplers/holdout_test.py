@@ -20,6 +20,7 @@ from nurec.datasets.samplers.holdout import (
     CoveragePlan,
     CoverageSensorSampler,
     HoldOutFrameSampler,
+    _stationary_frame_mask_from_rig_trajectory,
 )
 from nurec.datasets.samplers.uniform import UniformFrameSampler, UniformSensorSampler
 
@@ -418,6 +419,46 @@ class TestCoveragePlanRestriction(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not present"):
             plan.restrict_to_pairs({("camA", 1)})
 
+    def test_weighted_noop_preserves_identity_offset_and_decode_sequence(self):
+        plan = _make_plan([("camA", "uidA", [0, 1, 1, 1, 1])])
+        plan.set_batch_index_offset(13)
+        expected = [plan.decode(i) for i in range(2 * plan.total)]
+
+        restriction = plan.restrict_to_pairs(plan.iter_pairs())
+
+        self.assertIs(restriction.plan, plan)
+        self.assertEqual(restriction.original_total, 2)
+        self.assertEqual(restriction.eligible_total, 2)
+        self.assertEqual(restriction.eligible_fraction, 1.0)
+        self.assertEqual(plan.total, 5)
+        self.assertEqual(plan._batch_index_offset.item(), 13)
+        self.assertEqual(
+            [plan.decode(i).__dict__ for i in range(2 * plan.total)],
+            [item.__dict__ for item in expected],
+        )
+
+    def test_weighted_restriction_counts_unique_pairs_and_retains_multiplicity(self):
+        plan = _make_plan([("camA", "uidA", [0, 1, 1, 1, 1]), ("camB", "uidB", [0, 0, 1])])
+        for eligible, expected_items in (
+            ({("camA", 0), ("camB", 1)}, [("camA", 0), ("camB", 1)]),
+            ({("camA", 1), ("camB", 0)}, [("camA", 1)] * 4 + [("camB", 0)] * 2),
+        ):
+            with self.subTest(eligible=eligible):
+                restriction = plan.restrict_to_pairs(eligible)
+                self.assertEqual(restriction.original_total, 4)
+                self.assertEqual(restriction.eligible_total, 2)
+                self.assertEqual(restriction.eligible_fraction, 0.5)
+                self.assertEqual(list(restriction.plan.iter_pairs()), expected_items)
+                self.assertEqual(restriction.plan.total, len(expected_items))
+                self.assertEqual(
+                    Counter(
+                        (item.sensor_id, item.frame_idx)
+                        for i in range(restriction.plan.total)
+                        for item in [restriction.plan.decode(i)]
+                    ),
+                    Counter(expected_items),
+                )
+
     def test_globally_empty_restriction_raises(self):
         plan = _make_plan([("camA", "uidA", [0])])
         with self.assertRaisesRegex(ValueError, "at least one"):
@@ -686,3 +727,121 @@ class TestCoveragePlanBuild(unittest.TestCase):
         uniform_frame = UniformFrameSampler(DictConfig({}), dataset)
         sensor = UniformSensorSampler(DictConfig({"sample_all_sensors": False}), dataset)
         uniform_frame.build_and_inject_coverage_plan(dataset, "camera", sensor)  # must not raise
+
+
+class TestEgoMotionWeightedCoverage(unittest.TestCase):
+    @staticmethod
+    def _trajectory():
+        timestamps_us = np.arange(5, dtype=np.int64) * 1_000_000
+        transforms = np.repeat(np.eye(4, dtype=np.float64)[None], 5, axis=0)
+        # Segment speeds are [0, 0, 1, 1] m/s.
+        transforms[:, 0, 3] = [0.0, 0.0, 0.0, 1.0, 2.0]
+        return timestamps_us, transforms
+
+    @classmethod
+    def _dataset(cls, sensor_kind: str, sensor_ids: list[str]):
+        dataset = Mock(spec="nurec.datasets.ncore.NCORETrainDataset")
+        datasource = Mock()
+        timestamps_us, transforms = cls._trajectory()
+        edge = Mock(T_source_target=transforms, timestamps_us=timestamps_us)
+        datasource.sequence_loader = Mock()
+        datasource.sequence_loader.pose_graph.get_edge.return_value = edge
+        sensors = {
+            sensor_id: Mock(frames_timestamps_us=np.array([250_000, 1_250_000, 2_250_000, 3_250_000]))
+            for sensor_id in sensor_ids
+        }
+        frame_ranges = {sensor_id: range(4) for sensor_id in sensor_ids}
+        unique_ids = {sensor_id: Mock(id=f"uid_{sensor_id}") for sensor_id in sensor_ids}
+        if sensor_kind == "camera":
+            dataset.camera_ids = sensor_ids
+            datasource.camera_frame_ranges = frame_ranges
+            datasource.camera_unique_ids = unique_ids
+            datasource.camera_sensors = sensors
+        else:
+            dataset.lidar_ids = sensor_ids
+            datasource.lidar_frame_ranges = frame_ranges
+            datasource.lidar_unique_ids = unique_ids
+            datasource.lidar_sensors = sensors
+        dataset.datasource = datasource
+        return dataset
+
+    @staticmethod
+    def _config(transition_buffer_sec: float = 0.0):
+        return DictConfig(
+            {
+                "ego_motion_weighting": {
+                    "enabled": True,
+                    "speed_threshold_mps": 0.25,
+                    "transition_buffer_sec": transition_buffer_sec,
+                    "stationary_multiplicity": 1,
+                    "moving_multiplicity": 4,
+                }
+            }
+        )
+
+    def test_motion_classification_and_transition_buffer(self):
+        timestamps_us, transforms = self._trajectory()
+        frames_us = np.array([500_000, 1_750_000, 2_500_000, 3_500_000])
+        np.testing.assert_array_equal(
+            _stationary_frame_mask_from_rig_trajectory(
+                timestamps_us, transforms, frames_us, speed_threshold_mps=0.25, transition_buffer_sec=0.0
+            ),
+            [True, True, False, False],
+        )
+        # A one-second moving-side dilation protects the stop/start transition.
+        np.testing.assert_array_equal(
+            _stationary_frame_mask_from_rig_trajectory(
+                timestamps_us, transforms, frames_us, speed_threshold_mps=0.25, transition_buffer_sec=1.0
+            ),
+            [True, False, False, False],
+        )
+        # "Within" includes the exact buffer boundary: the 1 m/s segment at
+        # 2.5 seconds keeps the frame at 1.5 seconds on the moving side.
+        np.testing.assert_array_equal(
+            _stationary_frame_mask_from_rig_trajectory(
+                timestamps_us,
+                transforms,
+                np.array([1_500_000]),
+                speed_threshold_mps=0.25,
+                transition_buffer_sec=1.0,
+            ),
+            [False],
+        )
+
+    def test_weighted_plan_is_four_to_one_and_stationary_frames_never_starve(self):
+        plan = CoveragePlan.build(self._dataset("camera", ["camA"]), "camera", self._config())
+        counts = Counter(plan.per_sensor_frame_idxs[0].tolist())
+        self.assertEqual(counts, {0: 1, 1: 1, 2: 4, 3: 4})
+        self.assertEqual(plan.total, 10)
+        decoded = [plan.decode(index).frame_idx for index in range(plan.total)]
+        self.assertEqual(Counter(decoded), counts)
+
+    def test_multi_sensor_schedule_remains_coupled_and_deterministic(self):
+        dataset = self._dataset("camera", ["camA", "camB"])
+        plan_a = CoveragePlan.build(dataset, "camera", self._config())
+        plan_b = CoveragePlan.build(dataset, "camera", self._config())
+        self.assertEqual(plan_a.total, 20)
+        decoded_a = [
+            (item.sensor_id, item.unique_sensor_id, item.frame_idx)
+            for index in range(plan_a.total)
+            for item in [plan_a.decode(index)]
+        ]
+        decoded_b = [
+            (item.sensor_id, item.unique_sensor_id, item.frame_idx)
+            for index in range(plan_b.total)
+            for item in [plan_b.decode(index)]
+        ]
+        self.assertEqual(decoded_a, decoded_b)
+        pairs = Counter((plan_a.decode(index).sensor_id, plan_a.decode(index).frame_idx) for index in range(20))
+        for sensor_id in ("camA", "camB"):
+            self.assertEqual([pairs[(sensor_id, frame)] for frame in range(4)], [1, 1, 4, 4])
+
+    def test_lidar_uses_the_same_weighting_contract(self):
+        plan = CoveragePlan.build(self._dataset("lidar", ["lidarA"]), "lidar", self._config())
+        self.assertEqual(Counter(plan.per_sensor_frame_idxs[0].tolist()), {0: 1, 1: 1, 2: 4, 3: 4})
+
+    def test_invalid_zero_stationary_floor_is_rejected(self):
+        config = self._config()
+        config.ego_motion_weighting.stationary_multiplicity = 0
+        with self.assertRaises(AssertionError):
+            CoveragePlan.build(self._dataset("camera", ["camA"]), "camera", config)

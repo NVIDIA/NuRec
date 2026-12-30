@@ -3,12 +3,17 @@
 
 load("@bazel_skylib//rules:copy_file.bzl", "copy_file")
 load("@rules_uv//uv:pip.bzl", "pip_compile")
+load("//deps/python:platforms.bzl", "AARCH64", "X86_64")
 
 exports_files(
     [
+        "requirements_3_13_aarch64.in",
+        "requirements_3_13_aarch64.txt",
+        "requirements_3_13_common.in",
         "requirements_3_13_overrides.in",
         "requirements_3_13_x86_64.in",
         "requirements_3_13_x86_64.txt",
+        "tensorrt/pyproject.toml",
     ],
     visibility = [],
 )
@@ -31,6 +36,8 @@ pip_compile(
         "--generate-hashes",
         "--emit-index-url",
         "--emit-find-links",
+        "--group",
+        "deps/python/tensorrt/pyproject.toml:tensorrt",
         "--index-strategy",
         "unsafe-best-match",
     ],
@@ -38,12 +45,41 @@ pip_compile(
         ":gsplat_requirements",
         ":requirements_3_13_common.in",
         ":requirements_3_13_transitive_deps_constraints.in",
+        ":tensorrt/pyproject.toml",
     ],
     py3_runtime = "@python_3_13//:py3_runtime",
-    python_platform = "x86_64-manylinux_2_31",
+    python_platform = X86_64,
     requirements_in = "requirements_3_13_x86_64.in",
     requirements_overrides = "requirements_3_13_overrides.in",
     requirements_txt = "requirements_3_13_x86_64.txt",
+    visibility = [],
+)
+
+pip_compile(
+    name = "requirements_3_13_aarch64",
+    size = "medium",
+    args = [
+        "--native-tls",
+        "--no-config",
+        "--generate-hashes",
+        "--emit-index-url",
+        "--emit-find-links",
+        "--group",
+        "deps/python/tensorrt/pyproject.toml:tensorrt",
+        "--index-strategy",
+        "unsafe-best-match",
+    ],
+    data = [
+        ":gsplat_requirements",
+        ":requirements_3_13_common.in",
+        ":requirements_3_13_transitive_deps_constraints.in",
+        ":tensorrt/pyproject.toml",
+    ],
+    py3_runtime = "@python_3_13//:py3_runtime",
+    python_platform = AARCH64,
+    requirements_in = "requirements_3_13_aarch64.in",
+    requirements_overrides = "requirements_3_13_overrides.in",
+    requirements_txt = "requirements_3_13_aarch64.txt",
     visibility = [],
 )
 
@@ -64,7 +100,7 @@ pip_compile(
     ],
     data = [":requirements_3_13_x86_64.txt"],
     py3_runtime = "@python_3_13//:py3_runtime",
-    python_platform = "x86_64-manylinux_2_31",
+    python_platform = X86_64,
     requirements_in = "requirements_3_13_docs.in",
     requirements_txt = "requirements_3_13_docs.txt",
     visibility = [],

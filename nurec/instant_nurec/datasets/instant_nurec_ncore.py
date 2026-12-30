@@ -235,6 +235,8 @@ class NCoreInstantNuRecDataset(BaseInstantNuRecIndexableDataset):
             else None
         )
         self.open_consolidated = config.open_consolidated
+        self.motion_compensation_method = config.motion_compensation_method
+        self.motion_compensation_interpolation_tolerance_m = config.motion_compensation_interpolation_tolerance_m
         self.camera_max_fov_deg = config.camera_max_fov_deg
         self.n_camera_mask_dilation_iterations = config.n_camera_mask_dilation_iterations
         self.split = split
@@ -925,7 +927,9 @@ class NCoreInstantNuRecDataset(BaseInstantNuRecIndexableDataset):
                         sequence_id=sequence_id_prefix + camera_id.loader_key,
                         logical_sensor_name=str(camera_id),
                         unique_sensor_idx=camera_id.unique_sensor_idx,
-                        T_sensor_rig=to_torch(unpack_optional(camera_sensors[camera_id].T_sensor_rig), device="cpu"),
+                        T_sensor_rig=to_torch(
+                            unpack_optional(camera_sensors[camera_id].get_T_sensor_rig()), device="cpu"
+                        ),
                         camera_model_parameters=all_camera_model_parameters[camera_id],
                     ),
                 )
@@ -941,7 +945,9 @@ class NCoreInstantNuRecDataset(BaseInstantNuRecIndexableDataset):
                         sequence_id=sequence_id_prefix + lidar_loader_key,
                         logical_sensor_name=str(lidar_id),
                         unique_sensor_idx=self.lidar_ids.index(lidar_id),
-                        T_sensor_rig=to_torch(unpack_optional(lidar_sensors[lidar_id].T_sensor_rig), device="cpu"),
+                        T_sensor_rig=to_torch(
+                            unpack_optional(lidar_sensors[lidar_id].get_T_sensor_rig()), device="cpu"
+                        ),
                         lidar_model_parameters=all_lidar_model_parameters[lidar_id],
                     ),
                 )
@@ -1004,6 +1010,8 @@ class NCoreInstantNuRecDataset(BaseInstantNuRecIndexableDataset):
                 intrinsics_component_group=self.intrinsics_component_group,
                 masks_component_group=self.masks_component_group,
                 cuboids_component_group=self.cuboids_component_group,
+                motion_compensation_method=self.motion_compensation_method,
+                motion_compensation_interpolation_tolerance_m=self.motion_compensation_interpolation_tolerance_m,
             )
         )
         dataset_paths = list(resolved_dataset.metadata.dataset_paths)

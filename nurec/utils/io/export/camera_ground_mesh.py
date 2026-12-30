@@ -33,7 +33,6 @@ import logging
 
 import click
 import numpy as np
-import point_cloud_utils as pcu
 
 from upath import UPath
 
@@ -49,6 +48,7 @@ from apps.av.road_mesh.ground_mesh import (
     patch_and_densify_ground_mesh,
 )
 from nurec.ncore_backends import DatasetRequest, resolve_dataset
+from nurec.utils.initialization import load_initialization_ply
 from nurec.utils.io.ply import save_ply
 
 
@@ -199,7 +199,7 @@ def export_camera_ground_mesh(
         )
 
     logger.info(f"Loading fused point cloud from {input_path}")
-    ply = pcu.load_triangle_mesh(input_path).vertex_data
+    ply = load_initialization_ply(input_path).vertex_data
     xyz_world = ply.positions.astype(np.float32)
     color = ply.colors
     if "segment_id" not in ply.custom_attributes:
@@ -208,10 +208,7 @@ def export_camera_ground_mesh(
             "Tool expects fused MIR/ncore output (per-point semantic class id)."
         )
     segment_id = ply.custom_attributes["segment_id"]
-    logger.info(
-        f"Loaded {len(xyz_world)} points, colors={'yes' if color is not None else 'no'}, "
-        f"unique segment ids: {sorted(int(v) for v in np.unique(segment_id).tolist())}"
-    )
+    logger.info("Loaded %d points, colors=%s", len(xyz_world), "yes" if color is not None else "no")
 
     road_mask = np.isin(segment_id, np.asarray(road_class_ids))
     road_points = xyz_world[road_mask]
@@ -225,7 +222,8 @@ def export_camera_ground_mesh(
     )
     if len(road_points) < 3:
         raise click.ClickException(
-            f"Too few road points ({len(road_points)}) for meshing. Check --road-class-id and input PLY."
+            f"Too few road points ({len(road_points)}) for meshing. Check --road-class-id and input PLY. "
+            f"Classes present: {sorted(int(v) for v in np.unique(segment_id).tolist())}."
         )
 
     # Corridor policy lives here; the mesher just takes an exemption callback.

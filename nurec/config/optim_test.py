@@ -176,7 +176,7 @@ def test_chained_scheduler() -> None:
 
 def test_optimizer_name_literal() -> None:
     """OptimizerConfig.name must be one of the supported optimizer names."""
-    with pytest.raises(ValidationError, match="Input should be 'fused_adam', 'adam', 'adamw' or 'sgd'"):
+    with pytest.raises(ValidationError, match="unsupported_optimizer"):
         OptimizerConfig.model_validate({"name": "unsupported_optimizer"})
 
 
@@ -193,3 +193,9 @@ def test_optimizer_to_dictconfig() -> None:
     assert dc.name == "fused_adam"
     assert dc.args.lr == 0.01
     assert dc.params.positions.args.lr == 0.00016
+
+
+def test_explicit_native_fused_adam_name() -> None:
+    config = OptimizerConfig.model_validate({"name": "gsplat_fused_adam"})
+    assert config.name == "gsplat_fused_adam"
+    assert config.to_dictconfig().name == "gsplat_fused_adam"

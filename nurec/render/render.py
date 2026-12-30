@@ -10,12 +10,13 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass, field, fields, replace
-from typing import Any, Callable, ClassVar, Dict, List, Optional, Self, Tuple, cast
+from typing import Any, Callable, ClassVar, Dict, List, Optional, Self, Sequence, Tuple, cast
 
 import lietorch
 import torch
 
 from einops import rearrange
+from gsplat.sensors.functional import generate_image_points
 from omegaconf import DictConfig, OmegaConf
 from pydantic import TypeAdapter
 
@@ -32,8 +33,7 @@ from nurec.datasets.tracks import CuboidTracks
 from nurec.instant_nurec.primitives.base import BaseInstantNuRecPrimitive
 from nurec.instant_nurec.primitives.celsius_primitive import CelsiusInstantNuRecPrimitive
 from nurec.instant_nurec.primitives.kelvin_primitive import KelvinInstantNuRecPrimitive
-from nurec.libs.sensors.kernels.cameras.bindings import generate_image_points
-from nurec.libs.vren.interface import (  # type: ignore
+from nurec.libs.vren.interface import (
     image_points_to_world_rays_shutter_pose,
 )
 from nurec.libs.vren.lidars import (  # type: ignore
@@ -42,11 +42,18 @@ from nurec.libs.vren.lidars import (  # type: ignore
 from nurec.lidar.firing_patterns.templates import LidarFiringPatternTemplate
 from nurec.models.calib import FreePoseCalib
 from nurec.models.composite import CompositeModel
+from nurec.models.gaussians.construction_barriers_model import ConstructionBarriersGaussianModel
 from nurec.models.gaussians.gaussians_composite import GaussiansComposite
-from nurec.models.gaussians.renderers import BaseGaussianRenderer
+from nurec.models.gaussians.renderers import EVERY_OUTPUT, BaseGaussianRenderer, RequestedOutputs
 from nurec.models.gaussians.utils import Asset, make_ppisp_crf_inverse_rgb_post_processing
+from nurec.render import render_batch
 from nurec.render.actors import ActorsSnapshot, ActorTracks
 from nurec.render.lidar_tiling import build_unstructured_tiling
+from nurec.render.render_batch_types import CameraFrameRequest as CameraFrameRequest
+from nurec.render.render_camera_calibration import (
+    PreparedCameraInputs,
+    _StaticCameraInputCache,
+)
 from nurec.render.utils import frame_transform_poses, transform_intrinsics_to_resolution
 from nurec.utils.batch import (
     CameraFrameLabels,
@@ -57,6 +64,7 @@ from nurec.utils.batch import (
     RenderingBatch,
     RenderingData,
 )
+from nurec.utils.checkpoint_transfer import checkpoint_restore_location
 from nurec.utils.geometry import interpolate_se3_poses, quat_slerp, se3_matrix_inverse, tquat_to_se3_matrix
 from nurec.utils.lidar_model import LidarModelBundle
 from nurec.utils.lidar_post_processing import angle_gradient_filter, distance_based_filter
@@ -102,7 +110,9 @@ class CameraRenderOptions:
     """Select fields of :class:`CameraFrame` to populate during rendering.
 
     Used by :meth:`RenderableModel.render_camera_frame` and
-    :meth:`RenderableModel.render_camera_frame_from_ray_bundle`.
+    :meth:`RenderableModel.render_camera_frame_from_ray_bundle`. The call asks the renderer for
+    the distance channel and the extra signals only when ``distance_image`` and ``semantic_image``
+    select them.
 
     Note: ``distance_image=True``, ``opacity_image=True``, and ``semantic_image=True`` raise
     :class:`MissingRenderOutputError` if the model or render path does not produce the requested
@@ -303,6 +313,7 @@ class RayBundle:
         unique_sensor_idx: Optional[int] = None,
         unique_frame_idx: Optional[int] = None,
         training_frame_idx: Optional[int] = None,
+        image_points: Optional[torch.Tensor] = None,
     ) -> RayBundle:
         """Generate a ray bundle in NuRec model space from a single camera view defined by its camera intrinsics and pose
         with optional rolling shutter support.
@@ -321,14 +332,17 @@ class RayBundle:
               (PPISP, bilateral grids). Pass None for novel views or held-out frames that have no training-time
               parameter slot (stored as -1 in FrameMeta). When no holdout sampler is used, this equals
               unique_frame_idx.
+          - image_points: Optional precomputed pixel-center grid for the camera resolution, as returned by
+              gsplat generate_image_points with the height and width dimensions flattened.
         """
         with ScopedTimer("RayBundle.build"):
             device = torch.device("cuda")
             width, height = camera_model_parameters.resolution.tolist()
 
             # Generate a grid in 2D (float) pixel coordinates such that grid nodes fall in the center of the output pixels.
-            with ScopedTimer("constructing_image_points"):
-                image_points = generate_image_points(resolution=(width, height), device=device)
+            if image_points is None:
+                with ScopedTimer("constructing_image_points"):
+                    image_points = generate_image_points((width, height), device=device).flatten(0, 1)
 
             # 4x4 transformation matrices from camera to world frame at the start- and end-time of the frame.
             with ScopedTimer("preparing_T_sensor_worlds"):
@@ -351,15 +365,18 @@ class RayBundle:
 
             # Generate rays in the NuRec model space through the sampled grid points in the image.
             with ScopedTimer("image_points_to_world_rays_shutter_pose"):
-                timestamps_us = torch.tensor(
-                    [camera_to_world.start_timestamp_us, camera_to_world.end_timestamp_us], device=device
+                timestamps_us = (
+                    torch.tensor([camera_to_world.start_timestamp_us, camera_to_world.end_timestamp_us])
+                    .pin_memory()
+                    .to(device=device, non_blocking=True)
                 )
                 world_rays = image_points_to_world_rays_shutter_pose(
                     camera_model_parameters,
-                    image_points,
+                    cast(torch.Tensor, image_points),
                     T_sensor_worlds=poses_tquat_camera_nurec,
                     timestamps_us=timestamps_us,
                 )
+                rays, ray_timestamps = world_rays.world_rays, world_rays.timestamps_us
 
             with ScopedTimer("RenderingData::__init__"):
                 # Rendering from any viewpoint should not require referring to a training sensor/view/trajectory.
@@ -375,11 +392,11 @@ class RayBundle:
                     dtype=torch.int64,
                 ).unsqueeze(0)
                 rendering_data = RenderingData(
-                    rays=world_rays.world_rays.reshape(1, height, width, 6),
+                    rays=rays.reshape(1, height, width, 6),
                     sensor_model_parameters=[camera_model_parameters],
                     poses_tquat_startend=poses_tquat_camera_nurec.unsqueeze(0),  # [1, 2, 7]
                     timestamps_startend_us=timestamps_us_gpu,  # [1, 2] - on GPU
-                    rays_timestamps_us=map_optional(world_rays.timestamps_us, lambda x: x.reshape(1, height, width, 1)),
+                    rays_timestamps_us=map_optional(ray_timestamps, lambda x: x.reshape(1, height, width, 1)),
                     timestamps_startend_us_cpu=timestamps_us_cpu,  # [1, 2] - on CPU
                 )
                 frame_meta = FrameMeta(
@@ -659,6 +676,12 @@ class RenderableModel:
     _track_split_resolver: TrackSplitResolver = field(default_factory=TrackSplitResolver)
     _compact_lidar_extra_signal_tensors_missing: Tuple[str, ...] = ()
     _compact_camera_extra_signals_missing: bool = False
+    # Actual renderer compatibility splits from the last multi-view call, not the requested batch size.
+    _last_camera_batch_sizes: tuple[int, ...] = field(default=(), init=False, repr=False)
+    # Fixed calibration belongs to the explicit batch API; the scalar API never consults this cache.
+    _static_camera_inputs: _StaticCameraInputCache = field(
+        default_factory=_StaticCameraInputCache, init=False, repr=False
+    )
 
     # Default camera inference emits only RGB; semantic and distance renders
     # opt back in via config_overrides (later entries win the merge). Lidar
@@ -998,7 +1021,7 @@ class RenderableModel:
             model.load_state_dict(upgraded_model_state_dict, assign=not checkpoint.get("load_in_place", True))
         # Module.to copies with non_blocking=False; a device-wide synchronize here would stall concurrent renders.
         with ScopedTimer(f"load_model/to_{device.type}"):
-            model.to_device(device)
+            model.to_staged_checkpoint_module(device)
         model.eval()
         if device.type == "cpu" and (
             any(tensor.device.type != "cpu" for tensor in (*model.parameters(), *model.buffers()))
@@ -1025,14 +1048,17 @@ class RenderableModel:
             if device.type == "cuda" and not torch.cuda.is_available():
                 raise RuntimeError("compact USDZ rendering requires CUDA")
             return compact_usdz.load_compact_checkpoint(artifact.source, device=device)
-        map_location = "cpu" if device.type == "cpu" else None
+        map_location = checkpoint_restore_location(device)
         # The member's CRC-32 is checked on open, as zipfile would (torch's reader does not); torch.load
         # then reads each tensor straight out of the usdz member (see Artifact.open_checkpoint).
         with ScopedTimer("load_checkpoint/verify_crc"):
             checkpoint_file = artifact.open_checkpoint()
         with checkpoint_file, ScopedTimer("load_checkpoint/torch_load"):
+            # The torch stub's callback type excludes UntypedStorage and the default-restore sentinel None.
             return torch.load(  # NOSONAR - NuRec checkpoint, needs full unpickle
-                checkpoint_file, weights_only=False, map_location=map_location
+                checkpoint_file,
+                weights_only=False,
+                map_location=map_location,  # type: ignore[arg-type]
             )
 
     @classmethod
@@ -1042,7 +1068,11 @@ class RenderableModel:
         model_name = untyped_config.model.name
         if artifact.is_compact:
             raise ValueError("compact USDZ artifacts support Gaussian models only")
-        checkpoint: Checkpoint = torch.load(artifact.checkpoint, weights_only=False)
+        checkpoint: Checkpoint = torch.load(  # NOSONAR - NuRec checkpoint, needs full unpickle
+            artifact.checkpoint,
+            weights_only=False,
+            map_location=checkpoint_restore_location("cuda"),  # type: ignore[arg-type]
+        )
         primitive: CelsiusInstantNuRecPrimitive | KelvinInstantNuRecPrimitive
         if model_name == "celsius":
             primitive = CelsiusInstantNuRecPrimitive.load_from_checkpoint(checkpoint)
@@ -1166,6 +1196,13 @@ class RenderableModel:
             return set()
         return set(self._track_split_resolver.external_track_ids(self._model.dynamic_track_ids()))
 
+    def actor_track_ids(self) -> set[str]:
+        """Return externally addressable owner IDs; raise if the model cannot enumerate them."""
+        if not isinstance(self._model, GaussiansComposite):
+            raise NotImplementedError("Actor ownership queries are only supported for GaussiansComposite models")
+        ids = self._model.actor_track_ids()
+        return set(self._track_split_resolver.external_track_ids(sorted(ids)))
+
     def _to_parent_facing_cuboid_tracks(self, cuboid_tracks: CuboidTracks) -> CuboidTracks:
         if not self._track_split_resolver.has_splits:
             return cuboid_tracks
@@ -1177,8 +1214,21 @@ class RenderableModel:
         frame_start_us: int,
         frame_end_us: int,
     ) -> ActorsSnapshot:
-        if not self._track_split_resolver.has_splits or actors_snapshot.num_actors() == 0:
+        scope = actors_snapshot.scope_actor_ids
+        if scope is not None and self._track_split_resolver.has_splits:
+            # The entire parent scope is controlled even when no child overlaps this
+            # frame; otherwise an inactive sibling could fall back to default motion.
+            scope = list(
+                dict.fromkeys(
+                    child_id
+                    for parent_id in scope
+                    for child_id in self._track_split_resolver.child_ids_for_parent(parent_id)
+                )
+            )
+        if not self._track_split_resolver.has_splits:
             return actors_snapshot
+        if actors_snapshot.num_actors() == 0:
+            return ActorsSnapshot.empty(scope_actor_ids=scope)
 
         actor_ids: List[str] = []
         actor_poses: List[torch.Tensor] = []
@@ -1195,12 +1245,13 @@ class RenderableModel:
                     cuboid_dims.append(actors_snapshot.cuboid_dims[actor_idx])
 
         if not actor_ids:
-            return ActorsSnapshot.empty()
+            return ActorsSnapshot.empty(scope_actor_ids=scope)
 
         return ActorsSnapshot(
             actor_ids=actor_ids,
             actor_poses=torch.stack(actor_poses, dim=0),
             cuboid_dims=torch.stack(cuboid_dims, dim=0) if cuboid_dims else None,
+            scope_actor_ids=scope,
         )
 
     def get_actor_tracks(self) -> ActorTracks:
@@ -1242,6 +1293,68 @@ class RenderableModel:
             self._model.restore_training_parameters()
         else:
             raise NotImplementedError(f"Restore training parameters not supported for model type {type(self._model)}")
+
+    def get_construction_actor_asset(self, track_id: str) -> tuple[Asset, CuboidTracks]:
+        """Extract a recorded cone/pole/barrier as a reusable asset and NuRec-frame track."""
+        if not isinstance(self._model, GaussiansComposite):
+            raise ValueError("Construction asset extraction requires a GaussiansComposite model")
+        clean_id = DataSourceSummary._clean_track_id_str(track_id)
+        canonical_id = str(int(clean_id)) if clean_id.isdecimal() else clean_id
+        owners: list[ConstructionBarriersGaussianModel] = []
+        for node_id, tracks in self._model.get_construction_actor_tracks_by_layer().items():
+            node = self._model.gaussians_nodes[node_id]
+            if isinstance(node, ConstructionBarriersGaussianModel) and canonical_id in tracks.tracks_id:
+                owners.append(node)
+        if len(owners) != 1:
+            raise ValueError(f"Expected one construction owner for actor {track_id!r}, found {len(owners)}")
+        return owners[0].get_actor_asset(canonical_id)
+
+    @torch.no_grad()
+    def clone_construction_actor(self, source_actor_id: str, cuboid_tracks: CuboidTracks) -> bool:
+        """Insert an independent copy of a recorded construction actor at a new pose.
+
+        ``cuboid_tracks`` supplies one NEW ID, matching class/size, and a NuRec-frame
+        trajectory. The clone uses the existing rigid-asset insertion/rollback path;
+        its recorded source remains in the barrier layer. This copies RGB appearance,
+        not a learned LiDAR response, and does not resize or replace the source.
+        """
+        if not isinstance(self._model, GaussiansComposite) or self._model.training:
+            raise ValueError("Construction cloning requires an inference-mode GaussiansComposite model")
+        if cuboid_tracks.n_tracks != 1:
+            raise ValueError("Construction cloning requires exactly one new actor")
+
+        def canonical(track_id: str) -> str:
+            clean = DataSourceSummary._clean_track_id_str(track_id)
+            return str(int(clean)) if clean.isdecimal() else clean
+
+        new_id = cuboid_tracks.tracks_id[0]
+        known_ids = self._model.cuboid_tracks.tracks_id + self._model.get_updated_cuboid_tracks().tracks_id
+        # Quarantined layers are not advertised as editable actors, but their
+        # recorded identities are still reserved while their Gaussians exist.
+        known_ids += [
+            str(record["track_id"])
+            for node in getattr(self._model, "gaussians_nodes", {}).values()
+            if isinstance(node, ConstructionBarriersGaussianModel)
+            for record in node._cuboid_records
+            if "track_id" in record
+        ]
+        if not canonical(new_id) or canonical(new_id) in {canonical(value) for value in known_ids}:
+            raise ValueError(f"Construction clone requires a new, nonempty actor ID, got {new_id!r}")
+        asset, source = self.get_construction_actor_asset(source_actor_id)
+        if cuboid_tracks.tracks_label_class != source.tracks_label_class:
+            raise ValueError("Construction clone class must match the source actor")
+        if not torch.allclose(
+            cuboid_tracks.cuboids_dims.to(source.cuboids_dims), source.cuboids_dims, atol=1e-4, rtol=1e-4
+        ):
+            raise ValueError("Construction clone dimensions must match the source actor; resizing is not supported")
+        clone_tracks = CuboidTracks.Ops.clone(cuboid_tracks)
+        clone_tracks.cuboidtracks_data.cuboids_dims = source.cuboids_dims.to(cuboid_tracks.cuboids_dims).clone()
+        # Construction objects stay controllable, but are not reclassified as vehicles
+        # or dynamic detections just because the rigid insertion layer renders them.
+        clone_tracks.tracks_data.tracks_flags = source.tracks_flags.to(cuboid_tracks.tracks_flags).clone()
+        # The appearance already belongs to this scene's color space. In particular,
+        # do NOT apply RenderableModel.insert_asset's external-asset CRF inverse again.
+        return self._model.insert_asset(asset, clone_tracks, torch.zeros(3, device=self.device))
 
     def replace_asset(self, track_id: str, asset: Asset, dims_offset: torch.Tensor) -> bool:
         """
@@ -1329,13 +1442,16 @@ class RenderableModel:
             frame_end_us: end timestamp (in microseconds) of the frame captured.
 
         Returns:
-            edited_cuboid_tracks, or None if there are no actors to edit.
+            Edited cuboid tracks; an empty result hides omitted IDs only within an explicit scope.
         """
         if not self.supports_edit_actors():
             raise NotImplementedError("Actor track updates not supported by model")
 
         if actors_snapshot.num_actors() == 0:
-            return None
+            if actors_snapshot.scope_actor_ids is None:
+                return None
+            assert isinstance(self._model, CompositeModel)
+            return CuboidTracks.Factory.empty(device=self._model.cuboid_tracks.device)
 
         actors_snapshot = self._resolve_actors_snapshot_to_internal_tracks(
             actors_snapshot,
@@ -1343,7 +1459,10 @@ class RenderableModel:
             frame_end_us,
         )
         if actors_snapshot.num_actors() == 0:
-            return None
+            if actors_snapshot.scope_actor_ids is None:
+                return None
+            assert isinstance(self._model, CompositeModel)
+            return CuboidTracks.Factory.empty(device=self._model.cuboid_tracks.device)
 
         # Transform the poses to the NuRec frame
         # Supports_edit_actors() called above must handle this case.
@@ -1356,14 +1475,24 @@ class RenderableModel:
 
         assert isinstance(self._model, CompositeModel)  # Type must have a cuboid_tracks member used below.
 
-        cuboid_tracks = self._model.cuboid_tracks
+        # Explicit scopes address static rigid owners as well as the legacy
+        # actor registry, without recalibrating poses the request overwrites.
+        cuboid_tracks = (
+            self._model.get_actor_edit_cuboid_tracks(include_static=actors_snapshot.scope_actor_ids is not None)
+            if isinstance(self._model, GaussiansComposite)
+            else self._model.get_updated_cuboid_tracks()
+        )
         cuboid_tracks = CuboidTracks.Ops.subset_from_tracks_id(
             cuboid_tracks=cuboid_tracks, tracks_id=actors_snapshot.actor_ids
         )
         cuboid_tracks = CuboidTracks.Ops.freeze(
             cuboid_tracks=cuboid_tracks,
-            min_timestamps_us=torch.full((cuboid_tracks.n_tracks,), frame_start_us, dtype=torch.int64).cuda(),
-            max_timestamps_us=torch.full((cuboid_tracks.n_tracks,), frame_end_us, dtype=torch.int64).cuda(),
+            min_timestamps_us=torch.full(
+                (cuboid_tracks.n_tracks,), frame_start_us, dtype=torch.int64, device=self.device
+            ),
+            max_timestamps_us=torch.full(
+                (cuboid_tracks.n_tracks,), frame_end_us, dtype=torch.int64, device=self.device
+            ),
             tracks_poses_start=lietorch.SE3(data=track_poses_nurec[:, 0]),
             tracks_poses_end=lietorch.SE3(data=track_poses_nurec[:, 1]),
         )
@@ -1377,6 +1506,7 @@ class RenderableModel:
         frame_start_us: int = 0,
         frame_end_us: int = 0,
         edited_cuboid_tracks: Optional[CuboidTracks] = None,
+        requested_camera_outputs: RequestedOutputs = EVERY_OUTPUT,
     ) -> GaussiansRenderReturn:
         """Render a model given a ray bundle generated from a single camera view and return a GaussiansRenderReturn.
 
@@ -1388,6 +1518,8 @@ class RenderableModel:
             frame_start_us: start timestamp (in microseconds) of the frame captured
             frame_end_us: end timestamp (in microseconds) of the frame captured
             edited_cuboid_tracks: Optional edited tracks to use for stateless actor edits
+            requested_camera_outputs: The gated outputs the caller reads. Gaussian composites only:
+                other models render every output their gates leave on.
 
         Returns:
             GaussiansRenderReturn containing rendered outputs
@@ -1402,7 +1534,12 @@ class RenderableModel:
         # interpolate_tracks_poses that expect tracks_interpolation_data.tracks_poses.dtype
         # (originating from the cuboid_tracks dtype in _edit_actors) to be float32. So
         # it is crucial to place it here before the autocast section.
+        actor_scope_track_ids = None
         if actors_snapshot is not None:
+            actors_snapshot = self._resolve_actors_snapshot_to_internal_tracks(
+                actors_snapshot, frame_start_us, frame_end_us
+            )
+            actor_scope_track_ids = actors_snapshot.scope_actor_ids
             actor_edited_cuboid_tracks = self._edit_actors(
                 actors_snapshot=actors_snapshot, frame_start_us=frame_start_us, frame_end_us=frame_end_us
             )
@@ -1446,6 +1583,8 @@ class RenderableModel:
                     enable_calib=False,
                     enable_pp=True,
                     edited_cuboid_tracks=edited_cuboid_tracks,
+                    requested_camera_outputs=requested_camera_outputs,
+                    actor_scope_track_ids=actor_scope_track_ids,
                 )
             elif isinstance(model, BaseInstantNuRecPrimitive):
                 model_return = model.forward(
@@ -1491,8 +1630,22 @@ class RenderableModel:
             actors_snapshot=actors_snapshot,
             frame_start_us=frame_start_us,
             frame_end_us=frame_end_us,
+            # The frame below is built from these options alone, so the render is asked for nothing else.
+            requested_camera_outputs=RequestedOutputs(
+                distance=render_options.distance_image,
+                extra_signals=render_options.semantic_image,
+            ),
         )
 
+        return self._camera_frame_from_rendered(rendered, ray_bundle, render_options)
+
+    @staticmethod
+    def _camera_frame_from_rendered(
+        rendered: GaussiansRenderReturn,
+        ray_bundle: RayBundle,
+        render_options: CameraRenderOptions,
+    ) -> CameraFrame:
+        """Apply shared output-channel validation and image reshaping to scalar and batched views."""
         raster_width = ray_bundle.rendering_data.w
         raster_height = ray_bundle.rendering_data.h
 
@@ -1565,6 +1718,10 @@ class RenderableModel:
             actors_snapshot,
         )
 
+    def supports_tile_local_camera_rays(self) -> bool:
+        """Return whether shared-scene camera inference can use camera-local rays."""
+        return isinstance(self._model, GaussiansComposite) and self._model.supports_tile_local_camera_rays()
+
     def render_camera_color_batch(
         self,
         rendering_data: RenderingData,
@@ -1600,8 +1757,13 @@ class RenderableModel:
             raise ValueError("Shared-scene camera views must use the same frame interval")
 
         edited_cuboid_tracks = None
+        actor_scope_track_ids = None
         if actors_snapshot is not None:
             frame_start_us, frame_end_us = (int(value) for value in timestamps[0].tolist())
+            actors_snapshot = self._resolve_actors_snapshot_to_internal_tracks(
+                actors_snapshot, frame_start_us, frame_end_us
+            )
+            actor_scope_track_ids = actors_snapshot.scope_actor_ids
             edited_cuboid_tracks = self._edit_actors(actors_snapshot, frame_start_us, frame_end_us)
 
         with self.autocast, torch.no_grad(), ScopedTimer("RenderableModel/render_camera_color_batch"):
@@ -1621,7 +1783,9 @@ class RenderableModel:
                     enable_calib=False,
                     enable_pp=True,
                     edited_cuboid_tracks=edited_cuboid_tracks,
+                    actor_scope_track_ids=actor_scope_track_ids,
                     shared_camera_scene=True,
+                    requested_camera_outputs=RequestedOutputs(distance=False, extra_signals=False),
                 ).rendered_cam
             )
             rgb: torch.Tensor = unpack_optional(rendered.rgb)
@@ -1693,6 +1857,7 @@ class RenderableModel:
         if self._world_to_nurec is None:
             raise ValueError("World-to-NuRec transformation is required but not initialized")
 
+        # Single-view calls prepare calibration per invocation; explicit batch calls reuse cached calibration.
         camera_intrinsics = transform_intrinsics_to_resolution(camera_intrinsics, resolution)
 
         ray_bundle = RayBundle.build(
@@ -1712,11 +1877,92 @@ class RenderableModel:
             frame_end_us=frame_end_us,
         )
 
+    @property
+    def last_camera_batch_sizes(self) -> list[int]:
+        """Return a copy of the last actual rasterization split, such as [6] or [5, 1]."""
+        return list(self._last_camera_batch_sizes)
+
+    def prepare_camera_inputs(
+        self,
+        calibrations: Sequence[tuple[ConcreteCameraModelParametersUnion, tuple[int, int]]],
+    ) -> tuple[PreparedCameraInputs, ...]:
+        """Prepare fixed camera snapshots and GPU calibration before repeated batch calls.
+
+        Retain returned handles in CameraFrameRequest.prepared_camera. They own
+        independent calibration snapshots; prepare replacements after lens/size
+        edits. No poses, timestamps, frame IDs or rays are prepared here.
+        """
+        from nurec.models.gaussians.camera_batch_collection import camera_batch_metadata_config
+
+        cache = self._static_camera_inputs
+        cache.metadata_config = camera_batch_metadata_config(self._model)
+        cameras = tuple(cache.prepare(parameters, resolution) for parameters, resolution in calibrations)
+        if self.device.type == "cuda":
+            with torch.cuda.device(self.device), torch.inference_mode():
+                groups: dict[tuple[type, tuple[int, ...]], list[PreparedCameraInputs]] = {}
+                for camera in cameras:
+                    groups.setdefault((type(camera.intrinsics), tuple(camera.intrinsics.resolution)), []).append(camera)
+                for group in groups.values():
+                    cache.models_prepared(group, self.device)
+                renderer = getattr(self._model, "_camera_renderer", None)
+                if renderer is not None and hasattr(renderer, "_camera_sensor_tensors"):
+                    from nurec.models.gaussians.renderers_batch_prepare import prepare_static_ftheta
+
+                    # GSplat lens packing is fixed-camera preparation, outside measured render calls.
+                    prepare_static_ftheta(renderer, cameras, self.device)
+        return cameras
+
+    def render_camera_frames(
+        self,
+        requests: Sequence[CameraFrameRequest],
+        render_options: Optional[CameraRenderOptions] = None,
+    ) -> list[CameraFrame]:
+        """Render camera views together, preserving per-view scene/ISP state and request order.
+
+        Inference-only for a GaussiansComposite in evaluation mode. Rendering runs
+        under torch.no_grad() internally. The caller bounds memory by limiting
+        the number of requests. Each call prepares current poses and metadata
+        and reuses cached fixed calibration. A singleton request follows the same
+        batch preparation and rendering stages. Empty requests return an empty list.
+
+        A request's prepared_camera, when set, replaces its camera_intrinsics. It
+        must belong to this renderable and match the requested resolution.
+        Returned images may be views into shared batch buffers.
+
+        These cases still render through fallback paths:
+            - Actor edits, installed asset-edit overrides, or no layer supported
+              by fused collection: the scene is collected per view.
+            - A layer type unsupported by fused collection: that layer is
+              collected per view.
+            - A view unsupported by the batch rasterizer: the scalar renderer
+              renders it.
+            - Views with incompatible raster settings: they render in separate
+              raster groups.
+
+        Raises:
+            ValueError: A nonempty request uses an unsupported model/configuration:
+                - The model is not a GaussiansComposite, is in training mode, or
+                  has no initialized world-to-NuRec transformation.
+                - The camera renderer is not the gsplat renderer.
+                - renderer.sparse_segments and renderer.cache_static_gaussians
+                  are both enabled.
+                - Rendering is distributed across more than one process.
+                - An applied PPISP stage has a trained controller.
+                - An enabled post-processing stage is not PPISP, legacy PPISP,
+                  a per-camera/per-frame bilateral grid, or DINOv2 positional encoding.
+                - Semantic output is requested from a compact artifact without
+                  its camera extra-signal tensor.
+                Request validation also raises for invalid prepared calibration,
+                inconsistent pose devices, or invalid post-processing indices/layouts.
+        """
+        return render_batch.render_camera_frames(self, requests, render_options)
+
     def _lidar_rays_inference(
         self,
         ray_bundle: LidarRayBundle,
         edited_cuboid_tracks: Optional[CuboidTracks] = None,
         lidar_stream: Optional[torch.cuda.Stream] = None,
+        actor_scope_track_ids: Optional[List[str]] = None,
     ) -> GaussiansCompositeReturn:
         # TODO: This function is too low-level to be used from client code (e.g. gRPC service).
         #       Expose a high-level function instead that computes the tensors provided here from LiDAR intrinsics
@@ -1737,6 +1983,7 @@ class RenderableModel:
                     enable_calib=False,
                     enable_pp=True,
                     edited_cuboid_tracks=edited_cuboid_tracks,
+                    actor_scope_track_ids=actor_scope_track_ids,
                     lidar_stream=lidar_stream,
                 )
         else:
@@ -1853,7 +2100,12 @@ class RenderableModel:
         )
 
         edited_cuboid_tracks: Optional[CuboidTracks] = None
+        actor_scope_track_ids = None
         if actors_snapshot is not None:
+            actors_snapshot = self._resolve_actors_snapshot_to_internal_tracks(
+                actors_snapshot, frame_start_us, frame_end_us
+            )
+            actor_scope_track_ids = actors_snapshot.scope_actor_ids
             edited_cuboid_tracks = self._edit_actors(
                 actors_snapshot=actors_snapshot, frame_start_us=frame_start_us, frame_end_us=frame_end_us
             )
@@ -1861,7 +2113,10 @@ class RenderableModel:
         # Copy all tensors with the ray bundle to GPU
         ray_bundle = cast(LidarRayBundle, tree_map(ray_bundle, to_float_device(self.device)))
         model_return = self._lidar_rays_inference(
-            ray_bundle, edited_cuboid_tracks=edited_cuboid_tracks, lidar_stream=lidar_stream
+            ray_bundle,
+            edited_cuboid_tracks=edited_cuboid_tracks,
+            lidar_stream=lidar_stream,
+            actor_scope_track_ids=actor_scope_track_ids,
         )
 
         rays = ray_bundle.rendering_data.rays.reshape(-1, 6)

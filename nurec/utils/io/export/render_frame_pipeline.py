@@ -1,13 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Per-repetition pipeline wall timing for one camera frame or LiDAR scan."""
+"""Per-repetition pipeline wall timing for scalar frames and complete logical batches."""
 
 from __future__ import annotations
 
 import time
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from typing import cast
 
@@ -88,9 +88,9 @@ class FramePipelineTiming:
 class FramePipelineRecorder:
     """Insert one frame_wall_ms sample per successful measured repetition into the shared collector.
 
-    Each sample identifies one camera frame or LiDAR scan using the same source
-    frame and repetition number as the render-call metrics. This recorder owns
-    no files or retained timing records.
+    Scalar frames and logical batches use the same repetition numbering as the
+    render-call metrics. Batch durations are neither divided by views nor copied
+    to individual views. This recorder owns no files or retained timing records.
     """
 
     def __init__(
@@ -112,16 +112,20 @@ class FramePipelineRecorder:
         self._is_lidar = is_lidar
 
     @contextmanager
-    def measure(self, sensor_id: str, frame: int, *, iteration: int) -> Iterator[FramePipelineTiming]:
-        """Measure one camera/LiDAR sensor's source frame and positive, one-based repetition.
+    def measure(
+        self, camera_ids: Sequence[str], frame_indices: Sequence[int], *, iteration: int, group_id: str | None = None
+    ) -> Iterator[FramePipelineTiming]:
+        """Measure one repetition with aligned sensor/source-frame identities and one-based iteration.
 
+        LiDAR IDs occupy camera_ids in LiDAR mode. Batches use their group ID and
+        first source-frame index, matching the render-call metric identities.
         Failed repetitions unwind annotations and propagate without inserting a sample.
-        Successful samples are inserted after measurement has stopped.
         """
-        if iteration < 1:
-            raise ValueError("Frame pipeline iteration must be positive")
+        if not camera_ids or len(camera_ids) != len(frame_indices) or iteration < 1:
+            raise ValueError("Frame pipeline identities must align and iteration must be positive")
         sensor_kind = "lidar" if self._is_lidar else "camera"
-        label = f"{sensor_kind}={sensor_id}, frame={frame}, iteration={iteration}"
+        sensor_id = group_id if group_id is not None else camera_ids[0]
+        label = f"{sensor_kind}={sensor_id}, frame={frame_indices[0]}, iteration={iteration}"
         timing = FramePipelineTiming(label, self._range_factory, self._clock)
         complete = False
         timing.start()
@@ -135,7 +139,7 @@ class FramePipelineRecorder:
                 self._collector.record_frame(
                     sequence_id=self._sequence_id,
                     sensor_id=sensor_id,
-                    frame=frame,
+                    frame=frame_indices[0],
                     iteration=iteration,
                     is_lidar=self._is_lidar,
                     frame_wall_ms=milliseconds,

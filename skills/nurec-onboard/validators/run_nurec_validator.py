@@ -3,8 +3,8 @@
 
 """Validator for the ``run-nurec`` diagnosis YAML.
 
-Checks reconstruction status, issue-bucket structure, metrics shape, resolved
-image subsampling, and NuRec LiDAR-selection provenance.
+Checks reconstruction status, issue-bucket structure, metrics shape, and
+resolved image subsampling.
 
 Usage: ``cd "$NUREC_ONBOARD_DIR" && bazel run //skills/nurec-onboard/validators:run_nurec_validator -- <diagnosis.yaml>``.
 Exit codes: ``0`` pass, ``1`` fail, ``2`` malformed input.
@@ -223,46 +223,6 @@ def _validate_subsampling(doc: dict[str, Any]) -> list[str]:
     return diagnostics
 
 
-def _validate_lidar_selection(doc: dict[str, Any]) -> list[str]:
-    """Validate NuRec LiDAR-selection provenance.
-
-    Args:
-        doc: Parsed run-nurec diagnosis YAML document.
-
-    Returns:
-        Diagnostics for missing or malformed ``nurec_lidar_selection`` data.
-    """
-    block = doc.get("nurec_lidar_selection")
-    if block is None:
-        return ["'nurec_lidar_selection' is missing (required for run-nurec)"]
-    if not isinstance(block, dict):
-        return [f"'nurec_lidar_selection' must be a mapping, got {type(block).__name__}"]
-    diagnostics: list[str] = []
-    for field in ("selected_id", "rationale"):
-        if field not in block:
-            diagnostics.append(f"nurec_lidar_selection.{field} is missing")
-            continue
-        diag = string_field_diagnostic(f"nurec_lidar_selection.{field}", block[field])
-        if diag is not None:
-            diagnostics.append(diag)
-    excluded = block.get("excluded_ids")
-    if "excluded_ids" not in block:
-        diagnostics.append("nurec_lidar_selection.excluded_ids is missing")
-    elif not isinstance(excluded, list):
-        diagnostics.append(f"nurec_lidar_selection.excluded_ids must be a list, got {type(excluded).__name__}")
-    else:
-        for i, item in enumerate(excluded):
-            if not isinstance(item, str) or not item.strip():
-                diagnostics.append(f"nurec_lidar_selection.excluded_ids[{i}] must be a non-blank string")
-    if "operator_override" not in block:
-        diagnostics.append("nurec_lidar_selection.operator_override is missing")
-    elif not isinstance(block["operator_override"], bool):
-        diagnostics.append(
-            f"nurec_lidar_selection.operator_override must be a bool, got {type(block['operator_override']).__name__}"
-        )
-    return diagnostics
-
-
 def _validate_shape(doc: dict[str, Any]) -> list[str]:
     """Check required keys and types before cross-field invariants.
 
@@ -280,7 +240,6 @@ def _validate_shape(doc: dict[str, Any]) -> list[str]:
         diagnostics.append(f"'reconstruction_status' must be one of {_VALID_RECONSTRUCTION_STATUSES!r}, got {status!r}")
     diagnostics.extend(_validate_metrics(doc))
     diagnostics.extend(_validate_subsampling(doc))
-    diagnostics.extend(_validate_lidar_selection(doc))
     diagnostics.extend(_validate_issue_entries(doc, "ncore_data_issues", require_suggested_fix=False))
     diagnostics.extend(_validate_issue_entries(doc, "nurec_config_issues", require_suggested_fix=True))
     return diagnostics
@@ -348,7 +307,7 @@ _USAGE = (
     "//skills/nurec-onboard/validators:run_nurec_validator -- <diagnosis.yaml>\n"
     "Asserts cross-field invariants on the run-nurec diagnosis\n"
     "YAML, including reconstruction status, issue-bucket structure,\n"
-    "metrics shape, resolved image subsampling, and NuRec LiDAR-selection provenance.\n"
+    "metrics shape, and resolved image subsampling.\n"
 )
 
 

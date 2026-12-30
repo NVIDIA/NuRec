@@ -104,8 +104,9 @@ view, selected by `dataset.lidar_unstructured_raydrop_virtual_rays`:
 | `off`               | —                           | none (ray-drop loss must be 0)                                                              |
 | `model_elements`    | `use_real_lidar_rays=False` | exact complement of the returned grid elements — the true sensor drop mask                  |
 | `aggregate_lattice` | `use_real_lidar_rays=True`  | **model-free.** Samples unoccupied FOV tiles and times them from a `FiringLatticeEstimator` |
+| `firing_pattern`    | `use_real_lidar_rays=True`  | **model-free.** The frame's firing-pattern rays no return matched, at their own times       |
 
-Both reuse `RayFlags.DROPPED` and render real and virtual rays in a single pass.
+All reuse `RayFlags.DROPPED` and render real and virtual rays in a single pass.
 
 ### The firing lattice
 
@@ -118,6 +119,33 @@ main process before the DataLoader forks.
 `lidar_unstructured_raydrop_lattice_time_modes` controls the number of distinct visit
 times kept per cell: `1` (default) suits a spinning sensor where each direction is
 visited once per frame; `>1` supports self-crossing MEMS patterns.
+
+### The firing pattern
+
+`firing_pattern` uses the sensor's firing-pattern templates, the same ones artifact export
+writes for serving, rather than a lattice of cells. A frame's template is the one its recorded
+start selects on the templates' frame grid, as serving does, and its negatives are the template
+rays none of its returns matched (`nurec/lidar/firing_patterns/matching.py`). A frame cut
+short of its template's span, or whose returns its template explains under 90% of (a
+time-shifted M1P frame), gets no negatives rather than false ones. Templates and per-frame
+drops are built once in the main process before the DataLoader forks.
+
+The templates are the dataset's native NCore ones where it has them. Otherwise
+`nurec/lidar/firing_patterns/recovery.py` fits the frame grid and the phases the sensor cycles
+through (Hesai ET30X: four), then recovers one template per phase:
+
+- dense, where the record keeps non-returning rays (ET30X, Pandar128): one frame of the phase,
+  read whole.
+- aggregated, where it does not (Vanjee M1P): the returns of many frames of the phase,
+  clustered into one direction and in-frame time per emission. A direction that never returns
+  (open sky) is missing, so it yields no negative; a sensor whose scan does not repeat from
+  frame to frame is refused.
+
+On a record that keeps its no-returns, the dense source makes each frame's negatives exactly its
+stored no-returns: there `firing_pattern` trains as `lidar_unstructured_raydrop_use_stored_no_returns`
+does, and the two cannot be enabled together. The mode is for records that keep returns only, and
+for exporting the pattern either way. On the ET30X, recovery forced onto its returns finds only
+true drops but 73% of them.
 
 ### Comparing ray-drop between the two paths
 

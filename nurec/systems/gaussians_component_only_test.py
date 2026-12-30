@@ -634,6 +634,7 @@ class TestOnTrainStartInventory(unittest.TestCase):
     def _system(self, resume: bool) -> tuple[GaussiansSystem, mock.MagicMock]:
         system = _bare_system()
         system.resume = cast(Any, resume)
+        system.config = _ns(training_scale_cap_by_layer_m={})
         model = mock.MagicMock()
         system.model = model
         return system, model
@@ -797,6 +798,7 @@ class TestSupervisedOnlyCameraSetup(unittest.TestCase):
         dataset.apply_samples_per_epoch_scaling = mock.MagicMock(return_value=25)
         system.datamodule = _ns(train_dataset=dataset)
         system.train_batch_size = 1
+        cast(Any, system).trainer_config = _ns(gradient_accumulation_steps=1)
         cast(Any, system).trainer = _ns(
             strategy=_ns(lr_scheduler_configs=[]),
             current_epoch=0,

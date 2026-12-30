@@ -39,6 +39,13 @@ py_library(
     ],
 )
 
+# The warm-up cull's schedule and rule (torch only).
+py_library(
+    name = "pylib_warmup_cull",
+    srcs = ["warmup_cull.py"],
+    deps = [pip_requirement("torch")],
+)
+
 py_library(
     name = "pylib",
     srcs = [
@@ -46,6 +53,7 @@ py_library(
         "base.py",
         "cuboid_mcmc.py",
         "gsplat.py",
+        "gsplat_adapter.py",
         "mcmc.py",
     ],
     visibility = [
@@ -54,7 +62,7 @@ py_library(
     deps = [
         ":pylib_gsplat_mcmc_adapter",
         ":pylib_selected_gaussian_nodes",
-        "//nurec/libs/cuboid_relocation:pylib_cc",
+        ":pylib_warmup_cull",
         pip_requirement("nvidia-ncore"),
         pip_requirement("numpy"),
         pip_requirement("torch"),
@@ -104,6 +112,7 @@ pytest_test(
         "//nurec/models/gaussians:pylib_cc_gsplat",
         "//nurec/utils:pylib_cuda_rng",
         "//nurec/utils:pylib_geometry",
+        "//nurec/utils:pylib_optim",
     ],
 )
 
@@ -126,7 +135,6 @@ pytest_test(
         ":pylib",
         ":pylib_selected_gaussian_nodes",
         "//nurec/config:pylib_leaf_schemas",
-        "//nurec/libs/cuboid_relocation:pylib_cc",
         "//nurec/models:pylib_nn_extensions",
         "//nurec/models/base:pylib",
         "//nurec/models/gaussians:pylib",
@@ -159,5 +167,73 @@ pytest_test(
         pip_requirement("torch"),
         "//nurec/models:pylib_nn_extensions",
         "//nurec/models/gaussians:pylib",
+    ],
+)
+
+# The warm-up cull's rule on hand-built provider values, its schedule and its end-of-training check (CPU).
+pytest_test(
+    name = "warmup_cull_test",
+    srcs = ["warmup_cull_test.py"],
+    deps = [
+        ":pylib_warmup_cull",
+        pip_requirement("torch"),
+    ],
+)
+
+# The strategy's warm-up cull on CPU layers: parameters, optimizer state, invisible-step counters, the row lineage and a
+# seed follower agree with the keep mask; the resume, schedule and config refusals; the off path builds nothing.
+pytest_test(
+    name = "mcmc_warmup_cull_test",
+    srcs = ["mcmc_warmup_cull_test.py"],
+    deps = [
+        ":pylib",
+        ":pylib_selected_gaussian_nodes",
+        ":pylib_test_utils",
+        ":pylib_warmup_cull",
+        pip_requirement("pydantic"),
+        pip_requirement("torch"),
+        "//nurec/config:pylib",
+        "//nurec/models:pylib_nn_extensions",
+        "//nurec/models/gaussians:pylib",
+        "//nurec/models/gaussians:pylib_cc_gsplat",
+        "//nurec/systems:pylib_row_lineage",
+    ],
+)
+
+# The row listeners the convergence tracker's row lineage needs: the addition listener and the appended sources a
+# relocation names per layer, plus a lineage attached to the real strategy. CPU tensors; gsplat's row rewrite runs
+# without its CUDA device check.
+pytest_test(
+    name = "mcmc_row_listener_test",
+    srcs = ["mcmc_row_listener_test.py"],
+    deps = [
+        ":pylib",
+        ":pylib_gsplat_mcmc_adapter",
+        ":pylib_selected_gaussian_nodes",
+        ":pylib_test_utils",
+        pip_requirement("torch"),
+        "//nurec/config:pylib",
+        "//nurec/models:pylib_nn_extensions",
+        "//nurec/models/gaussians:pylib",
+        "//nurec/models/gaussians:pylib_cc_gsplat",
+        "//nurec/systems:pylib_row_lineage",
+    ],
+)
+
+# The rows the donor gate names leave the relocation and addition donor pools, subject to the minimum-pool rule (CPU;
+# gsplat's CUDA sampler is stood in for, its row rewrite runs without the CUDA device check).
+pytest_test(
+    name = "mcmc_donor_eligibility_test",
+    srcs = ["mcmc_donor_eligibility_test.py"],
+    deps = [
+        ":pylib",
+        ":pylib_gsplat_mcmc_adapter",
+        ":pylib_selected_gaussian_nodes",
+        ":pylib_test_utils",
+        pip_requirement("torch"),
+        "//nurec/config:pylib",
+        "//nurec/models:pylib_nn_extensions",
+        "//nurec/models/gaussians:pylib",
+        "//nurec/models/gaussians:pylib_cc_gsplat",
     ],
 )

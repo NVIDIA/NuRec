@@ -152,6 +152,10 @@ class TestFiringLatticeEstimator:
             def frames_count(self):
                 return len(self._frames)
 
+            @property
+            def frames_timestamps_us(self):
+                return np.array([[ts.min(), ts.max()] for _, ts in self._frames])
+
             def get_frame_ray_bundle_direction(self, i):
                 return self._frames[i][0]
 
@@ -172,6 +176,39 @@ class TestFiringLatticeEstimator:
         both = ~(torch.isnan(m1) | torch.isnan(m2))
         assert torch.allclose(m1[both], m2[both])
         assert torch.equal(torch.isnan(m1), torch.isnan(m2))
+
+    def test_from_sensor_skips_truncated_frames(self):
+        """A frame cut short dates its rays from its own first ray, so it must not enter the lattice."""
+
+        class _FakeSensor:
+            def __init__(self, frames):
+                self._frames = frames
+
+            frames_count = property(lambda self: len(self._frames))
+            frames_timestamps_us = property(lambda self: np.array([[ts.min(), ts.max()] for _, ts in self._frames]))
+
+            def get_frame_ray_bundle_direction(self, i):
+                return self._frames[i][0]
+
+            def get_frame_ray_bundle_timestamp_us(self, i):
+                return self._frames[i][1]
+
+        frames = self._build_clip(n_frames=8)
+        # Frame 0 keeps only its last fifth of rays: a short span, as at a sequence boundary.
+        d, ts = frames[0]
+        cut = int(0.8 * len(ts))
+        order = np.argsort(ts)[cut:]
+        truncated = [(d[order], ts[order])] + frames[1:]
+
+        kw = dict(az_lo=-math.pi, az_hi=math.pi, el_lo=-0.3, el_hi=0.4, n_bins_azimuth=1800, n_bins_elevation=64)
+        via_sensor = FiringLatticeEstimator.from_sensor(_FakeSensor(truncated), max_frames=64, **kw)
+        via_frames = FiringLatticeEstimator.from_frames(frames[1:], **{k: v for k, v in kw.items()})
+        assert torch.equal(via_sensor.count_grid, via_frames.count_grid)
+
+        # With room for one frame, the truncated frame 0 must not take it.
+        via_sensor = FiringLatticeEstimator.from_sensor(_FakeSensor(truncated), max_frames=1, **kw)
+        via_frames = FiringLatticeEstimator.from_frames(frames[1:2], **kw)
+        assert torch.equal(via_sensor.count_grid, via_frames.count_grid)
 
     def test_from_sensor_raises_on_no_frames(self):
         class _EmptySensor:

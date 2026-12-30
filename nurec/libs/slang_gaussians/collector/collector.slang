@@ -106,6 +106,96 @@ void __pass_backward(
 }; // namespace utils.
 
 
+// Row-owned data is loaded before dispatch, once per Gaussian. Tracked tasks
+// reuse it for pose/density evaluation and input-gradient masking.
+public struct CollectorRowContext
+{
+    public int32_t track_idx;
+    public bool keep;
+};
+
+CollectorRowContext load_track_row(
+    uint row, TensorView<int32_t> tracks_ids, TensorView<bool> keep_mask)
+{
+    const int32_t track_idx = tracks_ids.load(row);
+    return CollectorRowContext(track_idx, keep_mask.load(track_idx));
+}
+
+// Only the head task selects the input-gradient policy. Every fused task,
+// including spherical-feature copy, honors that same policy at its writers.
+public interface IGradientMask
+{
+    bool keep(uint row);
+    void prepare_backward(CollectorRowContext row_context) {}
+};
+
+public struct KeepAllGradients : IGradientMask
+{
+    public bool keep(uint row) { return true; }
+};
+
+// Matches CollectorFunction._BACKWARD_THREADS_PER_BLOCK. A coalesced writer
+// can own components from several rows, so it must use the flag for each
+// actual input row, rather than its lane's row-owned context.
+static groupshared bool gradient_keep_cache[128];
+
+public struct TrackGradientMask : IGradientMask
+{
+    public bool keep(uint row)
+    {
+        return gradient_keep_cache[row - cudaBlockIdx().x * cudaBlockDim().x];
+    }
+
+    public override void prepare_backward(CollectorRowContext row_context)
+    {
+        gradient_keep_cache[cudaThreadIdx().x] = row_context.keep;
+        // All lanes participate, before the task runner's partial-block return.
+        GroupMemoryBarrierWithGroupSync();
+    }
+};
+
+// Used only by computations whose inputs belong to the context's single row.
+struct RowGradientMask : IGradientMask
+{
+    bool keep_row;
+    bool keep(uint row) { return keep_row; }
+};
+
+// Forward values are unchanged. Mask at the input's derivative store, after
+// the chain rule, so disabled rows are exactly zero even for NaN/Inf upstream.
+[BackwardDerivative(load_gradient_masked_bwd)]
+float load_gradient_masked<let N : int, Mask : IGradientMask>(
+    no_diff DiffTensorView input, no_diff vector<uint, N> index, no_diff Mask mask)
+{
+    return input.primal.load(index);
+}
+
+void load_gradient_masked_bwd<let N : int, Mask : IGradientMask>(
+    no_diff DiffTensorView input, no_diff vector<uint, N> index,
+    no_diff Mask mask, float gradient)
+{
+    input.diff.loadOnce_backward<float, N>(index, mask.keep(index[0]) ? gradient : 0.0f);
+}
+
+[BackwardDerivative(load_vector_gradient_masked_bwd)]
+vector<float, M> load_vector_gradient_masked<let M : int, let N : int, Mask : IGradientMask>(
+    no_diff DiffTensorView input, no_diff vector<uint, N> index, no_diff Mask mask)
+{
+    return input.primal.loadVec<M>(index);
+}
+
+void load_vector_gradient_masked_bwd<let M : int, let N : int, Mask : IGradientMask>(
+    no_diff DiffTensorView input, no_diff vector<uint, N> index,
+    no_diff Mask mask, vector<float, M> gradient)
+{
+    const bool keep = mask.keep(index[0]);
+    [ForceUnroll]
+    for (int i = 0; i < M; ++i) {
+        input.diff.loadOnce_backward<float, N>(index, keep ? gradient[i] : 0.0f);
+        index[N - 1] += 1;
+    }
+}
+
 // Which layer-local row a segmented launch slot works on.
 //
 // `segment_starts[s]` is the first row of window s and `window_size_prefix[s]` the first
@@ -176,33 +266,71 @@ public struct SparseRows : ICollectRows
 // Tasks share one implementation; only row/component addressing varies.
 public interface ITask
 {
+    associatedtype GradientMask : IGradientMask;
+    GradientMask gradient_mask() { return GradientMask(); }
+    CollectorRowContext row_context(uint row) { return CollectorRowContext(0, true); }
+
     [Differentiable]
-    void run<Rows : ICollectRows>(
-        no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows);
+    void run<Rows : ICollectRows, Mask : IGradientMask>(
+        no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows,
+        no_diff CollectorRowContext row_context, no_diff Mask mask);
 };
 
 // Keep the generic method call outside the variadic expansion.
 [Differentiable]
-void run_task<Rows : ICollectRows, T : ITask>(
-    no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows, T task)
+void run_task<Rows : ICollectRows, Mask : IGradientMask, T : ITask>(
+    no_diff uint tid, no_diff uint count, no_diff uint out_offset,
+    no_diff Rows rows, no_diff CollectorRowContext row_context, no_diff Mask mask, T task)
 {
-    task.run(tid, count, out_offset, rows);
+    task.run(tid, count, out_offset, rows, row_context, mask);
 }
 
+// The row context is no_diff and prepared outside this differentiated body,
+// so backward recomputation cannot repeat its track-ID and keep-mask loads.
 [Differentiable]
-public void run_tasks_dense<each T>(
-    no_diff uint out_offset, no_diff uint count, expand each T args) where T : ITask
+void run_tasks_dense_prepared<Mask : IGradientMask, Head : ITask, each T>(
+    no_diff uint out_offset, no_diff uint count,
+    no_diff CollectorRowContext row_context, no_diff Mask mask,
+    Head head, expand each T args) where T : ITask
 {
     const uint tid = cudaBlockIdx().x * cudaBlockDim().x + cudaThreadIdx().x;
     if (tid >= count) {
         return;
     }
-    expand run_task(tid, count, out_offset, DenseRows(), each args);
+    run_task(tid, count, out_offset, DenseRows(), row_context, mask, head);
+    expand run_task(tid, count, out_offset, DenseRows(), row_context, mask, each args);
 }
 
-public void run_tasks_segmented<each T>(
+[BackwardDerivative(run_tasks_dense_backward)]
+public void run_tasks_dense<Head : ITask, each T>(
+    no_diff uint out_offset, no_diff uint count, Head head, expand each T args) where T : ITask
+{
+    const uint tid = cudaBlockIdx().x * cudaBlockDim().x + cudaThreadIdx().x;
+    if (tid >= count) {
+        return;
+    }
+    // Forward needs only the row data already used by tracked poses/density;
+    // it does not populate or synchronize the backward-only shared flag cache.
+    run_tasks_dense_prepared(
+        out_offset, count, head.row_context(tid), head.gradient_mask(), head, expand each args);
+}
+
+void run_tasks_dense_backward<Head : ITask, each T>(
+    no_diff uint out_offset, no_diff uint count, Head head, expand each T args) where T : ITask
+{
+    const uint tid = cudaBlockIdx().x * cudaBlockDim().x + cudaThreadIdx().x;
+    var row_context = CollectorRowContext(0, false);
+    if (tid < count) {
+        row_context = head.row_context(tid);
+    }
+    let mask = head.gradient_mask();
+    mask.prepare_backward(row_context);
+    bwd_diff(run_tasks_dense_prepared)(out_offset, count, row_context, mask, head, expand each args);
+}
+
+public void run_tasks_segmented<Head : ITask, each T>(
     no_diff uint out_offset, no_diff uint count, no_diff LayerSegments segments,
-    expand each T args) where T : ITask
+    Head head, expand each T args) where T : ITask
 {
     const uint tid = cudaBlockIdx().x * cudaBlockDim().x + cudaThreadIdx().x;
     if (tid >= count) {
@@ -210,7 +338,10 @@ public void run_tasks_segmented<each T>(
     }
     SparseRows rows;
     rows.row_index = segments.row(tid);
-    expand run_task(tid, count, out_offset, rows, each args);
+    let row_context = head.row_context(rows.row_index);
+    let mask = head.gradient_mask();
+    run_task(tid, count, out_offset, rows, row_context, mask, head);
+    expand run_task(tid, count, out_offset, rows, row_context, mask, each args);
 }
 
 //
@@ -251,9 +382,9 @@ struct SigmoidFunction : IUnaryFunction
 // which causes register pressure blowup.
 // OffsetDim: column offset added to the destination index (0 for simple copy).
 [BackwardDerivative(apply_to_buffer_bwd)]
-void apply_to_buffer<UnaryFunction, let N : int, let OffsetDim : int, A : IDiffTensorWrapper, Rows : ICollectRows>(
+void apply_to_buffer<UnaryFunction, let N : int, let OffsetDim : int, A : IDiffTensorWrapper, Rows : ICollectRows, Mask : IGradientMask>(
     no_diff DiffTensorView<float, A> output, no_diff DiffTensorView<float, A> input,
-    no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows
+    no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows, no_diff Mask mask
     ) where UnaryFunction : IUnaryFunction
 {
     [ForceUnroll]
@@ -264,9 +395,9 @@ void apply_to_buffer<UnaryFunction, let N : int, let OffsetDim : int, A : IDiffT
     }
 }
 
-void apply_to_buffer_bwd<UnaryFunction, let N : int, let OffsetDim : int, A : IDiffTensorWrapper, Rows : ICollectRows>(
+void apply_to_buffer_bwd<UnaryFunction, let N : int, let OffsetDim : int, A : IDiffTensorWrapper, Rows : ICollectRows, Mask : IGradientMask>(
     no_diff DiffTensorView<float, A> output, no_diff DiffTensorView<float, A> input,
-    no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows
+    no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows, no_diff Mask mask
     ) where UnaryFunction : IUnaryFunction
 {
     // collect() permits backward only for dense launches.
@@ -278,7 +409,7 @@ void apply_to_buffer_bwd<UnaryFunction, let N : int, let OffsetDim : int, A : ID
         // Chain rule: use Slang's autodiff for the unary function derivative.
         var dp = diffPair(input.primal.load(index));
         bwd_diff(UnaryFunction.apply)(dp, d_out);
-        input.diff.loadOnce_backward<float, 2>(index, dp.d);
+        input.diff.loadOnce_backward<float, 2>(index, mask.keep(index.x) ? dp.d : 0.0f);
     }
 };
 
@@ -290,10 +421,46 @@ public struct Collector_Copy<let N : int> : ITask
     DiffTensorView input;
     DiffTensorView output;
 
+    public typedef KeepAllGradients GradientMask;
+
     [Differentiable]
-    public void run<Rows : ICollectRows>(no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows)
+    public void run<Rows : ICollectRows, Mask : IGradientMask>(no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows, no_diff CollectorRowContext row_context, no_diff Mask mask)
     {
-        apply_to_buffer<CopyFunction, N, 0>(output, input, tid, count, out_offset, rows);
+        apply_to_buffer<CopyFunction, N, 0>(output, input, tid, count, out_offset, rows, mask);
+    }
+};
+
+// Forward-only copy for outputs whose input gradient is exactly the output gradient:
+// the caller takes that gradient as a view of the output gradient rows, so backward does nothing.
+[BackwardDerivative(copy_no_gradient_bwd)]
+void copy_no_gradient<let N : int, A : IDiffTensorWrapper, Rows : ICollectRows>(
+    no_diff DiffTensorView<float, A> output, no_diff DiffTensorView<float, A> input,
+    no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows)
+{
+    [ForceUnroll]
+    for (int i = 0; i < N; ++i) {
+        const uint2 index = rows.component<N>(uint(i), tid, count);
+        output.primal.store(uint2(index.x + out_offset, index.y), input.primal.load(index));
+    }
+}
+
+void copy_no_gradient_bwd<let N : int, A : IDiffTensorWrapper, Rows : ICollectRows>(
+    no_diff DiffTensorView<float, A> output, no_diff DiffTensorView<float, A> input,
+    no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows)
+{
+}
+
+public struct Collector_CopyNoGradient<let N : int> : ITask
+{
+    DiffTensorView input;
+    DiffTensorView output;
+
+    public typedef KeepAllGradients GradientMask;
+
+    [Differentiable]
+    public void run<Rows : ICollectRows, Mask : IGradientMask>(no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows, no_diff CollectorRowContext row_context, no_diff Mask mask)
+    {
+        copy_no_gradient<N>(output, input, tid, count, out_offset, rows);
     }
 };
 
@@ -306,14 +473,16 @@ public struct RotationsCollector_Normalize : ITask
     DiffTensorView input;
     DiffTensorView output;
 
+    public typedef KeepAllGradients GradientMask;
+
     [Differentiable]
-    public void run<Rows : ICollectRows>(no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows)
+    public void run<Rows : ICollectRows, Mask : IGradientMask>(no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows, no_diff CollectorRowContext row_context, no_diff Mask mask)
     {
         const uint row = rows.row(tid);
         const uint out_index = out_offset + row;
 
         // OPTME: We could do vectorized float4 load.
-        var rot = input.loadVecOnce<4>(uint2(row,0));
+        var rot = load_vector_gradient_masked<4>(input, uint2(row,0), mask);
         rot = quaternion::normalizeSafe(rot);
         output.storeVecOnce<4>(uint2(out_index,0), rot);
     }
@@ -325,10 +494,12 @@ public struct ScalesCollector_Exp : ITask
     DiffTensorView input;
     DiffTensorView output;
 
+    public typedef KeepAllGradients GradientMask;
+
     [Differentiable]
-    public void run<Rows : ICollectRows>(no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows)
+    public void run<Rows : ICollectRows, Mask : IGradientMask>(no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows, no_diff CollectorRowContext row_context, no_diff Mask mask)
     {
-        apply_to_buffer<ExpFunction, 3, 0>(output, input, tid, count, out_offset, rows);
+        apply_to_buffer<ExpFunction, 3, 0>(output, input, tid, count, out_offset, rows, mask);
     }
 };
 
@@ -338,10 +509,12 @@ public struct DensitiesCollector_Sigmoid : ITask
     DiffTensorView input;
     DiffTensorView output;
 
+    public typedef KeepAllGradients GradientMask;
+
     [Differentiable]
-    public void run<Rows : ICollectRows>(no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows)
+    public void run<Rows : ICollectRows, Mask : IGradientMask>(no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows, no_diff CollectorRowContext row_context, no_diff Mask mask)
     {
-        apply_to_buffer<SigmoidFunction, 1, 0>(output, input, tid, count, out_offset, rows);
+        apply_to_buffer<SigmoidFunction, 1, 0>(output, input, tid, count, out_offset, rows, mask);
     }
 };
 
@@ -406,25 +579,26 @@ struct HalfDiffView : IOutputView
 // recomputation is permitted even if the function may have side effects.
 [PreferRecompute(SideEffectBehavior.Allow)]
 [Differentiable]
-float load_spherical_feature<let AlbedoDim : int>(
+float load_spherical_feature<let AlbedoDim : int, Mask : IGradientMask>(
     DiffTensorView albedo,
     DiffTensorView specular,
-    no_diff uint2 index)
+    no_diff uint2 index, no_diff Mask mask)
 {
     if (index.y < AlbedoDim) {
-        return albedo.loadOnce(index);
+        return load_gradient_masked(albedo, index, mask);
     }
     else {
-        return specular.loadOnce(uint2(index.x, index.y - AlbedoDim));
+        return load_gradient_masked(specular, uint2(index.x, index.y - AlbedoDim), mask);
     }
 }
 
 [Differentiable]
-void compute_spherical_features_copy<let AlbedoDim : int, let SpecularDim : int, OutputView : IOutputView, Rows : ICollectRows>(
+void compute_spherical_features_copy<let AlbedoDim : int, let SpecularDim : int, OutputView : IOutputView, Rows : ICollectRows, Mask : IGradientMask>(
     no_diff uint tid,
     no_diff uint count,
     no_diff uint out_offset,
     no_diff Rows rows,
+    no_diff Mask mask,
     DiffTensorView albedo,
     DiffTensorView specular,
     OutputView output)
@@ -435,7 +609,7 @@ void compute_spherical_features_copy<let AlbedoDim : int, let SpecularDim : int,
     for (int i = 0; i < nb_components; ++i) {
         const var index = rows.component<nb_components>(uint(i), tid, count);
         const var out_index = uint2(index.x + out_offset, index.y);
-        output.store(out_index, load_spherical_feature<AlbedoDim>(albedo, specular, index));
+        output.store(out_index, load_spherical_feature<AlbedoDim>(albedo, specular, index, mask));
     }
 }
 
@@ -445,11 +619,13 @@ public struct SphericalFeaturesCollector_Copy<let AlbedoDim : int, let SpecularD
     DiffTensorView specular;
     DiffTensorView output;
 
+    public typedef KeepAllGradients GradientMask;
+
     [Differentiable]
-    public void run<Rows : ICollectRows>(no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows)
+    public void run<Rows : ICollectRows, Mask : IGradientMask>(no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows, no_diff CollectorRowContext row_context, no_diff Mask mask)
     {
         compute_spherical_features_copy<AlbedoDim, SpecularDim>(
-            tid, count, out_offset, rows, albedo, specular, output);
+            tid, count, out_offset, rows, mask, albedo, specular, output);
     }
 };
 
@@ -460,11 +636,13 @@ public struct SphericalFeaturesCollector_Copy_FP16<let AlbedoDim : int, let Spec
     DiffTensorView specular;
     HalfDiffView output;
 
+    public typedef KeepAllGradients GradientMask;
+
     [Differentiable]
-    public void run<Rows : ICollectRows>(no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows)
+    public void run<Rows : ICollectRows, Mask : IGradientMask>(no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows, no_diff CollectorRowContext row_context, no_diff Mask mask)
     {
         compute_spherical_features_copy<AlbedoDim, SpecularDim>(
-            tid, count, out_offset, rows, albedo, specular, output);
+            tid, count, out_offset, rows, mask, albedo, specular, output);
     }
 };
 
@@ -640,8 +818,9 @@ void compute_spherical_features_fourier<
     TimeEmbedding : ITimeEmbedding,
     OutputView: IOutputView,
     Rows : ICollectRows,
+    Mask : IGradientMask,
     >(
-    no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows,
+    no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows, no_diff Mask mask,
     TimestampsFetcher timestamps_fetcher,
     TimeEmbedding time_embedding,
     DiffTensorView albedo,
@@ -668,7 +847,7 @@ void compute_spherical_features_fourier<
     // j=0 is cos(0), so its Fourier weight is exactly 1.
     [ForceUnroll]
     for (int i = 0; i < AlbedoDim; ++i) {
-        feature_albedo[i] += (scalar_t)albedo.loadOnce(uint3(row, 0, i));
+        feature_albedo[i] += (scalar_t)load_gradient_masked(albedo, uint3(row, 0, i), mask);
     }
 
     // Fourier band-0 theta must stay in genuine fp64. Slang types unsuffixed
@@ -692,14 +871,14 @@ void compute_spherical_features_fourier<
         const int sin_j = 2 * k - 1;
         [ForceUnroll]
         for (int i = 0; i < AlbedoDim; ++i) {
-            feature_albedo[i] += sin_k * (scalar_t)albedo.loadOnce(uint3(row, sin_j, i));
+            feature_albedo[i] += sin_k * (scalar_t)load_gradient_masked(albedo, uint3(row, sin_j, i), mask);
         }
 
         const int cos_j = 2 * k;
         if (cos_j < FourierDim) {
             [ForceUnroll]
             for (int i = 0; i < AlbedoDim; ++i) {
-                feature_albedo[i] += cos_k * (scalar_t)albedo.loadOnce(uint3(row, cos_j, i));
+                feature_albedo[i] += cos_k * (scalar_t)load_gradient_masked(albedo, uint3(row, cos_j, i), mask);
             }
         }
     }
@@ -714,7 +893,7 @@ void compute_spherical_features_fourier<
     for (int i = 0; i < SpecularDim; ++i) {
         const uint2 spec_index = rows.component<SpecularDim>(uint(i), tid, count);
         const uint2 out_idx = uint2(spec_index.x + out_offset, uint(AlbedoDim) + spec_index.y);
-        output.store(out_idx, specular.loadOnce(spec_index));
+        output.store(out_idx, load_gradient_masked(specular, spec_index, mask));
     }
 }
 
@@ -735,12 +914,14 @@ public struct SphericalFeaturesCollector_Fourier_Individual<
     DiffTensorView specular;
     DiffTensorView output;
 
+    public typedef KeepAllGradients GradientMask;
+
     [Differentiable]
-    public void run<Rows : ICollectRows>(no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows)
+    public void run<Rows : ICollectRows, Mask : IGradientMask>(no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows, no_diff CollectorRowContext row_context, no_diff Mask mask)
     {
         let timestamps_fetcher = TimestampsGlobalFetcher(timestamp);
         compute_spherical_features_fourier<AlbedoDim, SpecularDim, FourierDim>(
-            tid, count, out_offset, rows, timestamps_fetcher, time_embedding, albedo, specular, output,
+            tid, count, out_offset, rows, mask, timestamps_fetcher, time_embedding, albedo, specular, output,
         );
     }
 };
@@ -757,12 +938,14 @@ public struct SphericalFeaturesCollector_Fourier_Holistic<
     DiffTensorView specular;
     DiffTensorView output;
 
+    public typedef KeepAllGradients GradientMask;
+
     [Differentiable]
-    public void run<Rows : ICollectRows>(no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows)
+    public void run<Rows : ICollectRows, Mask : IGradientMask>(no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows, no_diff CollectorRowContext row_context, no_diff Mask mask)
     {
         let timestamps_fetcher = TimestampsGlobalFetcher(timestamp);
         compute_spherical_features_fourier<AlbedoDim, SpecularDim, FourierDim>(
-            tid, count, out_offset, rows, timestamps_fetcher, time_embedding, albedo, specular, output,
+            tid, count, out_offset, rows, mask, timestamps_fetcher, time_embedding, albedo, specular, output,
         );
     }
 };
@@ -780,12 +963,14 @@ public struct SphericalFeaturesCollector_Fourier_IndividualStep<
     DiffTensorView specular;
     DiffTensorView output;
 
+    public typedef KeepAllGradients GradientMask;
+
     [Differentiable]
-    public void run<Rows : ICollectRows>(no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows)
+    public void run<Rows : ICollectRows, Mask : IGradientMask>(no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows, no_diff CollectorRowContext row_context, no_diff Mask mask)
     {
         let timestamps_fetcher = TimestampsGlobalFetcher(timestamp);
         compute_spherical_features_fourier<AlbedoDim, SpecularDim, FourierDim>(
-            tid, count, out_offset, rows, timestamps_fetcher, time_embedding, albedo, specular, output,
+            tid, count, out_offset, rows, mask, timestamps_fetcher, time_embedding, albedo, specular, output,
         );
     }
 };
@@ -804,12 +989,14 @@ public struct SphericalFeaturesCollector_Fourier_Individual_FP16<
     DiffTensorView specular;
     HalfDiffView output;
 
+    public typedef KeepAllGradients GradientMask;
+
     [Differentiable]
-    public void run<Rows : ICollectRows>(no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows)
+    public void run<Rows : ICollectRows, Mask : IGradientMask>(no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows, no_diff CollectorRowContext row_context, no_diff Mask mask)
     {
         let timestamps_fetcher = TimestampsGlobalFetcher(timestamp);
         compute_spherical_features_fourier<AlbedoDim, SpecularDim, FourierDim>(
-            tid, count, out_offset, rows, timestamps_fetcher, time_embedding, albedo, specular, output,
+            tid, count, out_offset, rows, mask, timestamps_fetcher, time_embedding, albedo, specular, output,
         );
     }
 };
@@ -826,12 +1013,14 @@ public struct SphericalFeaturesCollector_Fourier_Holistic_FP16<
     DiffTensorView specular;
     HalfDiffView output;
 
+    public typedef KeepAllGradients GradientMask;
+
     [Differentiable]
-    public void run<Rows : ICollectRows>(no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows)
+    public void run<Rows : ICollectRows, Mask : IGradientMask>(no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows, no_diff CollectorRowContext row_context, no_diff Mask mask)
     {
         let timestamps_fetcher = TimestampsGlobalFetcher(timestamp);
         compute_spherical_features_fourier<AlbedoDim, SpecularDim, FourierDim>(
-            tid, count, out_offset, rows, timestamps_fetcher, time_embedding, albedo, specular, output,
+            tid, count, out_offset, rows, mask, timestamps_fetcher, time_embedding, albedo, specular, output,
         );
     }
 };
@@ -849,12 +1038,188 @@ public struct SphericalFeaturesCollector_Fourier_IndividualStep_FP16<
     DiffTensorView specular;
     HalfDiffView output;
 
+    public typedef KeepAllGradients GradientMask;
+
     [Differentiable]
-    public void run<Rows : ICollectRows>(no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows)
+    public void run<Rows : ICollectRows, Mask : IGradientMask>(no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows, no_diff CollectorRowContext row_context, no_diff Mask mask)
     {
         let timestamps_fetcher = TimestampsGlobalFetcher(timestamp);
         compute_spherical_features_fourier<AlbedoDim, SpecularDim, FourierDim>(
-            tid, count, out_offset, rows, timestamps_fetcher, time_embedding, albedo, specular, output,
+            tid, count, out_offset, rows, mask, timestamps_fetcher, time_embedding, albedo, specular, output,
+        );
+    }
+};
+
+
+// A Gaussian row belongs to one camera in the flattened [B,N,...] layer.
+// Independent camera frame windows must not be averaged together.
+public struct TimestampsCameraBatchFetcher : ITimestampsFetcher {
+    // Borrowed CUDA int64 [B] timestamps in microseconds, in batch order.
+    public TensorView<int64_t> timestamps;
+    // Positive Gaussian count N in each camera-major [B,N,...] layer.
+    public uint rows_per_camera;
+    // Resolve the exposure timestamp for a flattened Gaussian row.
+    int64_t fetch(no_diff uint row) {
+        return timestamps.load(row / rows_per_camera);
+    }
+};
+
+public struct SphericalFeaturesCollector_Fourier_Individual_CameraBatch<
+    let AlbedoDim : int,
+    let SpecularDim : int,
+    let FourierDim : int,
+    > : ITask
+{
+    // Layer-owned mapping from microsecond timestamps to dimensionless Fourier phase.
+    IndividualRemapTimeInputEmbedding time_embedding;
+    no_diff TensorView<int64_t> timestamps; // Borrowed CUDA int64 [B], microseconds.
+    DiffTensorView albedo; // Borrowed CUDA float32 [B*N, FourierDim, AlbedoDim].
+    DiffTensorView specular; // Borrowed CUDA float32 [B*N, SpecularDim].
+    DiffTensorView output; // Caller-owned CUDA float32 [output_rows, AlbedoDim + SpecularDim].
+
+    // Evaluate temporal albedo and copy specular features into selected output rows.
+    public typedef KeepAllGradients GradientMask;
+
+    [Differentiable]
+    public void run<Rows : ICollectRows, Mask : IGradientMask>(no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows, no_diff CollectorRowContext row_context, no_diff Mask mask)
+    {
+        let timestamps_fetcher = TimestampsCameraBatchFetcher(timestamps, uint(albedo.size(0) / timestamps.size(0)));
+        compute_spherical_features_fourier<AlbedoDim, SpecularDim, FourierDim>(
+            tid, count, out_offset, rows, mask, timestamps_fetcher, time_embedding, albedo, specular, output,
+        );
+    }
+};
+
+public struct SphericalFeaturesCollector_Fourier_Holistic_CameraBatch<
+    let AlbedoDim : int,
+    let SpecularDim : int,
+    let FourierDim : int,
+    > : ITask
+{
+    // Layer-owned mapping from microsecond timestamps to dimensionless Fourier phase.
+    HolisticRemapTimeInputEmbedding time_embedding;
+    no_diff TensorView<int64_t> timestamps; // Borrowed CUDA int64 [B], microseconds.
+    DiffTensorView albedo; // Borrowed CUDA float32 [B*N, FourierDim, AlbedoDim].
+    DiffTensorView specular; // Borrowed CUDA float32 [B*N, SpecularDim].
+    DiffTensorView output; // Caller-owned CUDA float32 [output_rows, AlbedoDim + SpecularDim].
+
+    // Evaluate temporal albedo and copy specular features into selected output rows.
+    public typedef KeepAllGradients GradientMask;
+
+    [Differentiable]
+    public void run<Rows : ICollectRows, Mask : IGradientMask>(no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows, no_diff CollectorRowContext row_context, no_diff Mask mask)
+    {
+        let timestamps_fetcher = TimestampsCameraBatchFetcher(timestamps, uint(albedo.size(0) / timestamps.size(0)));
+        compute_spherical_features_fourier<AlbedoDim, SpecularDim, FourierDim>(
+            tid, count, out_offset, rows, mask, timestamps_fetcher, time_embedding, albedo, specular, output,
+        );
+    }
+};
+
+public struct SphericalFeaturesCollector_Fourier_IndividualStep_CameraBatch<
+    let AlbedoDim : int,
+    let SpecularDim : int,
+    let FourierDim : int,
+    let NumSteps : int,
+    > : ITask
+{
+    // Layer-owned mapping from microsecond timestamps to dimensionless Fourier phase.
+    IndividualStepTimeInputEmbedding<NumSteps> time_embedding;
+    no_diff TensorView<int64_t> timestamps; // Borrowed CUDA int64 [B], microseconds.
+    DiffTensorView albedo; // Borrowed CUDA float32 [B*N, FourierDim, AlbedoDim].
+    DiffTensorView specular; // Borrowed CUDA float32 [B*N, SpecularDim].
+    DiffTensorView output; // Caller-owned CUDA float32 [output_rows, AlbedoDim + SpecularDim].
+
+    // Evaluate temporal albedo and copy specular features into selected output rows.
+    public typedef KeepAllGradients GradientMask;
+
+    [Differentiable]
+    public void run<Rows : ICollectRows, Mask : IGradientMask>(no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows, no_diff CollectorRowContext row_context, no_diff Mask mask)
+    {
+        let timestamps_fetcher = TimestampsCameraBatchFetcher(timestamps, uint(albedo.size(0) / timestamps.size(0)));
+        compute_spherical_features_fourier<AlbedoDim, SpecularDim, FourierDim>(
+            tid, count, out_offset, rows, mask, timestamps_fetcher, time_embedding, albedo, specular, output,
+        );
+    }
+};
+
+// fp16 output variants of the three Fourier task structs.
+
+public struct SphericalFeaturesCollector_Fourier_Individual_FP16_CameraBatch<
+    let AlbedoDim : int,
+    let SpecularDim : int,
+    let FourierDim : int,
+    > : ITask
+{
+    // Layer-owned mapping from microsecond timestamps to dimensionless Fourier phase.
+    IndividualRemapTimeInputEmbedding time_embedding;
+    no_diff TensorView<int64_t> timestamps; // Borrowed CUDA int64 [B], microseconds.
+    DiffTensorView albedo; // Borrowed CUDA float32 [B*N, FourierDim, AlbedoDim].
+    DiffTensorView specular; // Borrowed CUDA float32 [B*N, SpecularDim].
+    HalfDiffView output; // Caller-owned CUDA float16 [output_rows, AlbedoDim + SpecularDim].
+
+    // Evaluate temporal albedo and copy specular features into selected output rows.
+    public typedef KeepAllGradients GradientMask;
+
+    [Differentiable]
+    public void run<Rows : ICollectRows, Mask : IGradientMask>(no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows, no_diff CollectorRowContext row_context, no_diff Mask mask)
+    {
+        let timestamps_fetcher = TimestampsCameraBatchFetcher(timestamps, uint(albedo.size(0) / timestamps.size(0)));
+        compute_spherical_features_fourier<AlbedoDim, SpecularDim, FourierDim>(
+            tid, count, out_offset, rows, mask, timestamps_fetcher, time_embedding, albedo, specular, output,
+        );
+    }
+};
+
+public struct SphericalFeaturesCollector_Fourier_Holistic_FP16_CameraBatch<
+    let AlbedoDim : int,
+    let SpecularDim : int,
+    let FourierDim : int,
+    > : ITask
+{
+    // Layer-owned mapping from microsecond timestamps to dimensionless Fourier phase.
+    HolisticRemapTimeInputEmbedding time_embedding;
+    no_diff TensorView<int64_t> timestamps; // Borrowed CUDA int64 [B], microseconds.
+    DiffTensorView albedo; // Borrowed CUDA float32 [B*N, FourierDim, AlbedoDim].
+    DiffTensorView specular; // Borrowed CUDA float32 [B*N, SpecularDim].
+    HalfDiffView output; // Caller-owned CUDA float16 [output_rows, AlbedoDim + SpecularDim].
+
+    // Evaluate temporal albedo and copy specular features into selected output rows.
+    public typedef KeepAllGradients GradientMask;
+
+    [Differentiable]
+    public void run<Rows : ICollectRows, Mask : IGradientMask>(no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows, no_diff CollectorRowContext row_context, no_diff Mask mask)
+    {
+        let timestamps_fetcher = TimestampsCameraBatchFetcher(timestamps, uint(albedo.size(0) / timestamps.size(0)));
+        compute_spherical_features_fourier<AlbedoDim, SpecularDim, FourierDim>(
+            tid, count, out_offset, rows, mask, timestamps_fetcher, time_embedding, albedo, specular, output,
+        );
+    }
+};
+
+public struct SphericalFeaturesCollector_Fourier_IndividualStep_FP16_CameraBatch<
+    let AlbedoDim : int,
+    let SpecularDim : int,
+    let FourierDim : int,
+    let NumSteps : int,
+    > : ITask
+{
+    // Layer-owned mapping from microsecond timestamps to dimensionless Fourier phase.
+    IndividualStepTimeInputEmbedding<NumSteps> time_embedding;
+    no_diff TensorView<int64_t> timestamps; // Borrowed CUDA int64 [B], microseconds.
+    DiffTensorView albedo; // Borrowed CUDA float32 [B*N, FourierDim, AlbedoDim].
+    DiffTensorView specular; // Borrowed CUDA float32 [B*N, SpecularDim].
+    HalfDiffView output; // Caller-owned CUDA float16 [output_rows, AlbedoDim + SpecularDim].
+
+    // Evaluate temporal albedo and copy specular features into selected output rows.
+    public typedef KeepAllGradients GradientMask;
+
+    [Differentiable]
+    public void run<Rows : ICollectRows, Mask : IGradientMask>(no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows, no_diff CollectorRowContext row_context, no_diff Mask mask)
+    {
+        let timestamps_fetcher = TimestampsCameraBatchFetcher(timestamps, uint(albedo.size(0) / timestamps.size(0)));
+        compute_spherical_features_fourier<AlbedoDim, SpecularDim, FourierDim>(
+            tid, count, out_offset, rows, mask, timestamps_fetcher, time_embedding, albedo, specular, output,
         );
     }
 };
@@ -953,34 +1318,27 @@ void build_active_tracks_indices_time_only(
     output_active_tracks_indices[my_idx] = int32_t(tid);
 }
 
-[CUDAKernel]
-[AutoPyBindCUDA]
-// Used by the camera timestamp path, and by the lidar timestamp path when
-// active tile rendering supplies camera frustum rays for culling.
-void build_active_tracks_indices_time_frustum(
-    TensorView<int32_t> output_active_tracks_indices,
-    TensorView<int32_t> output_active_count,
+// Shared predicate for a flattened [H, W, 6] ray grid starting at ray_offset.
+[ForceInline]
+bool track_intersects_time_frustum(
     TensorView<float> tracks_poses,
     TensorView<int64_t> tracks_timestamps,
     TensorView<int32_t> tracks_packinfo,
     TensorView<float> cuboids_dimensions,
     TensorView<float> frustum_rays,
-    no_diff int64_t frame_start_timestamp,
-    no_diff int64_t frame_end_timestamp,
-    no_diff int32_t frustum_rays_height,
-    no_diff int32_t frustum_rays_width,
-    no_diff float frustum_margin_rad,
+    uint tid,
+    int64_t frame_start_timestamp,
+    int64_t frame_end_timestamp,
+    uint ray_offset,
+    int32_t frustum_rays_height,
+    int32_t frustum_rays_width,
+    float frustum_margin_rad,
+    bool use_frustum,
 ) {
-    let nb_tracks = tracks_packinfo.size(0);
-    let tid = cudaBlockIdx().x * cudaBlockDim().x + cudaThreadIdx().x;
-    if (tid >= nb_tracks) {
-        return;
-    }
-
     let track_start = tracks_packinfo.load(uint2(tid, 0));
     let track_length = tracks_packinfo.load(uint2(tid, 1));
     if (track_length <= 0) {
-        return;
+        return false;
     }
 
     let track_timestamps_ptr = ImmutablePtr<int64_t>(tracks_timestamps.data_ptr_at(track_start));
@@ -989,8 +1347,18 @@ void build_active_tracks_indices_time_frustum(
 
     // Stage 1: time-range overlap with the frame exposure window.
     if (track_t0 > frame_end_timestamp || track_tN < frame_start_timestamp) {
-        return;
+        return false;
     }
+
+    if (!use_frustum) {
+        return true;
+    }
+
+    // Keep the corner order identical for scalar and camera-batched ray grids.
+    let idx_TL = ray_offset;
+    let idx_TR = ray_offset + uint(frustum_rays_width - 1);
+    let idx_BR = ray_offset + uint(frustum_rays_height * frustum_rays_width - 1);
+    let idx_BL = ray_offset + uint((frustum_rays_height - 1) * frustum_rays_width);
 
     // Stage 2: conservative spatial cull. Use a sphere with radius equal
     // to the cuboid half diagonal, swept piecewise between pose centers.
@@ -1031,14 +1399,6 @@ void build_active_tracks_indices_time_frustum(
         end_interior_pose_idx_exclusive = sweep_end_indices._0 + 1;
     }
 
-    // Derive the frustum apex + 4 corner rays from the FOV corners of
-    // the camera image grid.  frustum_rays is laid out as the flattening of an
-    // [H, W, 6] tensor (B=1).  The 4 corners are the first/last column
-    // of the first/last row.
-    let idx_TL = uint(0);
-    let idx_TR = uint(frustum_rays_width - 1);
-    let idx_BR = uint(frustum_rays_height * frustum_rays_width - 1);
-    let idx_BL = uint((frustum_rays_height - 1) * frustum_rays_width);
     let o_TL = frustum_rays.loadVec<3>(uint2(idx_TL, 0));
     let o_TR = frustum_rays.loadVec<3>(uint2(idx_TR, 0));
     let o_BR = frustum_rays.loadVec<3>(uint2(idx_BR, 0));
@@ -1096,8 +1456,42 @@ void build_active_tracks_indices_time_frustum(
         }
 
         if (all_centers_outside) {
-            return;
+            return false;
         }
+    }
+
+    return true;
+}
+
+[CUDAKernel]
+[AutoPyBindCUDA]
+// Used by the camera timestamp path, and by the lidar timestamp path when
+// active tile rendering supplies camera frustum rays for culling.
+void build_active_tracks_indices_time_frustum(
+    TensorView<int32_t> output_active_tracks_indices,
+    TensorView<int32_t> output_active_count,
+    TensorView<float> tracks_poses,
+    TensorView<int64_t> tracks_timestamps,
+    TensorView<int32_t> tracks_packinfo,
+    TensorView<float> cuboids_dimensions,
+    TensorView<float> frustum_rays,
+    no_diff int64_t frame_start_timestamp,
+    no_diff int64_t frame_end_timestamp,
+    no_diff int32_t frustum_rays_height,
+    no_diff int32_t frustum_rays_width,
+    no_diff float frustum_margin_rad,
+) {
+    let nb_tracks = tracks_packinfo.size(0);
+    let tid = cudaBlockIdx().x * cudaBlockDim().x + cudaThreadIdx().x;
+    if (tid >= nb_tracks) {
+        return;
+    }
+
+    if (!track_intersects_time_frustum(
+            tracks_poses, tracks_timestamps, tracks_packinfo, cuboids_dimensions,
+            frustum_rays, tid, frame_start_timestamp, frame_end_timestamp,
+            uint(0), frustum_rays_height, frustum_rays_width, frustum_margin_rad, true)) {
+        return;
     }
 
     // Survived all 4 plane tests. Claim a slot in the compact list.
@@ -1911,6 +2305,25 @@ struct Modifier_Rotate : IModifier<4> {
     }
 };
 
+// Preserve the conditional density primal while always initializing its gradient.
+[BackwardDerivative(collect_track_density_bwd)]
+float collect_track_density(no_diff DiffTensorView input, no_diff uint row, no_diff bool keep)
+{
+    return keep ? SigmoidFunction.apply(input.primal.load(uint2(row, 0))) : 0.0f;
+}
+
+void collect_track_density_bwd(
+    no_diff DiffTensorView input, no_diff uint row, no_diff bool keep, float gradient)
+{
+    float result = 0.0f;
+    if (keep) {
+        var value = diffPair(input.primal.load(uint2(row, 0)));
+        bwd_diff(SigmoidFunction.apply)(value, gradient);
+        result = value.d;
+    }
+    input.diff.loadOnce_backward<float, 2>(uint2(row, 0), result);
+}
+
 // Positions, rotations and densities.
 //
 // We do positions and rotations together to do fewer reads to the poses to apply.
@@ -1936,13 +2349,13 @@ void collect_positions_rotations_densities_for_tracks<
     DiffTensorView output_rotations,
     DiffTensorView output_densities,
     DiffTensorView tracks_poses,
-    no_diff TensorView<int32_t> tracks_ids,
-    no_diff TensorView<bool> keep_mask,
+    no_diff CollectorRowContext row_context,
     PositionsModifier positions_modifier,
     RotationsModifier rotations_modifier,
 ) {
-    let track_idx = tracks_ids.load(tid);
-    let keep = keep_mask.load(track_idx);
+    const int32_t track_idx = row_context.track_idx;
+    const bool keep = row_context.keep;
+    let mask = RowGradientMask(keep);
 
     // Read the pose.
     const var pose = transform.SE3.from_vec(
@@ -1951,13 +2364,13 @@ void collect_positions_rotations_densities_for_tracks<
     );
 
     // Read the position to transform.
-    float3 position = input_positions.loadVecOnce<3>(uint2(tid, 0));
+    float3 position = load_vector_gradient_masked<3>(input_positions, uint2(tid, 0), mask);
     position = positions_modifier.apply(position);
 
     // Read the rotation to transform.
     // It is stored in wxyz, but the current library expects xyzw.
     // wxyz -> xyzw => (0,1,2,3) -> (1,2,3,0) => We read yzwx
-    float4 rotation = input_rotations.loadVecOnce<4>(uint2(tid, 0)).yzwx;
+    float4 rotation = load_vector_gradient_masked<4>(input_rotations, uint2(tid, 0), mask).yzwx;
     rotation = quaternion::normalizeSafe(rotation);
     rotation = rotations_modifier.apply(rotation);
 
@@ -1972,17 +2385,10 @@ void collect_positions_rotations_densities_for_tracks<
     // xyzw -> wxyz => (0,1,2,3) -> (3,0,1,2) => We write wxyz
     output_rotations.storeVecOnce<4>(uint2(out_index, 0), rotation.wxyz);
 
-    // Densities.
-    float density;
-    if (keep) {
-        density = input_densities.loadOnce(uint2(tid, 0));
-        density = SigmoidFunction.apply(density);
-    }
-    else {
-        // No gradient will be written back for this index.
-        density = 0.0f;
-    }
-    output_densities.storeOnce(uint2(out_index, 0), density);
+    // This accessor also writes disabled density gradients: their primals are
+    // deliberately unread, so an ordinary masked load would never run backward.
+    output_densities.storeOnce(
+        uint2(out_index, 0), collect_track_density(input_densities, tid, keep));
 }
 
 public struct PositionsRotationsDensitiesCollector_Tracks : ITask
@@ -1997,14 +2403,20 @@ public struct PositionsRotationsDensitiesCollector_Tracks : ITask
     no_diff TensorView<int32_t> tracks_ids;
     no_diff TensorView<bool> keep_mask;
 
+    public typedef TrackGradientMask GradientMask;
+    public override CollectorRowContext row_context(uint row)
+    {
+        return load_track_row(row, tracks_ids, keep_mask);
+    }
+
     [Differentiable]
-    void run<Rows : ICollectRows>(no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows)
+    void run<Rows : ICollectRows, Mask : IGradientMask>(no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows, no_diff CollectorRowContext row_context, no_diff Mask mask)
     {
         collect_positions_rotations_densities_for_tracks(
             rows.row(tid), out_offset,
             input_positions, input_rotations, input_densities,
             output_positions, output_rotations, output_densities,
-            tracks_poses, tracks_ids, keep_mask,
+            tracks_poses, row_context,
             Modifier_Copy<3>(), Modifier_Copy<4>(),
         );
     }
@@ -2022,64 +2434,6 @@ void trigger_type_export(
     PositionsRotationsDensitiesCollector_Tracks tracks_collector,
 ) {
 }
-
-// Zero one (Gaussian, channel) of a flattened [N, D] grad-buffer view. Python
-// flattens all trailing dimensions into D; adjacent threads share a Gaussian
-// and take consecutive channels so a warp writes a contiguous span.
-void zero_at_coord(
-    no_diff uint gaussian_idx,
-    no_diff uint channel_idx,
-    no_diff TensorView<float> buffer,
-) {
-    if (channel_idx < buffer.size(1)) {
-        buffer.store(uint2(gaussian_idx, channel_idx), 0.0f);
-    }
-}
-
-// 2D launch: thread.x = channel, thread.y = Gaussian. Flattened views also
-// cover trailing channels that the old scalar loop missed for rank-3+ grads;
-// the thread mapping makes these stores coalesce.
-[CUDAKernel]
-[AutoPyBindCUDA]
-void zero_gradients_for_disabled_tracks_2d(
-    TensorView<int32_t> tracks_ids,
-    TensorView<bool> keep_mask,
-    TensorView<float> positions_grad,
-    TensorView<float> rotations_grad,
-    TensorView<float> scales_grad,
-    TensorView<float> densities_grad,
-    TensorView<float> extra_signal_grad,
-    TensorView<float> camera_extra_signal_grad,
-    TensorView<float> lidar_extra_signal_grad,
-    TensorView<float> features_albedo_grad,
-    TensorView<float> features_specular_grad,
-) {
-    const uint channel_idx = cudaBlockIdx().y * cudaBlockDim().x + cudaThreadIdx().x;
-    const uint gaussian_idx = cudaBlockIdx().x * cudaBlockDim().y + cudaThreadIdx().y;
-    if (gaussian_idx >= tracks_ids.size(0)) {
-        return;
-    }
-
-    uint gaussian_is_kept = 0;
-    if (cudaThreadIdx().x == 0) {
-        let track_id = tracks_ids.load(gaussian_idx);
-        gaussian_is_kept = keep_mask.load(track_id) ? 1 : 0;
-    }
-    if (WaveReadLaneFirst(gaussian_is_kept) != 0) {
-        return;
-    }
-
-    zero_at_coord(gaussian_idx, channel_idx, positions_grad);
-    zero_at_coord(gaussian_idx, channel_idx, rotations_grad);
-    zero_at_coord(gaussian_idx, channel_idx, scales_grad);
-    zero_at_coord(gaussian_idx, channel_idx, densities_grad);
-    zero_at_coord(gaussian_idx, channel_idx, extra_signal_grad);
-    zero_at_coord(gaussian_idx, channel_idx, camera_extra_signal_grad);
-    zero_at_coord(gaussian_idx, channel_idx, lidar_extra_signal_grad);
-    zero_at_coord(gaussian_idx, channel_idx, features_albedo_grad);
-    zero_at_coord(gaussian_idx, channel_idx, features_specular_grad);
-}
-
 
 //
 // Implementations for dynamic rigid layer.
@@ -2099,8 +2453,14 @@ public struct PositionsRotationsDensitiesCollector_Deformable : ITask
     DiffTensorView deform_positions;
     DiffTensorView deform_rotations;
 
+    public typedef TrackGradientMask GradientMask;
+    public override CollectorRowContext row_context(uint row)
+    {
+        return load_track_row(row, tracks_ids, keep_mask);
+    }
+
     [Differentiable]
-    void run<Rows : ICollectRows>(no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows)
+    void run<Rows : ICollectRows, Mask : IGradientMask>(no_diff uint tid, no_diff uint count, no_diff uint out_offset, no_diff Rows rows, no_diff CollectorRowContext row_context, no_diff Mask mask)
     {
         const uint row = rows.row(tid);
         const float3 deform_position = deform_positions.loadVecOnce<3>(uint2(row, 0));
@@ -2113,8 +2473,10 @@ public struct PositionsRotationsDensitiesCollector_Deformable : ITask
             row, out_offset,
             input_positions, input_rotations, input_densities,
             output_positions, output_rotations, output_densities,
-            tracks_poses, tracks_ids, keep_mask,
+            tracks_poses, row_context,
             Modifier_Add<3>(deform_position), Modifier_Rotate(deform_rotation),
         );
     }
 };
+
+#include "camera_batch_motion.slang"

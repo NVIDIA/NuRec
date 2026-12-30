@@ -90,6 +90,20 @@ log = logging.getLogger("nurec.grpc.grpc_server_config_test")
     default="default",
 )
 @click.option(
+    "--gsplat-camera-tiling",
+    type=click.Choice(("plain", "macro-auto", "macro-8")),
+    default="plain",
+    help="Camera tiling for single-process gsplat serving. macro-auto keeps the configured tile size; "
+    "macro-8 uses 8x8 render tiles. Lidar tiling is unchanged.",
+)
+@click.option(
+    "--gsplat-tile-local-rays/--no-gsplat-tile-local-rays",
+    default=False,
+    help="Generate rays inside gsplat raster tiles for compatible global-shutter CUDA IPC camera batches. "
+    "Requires prefer_camera_batching=true and single-process serving with --renderer=gsplat. "
+    "Other requests retain stored world rays.",
+)
+@click.option(
     "--allowed-image-formats",
     type=str,
     help=ALLOWED_IMAGE_FORMATS_DESCRIPTION,
@@ -105,7 +119,7 @@ log = logging.getLogger("nurec.grpc.grpc_server_config_test")
     "--harmonizer-url",
     type=str,
     help="URL of Harmonizer checkpoint.",
-    default="https://huggingface.co/nvidia/Harmonizer/blob/main/harmonizer_nontemporal.pt",
+    default="https://huggingface.co/nvidia/Harmonizer/resolve/20ca33d4612b1e98e0526b3a7ee604af5b289f58/harmonizer_nontemporal.pt",
 )
 @click.option(
     "--harmonizer-cache",
@@ -202,7 +216,7 @@ log = logging.getLogger("nurec.grpc.grpc_server_config_test")
     type=int,
     help=(
         "Maximum number of egocar hood images cached on the render GPU per server process (least recently "
-        "used eviction). The bank directory itself is only listed at startup; a cached 1920x1080 hood is 33 MB."
+        "used eviction); a cached 1920x1080 hood is 33 MB."
     ),
     default=32,
 )
@@ -326,6 +340,8 @@ def serve_grpc_old(
     health_port: Optional[int],
     test_scenes_are_valid: bool,
     renderer: str,
+    gsplat_camera_tiling: str,
+    gsplat_tile_local_rays: bool,
     allowed_image_formats: Optional[str],
     use_gsplat: Optional[bool],
     enable_harmonizer: bool,
@@ -388,6 +404,7 @@ def test_dynamic_grpc_server_command_equals_old_command():
     launch_only_flags = {
         "multiproc_workers",
         "require_mps",
+        "start_mps",
         "multiproc_require_scene_cache",
         "multiproc_bringup_concurrency",
         "multiproc_max_in_flight",
@@ -436,6 +453,28 @@ def test_multiproc_launch_flags_present_with_defaults():
     assert params["multiproc_admission_timeout_s"].default == 0.0
     # Firing patterns are read at launch to build the LidarBank, not carried in the config;
     # repeatable so a multi-lidar artifact can supply one per model-free unit.
+
+
+@pytest.mark.parametrize(
+    ("args", "error"),
+    [
+        (["--gsplat-camera-tiling", "unknown"], "Invalid value"),
+        (["--gsplat-camera-tiling", "macro-auto"], "requires --renderer=gsplat"),
+        (
+            ["--renderer", "gsplat", "--multiproc-workers", "1", "--gsplat-camera-tiling", "macro-8"],
+            "requires --multiproc-workers=0",
+        ),
+        (["--gsplat-tile-local-rays"], "require --renderer=gsplat"),
+        (
+            ["--renderer", "gsplat", "--multiproc-workers", "1", "--gsplat-tile-local-rays"],
+            "requires --multiproc-workers=0",
+        ),
+    ],
+)
+def test_gsplat_options_reject_invalid_launch(args: list[str], error: str) -> None:
+    result = CliRunner().invoke(serve_grpc, args)
+    assert result.exit_code != 0
+    assert error in result.output
 
 
 @click.command("serve-grpc-test")
@@ -682,13 +721,25 @@ def test_serve_grpc_wires_launch_flags_to_service():
     ):
         result = CliRunner().invoke(
             serve_grpc,
-            ["--cache-size", "3", "--max-backends-per-scene", "2"],
+            [
+                "--cache-size",
+                "3",
+                "--max-backends-per-scene",
+                "2",
+                "--renderer",
+                "gsplat",
+                "--gsplat-camera-tiling",
+                "macro-8",
+                "--gsplat-tile-local-rays",
+            ],
         )
 
     assert result.exit_code == 0, result.output
     service_cls.assert_called_once()
     assert service_cls.call_args.kwargs["cache_size"] == 3
     assert service_cls.call_args.kwargs["max_backends_per_scene"] == 2
+    assert service_cls.call_args.kwargs["server_config"].gsplat_camera_tiling == "macro-8"
+    assert service_cls.call_args.kwargs["server_config"].gsplat_tile_local_rays is True
 
 
 def test_tracks_timestamp_ray_stride_rejects_below_one():

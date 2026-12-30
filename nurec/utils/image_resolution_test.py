@@ -11,7 +11,7 @@ import cv2
 import numpy as np
 import pytest
 
-from nurec.utils.image_resolution import ImageResolutionTransform, ResolutionRounding, resize_image_array
+from nurec.utils.image_resolution import CropAnchor, ImageResolutionTransform, ResolutionRounding, resize_image_array
 
 
 @pytest.mark.parametrize("scale", [0.0, -1.0, float("nan"), float("inf")])
@@ -410,6 +410,38 @@ def test_cover_and_center_crop_preserves_uniform_scale_after_rounding() -> None:
     transform = ImageResolutionTransform.cover_and_center_crop((8, 5), (3, 3))
 
     assert transform.image_domain_scale == 3 / 5
+
+
+def test_cover_and_center_crop_exact_request_for_rounded_aspect_fit() -> None:
+    assert ImageResolutionTransform.fit_keep_aspect_ratio((3848, 2168), (1920, 1080)).output_resolution == (1920, 1081)
+
+    transform = ImageResolutionTransform.cover_and_crop((3848, 2168), (1920, 1080))
+
+    assert transform.resized_pre_crop_resolution == (1920, 1082)
+    assert transform.output_resolution == (1920, 1080)
+    assert transform.image_domain_offset == (0, 1)
+
+
+@pytest.mark.parametrize(
+    ("anchor", "expected_y_offset"),
+    [("start", 0), ("center", 1), ("end", 2)],
+)
+def test_cover_and_crop_vertical_anchor(anchor: CropAnchor, expected_y_offset: int) -> None:
+    transform = ImageResolutionTransform.cover_and_crop((3848, 2168), (1920, 1080), anchor)
+
+    assert transform.resized_pre_crop_resolution == (1920, 1082)
+    assert transform.image_domain_offset == (0, expected_y_offset)
+
+
+@pytest.mark.parametrize(
+    ("anchor", "expected_x_offset"),
+    [("start", 0), ("center", 100), ("end", 200)],
+)
+def test_cover_and_crop_horizontal_anchor(anchor: CropAnchor, expected_x_offset: int) -> None:
+    transform = ImageResolutionTransform.cover_and_crop((2000, 1000), (1000, 600), anchor)
+
+    assert transform.resized_pre_crop_resolution == (1200, 600)
+    assert transform.image_domain_offset == (expected_x_offset, 0)
 
 
 def _crop_transform() -> ImageResolutionTransform:

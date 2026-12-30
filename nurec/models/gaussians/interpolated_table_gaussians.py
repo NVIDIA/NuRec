@@ -14,6 +14,7 @@ from typing import Any, Literal, Optional, Tuple, cast
 
 import torch
 
+from gsplat.strategy import TemporalRowStorage, validate_temporal_relocation
 from torch import nn
 
 import nurec.models.gaussians.collect as collect
@@ -560,6 +561,20 @@ class InterpolatedDeformationTable(nn.Module):
         row_valid = interior & row_has_previous & row_has_following
         return curvature, row_valid.to(reference_positions.dtype).unsqueeze(1)
 
+    def validate_mcmc_relocation(
+        self, source_row_map: torch.Tensor, retained_count: int, recycled_row_indices: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Check selected storage slots before Gaussian or table mutation."""
+        return validate_temporal_relocation(
+            source_row_map.to(device=self.global_row_ids.device, dtype=torch.int64),
+            retained_count,
+            recycled_row_indices.to(device=self.global_row_ids.device, dtype=torch.int64),
+            self.global_row_ids,
+            self.storage.row_group_ids,
+            self.storage.row_start_columns,
+            self.storage.row_end_columns,
+        )
+
     @torch.no_grad()
     def apply_mcmc_relocation(
         self,
@@ -570,24 +585,25 @@ class InterpolatedDeformationTable(nn.Module):
     ) -> None:
         """Copy donor trajectories into fixed storage slots recycled by MCMC."""
 
-        source_rows = source_row_map.to(device=self.global_row_ids.device, dtype=torch.int64)
-        recycled_rows = recycled_row_indices.to(device=self.global_row_ids.device, dtype=torch.int64)
-        if source_rows.numel() != self.num_gaussians or source_rows.numel() - retained_count != recycled_rows.numel():
-            raise ValueError("deformation-table MCMC relocation must preserve the Gaussian count")
-
-        old_stable_ids = self.global_row_ids.clone()
-        donor_stable_ids = old_stable_ids[source_rows[retained_count:]]
-        recycled_stable_ids = old_stable_ids[recycled_rows]
-        self.storage.copy_rows(recycled_stable_ids, donor_stable_ids, optimizers)
-
-        new_stable_ids = torch.cat(
-            (old_stable_ids[source_rows[:retained_count]], recycled_stable_ids),
-            dim=0,
+        self.bind_mcmc_storage(optimizers).apply_relocation(
+            source_row_map.to(device=self.global_row_ids.device, dtype=torch.int64),
+            retained_count,
+            recycled_row_indices.to(device=self.global_row_ids.device, dtype=torch.int64),
         )
-        if torch.unique(new_stable_ids).numel() != self.num_gaussians:
-            raise RuntimeError("deformation-table relocation produced duplicate stable row IDs")
-        self.global_row_ids.copy_(new_stable_ids)
-        self.current_row_for_global_id.copy_(torch.argsort(new_stable_ids))
+
+    def bind_mcmc_storage(self, optimizers: Sequence[OptimizerLRSchedulerConfig]) -> TemporalRowStorage:
+        """Bind the existing temporal representation without replacing its tensors."""
+        if not isinstance(self.storage, FrameMajorRaggedStorage):
+            raise NotImplementedError("MCMC requires frame-major temporal storage")
+        return TemporalRowStorage(
+            columns=self.storage.row_columns(),
+            row_group_ids=self.storage.row_group_ids,
+            row_start_columns=self.storage.row_start_columns,
+            row_end_columns=self.storage.row_end_columns,
+            stable_row_ids=self.global_row_ids,
+            current_row_for_stable_id=self.current_row_for_global_id,
+            optimizers=[entry["optimizer"] for entry in optimizers],
+        )
 
     @torch.no_grad()
     def apply_row_permutation(self, order: torch.Tensor) -> None:
@@ -874,9 +890,20 @@ class InterpolatedTableDeformableGaussianModel(RigidGaussianModel):
             self.deformation_optimizers,
         )
 
-    def validate_mcmc_row_update(self, recycled_row_indices: torch.Tensor | None) -> None:
+    def validate_mcmc_row_update(
+        self,
+        recycled_row_indices: torch.Tensor | None,
+        *,
+        source_row_map: torch.Tensor | None = None,
+        retained_count: int | None = None,
+    ) -> None:
         if self.deformation_table is not None and recycled_row_indices is None:
             raise ValueError("interpolated deformation tables support fixed-count same-track MCMC relocation only")
+        if self.deformation_table is not None:
+            if source_row_map is None or retained_count is None:
+                raise ValueError("temporal relocation validation requires the selected row mapping")
+            assert recycled_row_indices is not None
+            self.deformation_table.validate_mcmc_relocation(source_row_map, retained_count, recycled_row_indices)
 
     def _permute_gaussian_rows(self, order: torch.Tensor) -> None:
         super()._permute_gaussian_rows(order)

@@ -63,3 +63,12 @@ def test_teardown_preserves_devices_and_releases_resources(monkeypatch, distribu
         destroyed.assert_called_once_with(group)
         assert strategy.gaussian_process_group is module.model.gaussian_process_group is None
         assert strategy._layer_sync.revert.call_count == int(stage == TrainerFn.FITTING)
+
+
+def test_single_device_strategy_rejects_optimizer_count_mismatch():
+    strategy = _SingleDeviceStrategySO(device=torch.device("cpu"))
+    optimizer = torch.optim.SGD([torch.nn.Parameter(torch.zeros(1))], lr=0.1)
+    strategy.optimizers = [optimizer]
+    state = optimizer.state_dict()
+    with pytest.raises(ValueError, match="optimizer count mismatch"):
+        strategy.load_optimizer_state_dict({"optimizer_states": [state, state]})

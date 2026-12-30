@@ -93,13 +93,6 @@ the package's own license files.
 - License: BSD-3-Clause
 - License text: [BSD-3-Clause](third_party_licenses/generic/BSD-3-Clause.txt)
 
-### asciitree 0.3.3
-
-- License: MIT
-- Copyright (c) 2015 Marc Brinkmann
-- http://github.com/mbr/asciitree
-- License text: [MIT](third_party_licenses/generic/MIT.txt)
-
 ### attrs 23.1.0
 
 - License: MIT
@@ -297,12 +290,12 @@ the package's own license files.
 - https://aka.ms/debugpy
 - License text: [MIT](third_party_licenses/generic/MIT.txt)
 
-### decord 0.6.0+nre4
+### decord 0.6.0+nre5
 
 - License: Apache-2.0 AND LGPL-2.1-or-later
 - https://github.com/dmlc/decord
 - Modified: patched, see deps/custom_wheels/decord/ (modified by NVIDIA CORPORATION & AFFILIATES, 2026: ported to the FFmpeg 7+ APIs and rebuilt against a shared LGPL FFmpeg; see NUREC_CHANGES.txt in the wheel dist-info)
-- Notice: Bundles FFmpeg 9.0.1 as shared libraries (decord.libs/). FFmpeg is LGPL-2.1-or-later; its license text, source location and the terms for replacing it are in the ffmpeg entry under Vendored source.
+- Notice: Bundles FFmpeg 9.1 as shared libraries (decord.libs/). FFmpeg is LGPL-2.1-or-later; its license text, source location and the terms for replacing it are in the ffmpeg entry under Vendored source.
 - License text: [Apache-2.0](third_party_licenses/generic/Apache-2.0.txt)
 
 ### diffusers 0.38.0
@@ -325,6 +318,14 @@ the package's own license files.
 - https://github.com/rapidsai/ucxx
 - License text: [BSD-3-Clause](third_party_licenses/generic/BSD-3-Clause.txt)
 
+### donfig 0.8.1.post1
+
+- License: MIT
+- Copyright (c) 2018- Donfig Developers
+- Copyright (c) 2014-2018, Anaconda, Inc. and contributors
+- https://github.com/pytroll/donfig
+- License text: [donfig.txt](third_party_licenses/donfig.txt)
+
 ### DracoPy 2.0.0
 
 - License: Apache-2.0
@@ -337,12 +338,6 @@ the package's own license files.
 - Copyright (c) 2018 Alex Rogozhnikov
 - https://github.com/arogozhnikov/einops
 - License text: [MIT](third_party_licenses/generic/MIT.txt)
-
-### fasteners 0.18
-
-- License: Apache-2.0
-- https://github.com/harlowja/fasteners
-- License text: [Apache-2.0](third_party_licenses/generic/Apache-2.0.txt)
 
 ### fastrlock 0.8.3
 
@@ -408,6 +403,12 @@ the package's own license files.
 - https://github.com/facebookresearch/fvcore
 - License text: [Apache-2.0](third_party_licenses/generic/Apache-2.0.txt)
 
+### google-crc32c 1.9.0
+
+- License: Apache-2.0
+- https://github.com/googleapis/python-crc32c
+- License text: [Apache-2.0](third_party_licenses/generic/Apache-2.0.txt)
+
 ### grpcio 1.78.1
 
 - License: Apache-2.0
@@ -469,11 +470,11 @@ the package's own license files.
 - https://github.com/huggingface/huggingface_hub
 - License text: [Apache-2.0](third_party_licenses/generic/Apache-2.0.txt)
 
-### hydra-core 1.3.7
+### hydra-core 1.3.8
 
 - License: MIT
 - Copyright (c) Facebook, Inc. and its affiliates.
-- https://github.com/facebookresearch/hydra
+- https://github.com/hydra-ecosystem/hydra
 - License text: [MIT](third_party_licenses/generic/MIT.txt)
 
 ### idna 3.7
@@ -490,12 +491,12 @@ the package's own license files.
 - https://github.com/imageio/imageio
 - License text: [BSD-2-Clause](third_party_licenses/generic/BSD-2-Clause.txt)
 
-### imageio-ffmpeg 0.6.0+nre6
+### imageio-ffmpeg 0.6.0+nre7
 
 - License: BSD-2-Clause AND LGPL-2.1-or-later AND BSD-3-Clause-Clear
 - Copyright (c) 2019-2025, imageio
 - https://github.com/imageio/imageio-ffmpeg
-- Notice: Bundles FFmpeg 9.0.1 as a statically linked ffmpeg executable with SVT-AV1 2.3.0 (BSD-3-Clause-Clear plus the AOMedia patent license; see the svt-av1 entry). FFmpeg is LGPL-2.1-or-later; its license text, source location and the terms for replacing it are in the ffmpeg entry under Vendored source.
+- Notice: Bundles FFmpeg 9.1 as a statically linked ffmpeg executable with SVT-AV1 2.3.0 (BSD-3-Clause-Clear plus the AOMedia patent license; see the svt-av1 entry). FFmpeg is LGPL-2.1-or-later; its license text, source location and the terms for replacing it are in the ffmpeg entry under Vendored source.
 - License text: [BSD-2-Clause](third_party_licenses/generic/BSD-2-Clause.txt)
 
 ### importlib-metadata 6.7.0
@@ -861,6 +862,15 @@ the package's own license files.
 - https://developer.nvidia.com/cuda-zone
 - License text: [nvidia-cuda-cupti-cu12.txt](third_party_licenses/nvidia-cuda-cupti-cu12.txt)
 
+### nvidia-cuda-cupti-cu12 12.9.79
+
+- License: LicenseRef-NVIDIA-CUDA-EULA
+- Copyright (c) 2003-2010 University of Illinois at Urbana-Champaign.
+- Copyright (c) 1997-2012 University of Cambridge
+- Copyright(c) 2010-2012 Zoltan Herczeg
+- https://developer.nvidia.com/cuda-zone
+- License text: [nvidia-cuda-cupti-cu12.txt](third_party_licenses/nvidia-cuda-cupti-cu12.txt)
+
 ### nvidia-cuda-nvcc-cu12 12.8.93
 
 - License: LicenseRef-NVIDIA-CUDA-EULA
@@ -904,6 +914,15 @@ the package's own license files.
 - License text: [nvidia-cufft-cu12.txt](third_party_licenses/nvidia-cufft-cu12.txt)
 
 ### nvidia-cufile-cu12 1.13.0.11
+
+- License: LicenseRef-NVIDIA-CUDA-EULA
+- Copyright (c) 2003-2010 University of Illinois at Urbana-Champaign.
+- Copyright (c) 1997-2012 University of Cambridge
+- Copyright(c) 2010-2012 Zoltan Herczeg
+- https://developer.nvidia.com/cuda-zone
+- License text: [nvidia-cufile-cu12.txt](third_party_licenses/nvidia-cufile-cu12.txt)
+
+### nvidia-cufile-cu12 1.14.1.1
 
 - License: LicenseRef-NVIDIA-CUDA-EULA
 - Copyright (c) 2003-2010 University of Illinois at Urbana-Champaign.
@@ -959,7 +978,7 @@ the package's own license files.
 - https://developer.nvidia.com/cuda-zone
 - License text: [nvidia-nccl-cu12.txt](third_party_licenses/nvidia-nccl-cu12.txt)
 
-### nvidia-ncore 19.8.5
+### nvidia-ncore 20.1.0
 
 - License: Apache-2.0
 - https://github.com/NVIDIA/ncore
@@ -995,6 +1014,12 @@ the package's own license files.
 - https://developer.nvidia.com/cuda-zone
 - License text: [nvidia-nvtx-cu12.txt](third_party_licenses/nvidia-nvtx-cu12.txt)
 
+### nvidia-nvtx-cu12 12.9.79
+
+- License: Apache-2.0
+- https://developer.nvidia.com/cuda-zone
+- License text: [nvidia-nvtx-cu12.txt](third_party_licenses/nvidia-nvtx-cu12.txt)
+
 ### nvtx 0.2.13
 
 - License: Apache-2.0
@@ -1008,7 +1033,7 @@ the package's own license files.
 - https://github.com/omry/omegaconf
 - License text: [BSD-3-Clause](third_party_licenses/generic/BSD-3-Clause.txt)
 
-### opencv-python 4.10.0.84+nre5
+### opencv-python 4.10.0.84+nre6
 
 - License: Apache-2.0 AND LGPL-2.1-or-later
 - Copyright (c) 2010, The WebM Project authors. All rights reserved.
@@ -1016,7 +1041,7 @@ the package's own license files.
 - Copyright (C) 2007 Free Software Foundation, Inc. <http://fsf.org/>
 - https://github.com/opencv/opencv-python
 - Modified: patched, see deps/custom_wheels/opencv-python/ (modified by NVIDIA CORPORATION & AFFILIATES, 2026: videoio ported to the FFmpeg 8/9 APIs and rebuilt against a shared LGPL FFmpeg; see NUREC_CHANGES.txt in the wheel dist-info)
-- Notice: Bundles FFmpeg 9.0.1 as shared libraries (opencv_python.libs/), plus dav1d (BSD-2-Clause, see its entry). FFmpeg is LGPL-2.1-or-later; its license text, source location and the terms for replacing it are in the ffmpeg entry under Vendored source.
+- Notice: Bundles FFmpeg 9.1 as shared libraries (opencv_python.libs/), plus dav1d (BSD-2-Clause, see its entry). FFmpeg is LGPL-2.1-or-later; its license text, source location and the terms for replacing it are in the ffmpeg entry under Vendored source.
 - License text: [opencv-python.txt](third_party_licenses/opencv-python.txt)
 
 ### packaging 24.2
@@ -1199,6 +1224,13 @@ the package's own license files.
 - License: MIT
 - https://github.com/pyparsing/pyparsing/
 - License text: [MIT](third_party_licenses/generic/MIT.txt)
+
+### PySide6_Essentials 6.8.0.2
+
+- License: LGPL-3.0-only
+- Copyright (C) 2007 Free Software Foundation, Inc. <http://fsf.org/>
+- https://pyside.org
+- License text: [pyside6-essentials.txt](third_party_licenses/pyside6-essentials.txt)
 
 ### PySide6_Essentials 6.9.0
 
@@ -1403,6 +1435,13 @@ the package's own license files.
 - Copyright (c) 2018, Tzu-ping Chung <uranusjr@gmail.com>
 - https://github.com/sarugaku/shellingham
 - License text: [ISC](third_party_licenses/generic/ISC.txt)
+
+### shiboken6 6.8.0.2
+
+- License: LGPL-3.0-only
+- Copyright (C) 2007 Free Software Foundation, Inc. <http://fsf.org/>
+- https://pyside.org
+- License text: [shiboken6.txt](third_party_licenses/shiboken6.txt)
 
 ### shiboken6 6.9.0
 
@@ -1778,12 +1817,11 @@ the package's own license files.
 - https://github.com/aio-libs/yarl
 - License text: [yarl.txt](third_party_licenses/yarl.txt)
 
-### zarr 2.18.2
+### zarr 3.1.5
 
 - License: MIT
-- Copyright (c) 2015-2024 Zarr Developers <https://github.com/zarr-developers>
+- Copyright (c) 2015-2025 Zarr Developers <https://github.com/zarr-developers>
 - https://github.com/zarr-developers/zarr-python
-- Modified: patched, see deps/zarr/zarr.patch
 - License text: [MIT](third_party_licenses/generic/MIT.txt)
 
 ### zict 3.0.0
@@ -1819,6 +1857,13 @@ than installed as a package. Copyright lines are curated by hand.
 - https://github.com/nvidia-cosmos/cosmos-predict1
 - License text: [Apache-2.0](third_party_licenses/generic/Apache-2.0.txt)
 
+### cutlass 7127592069c2fe01b041e174ba4345ef9b279671
+
+- License: BSD-3-Clause
+- Copyright (c) 2017 - 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+- https://github.com/NVIDIA/cutlass/tree/7127592069c2fe01b041e174ba4345ef9b279671
+- License text: [cutlass.txt](third_party_licenses/cutlass.txt)
+
 ### dav1d 1.5.1
 
 - License: BSD-2-Clause
@@ -1841,16 +1886,24 @@ than installed as a package. Copyright lines are curated by hand.
 - https://gitlab.com/libeigen/eigen/-/tree/3.3.7
 - License text: [eigen.txt](third_party_licenses/eigen.txt)
 
-### ffmpeg 9.0.1
+### ffmpeg 9.1
 
 - License: LGPL-2.1-or-later
 - Copyright (c) the FFmpeg developers (see CREDITS and the per-file headers in the source)
 - https://ffmpeg.org/
-- Notice: FFmpeg 9.0.1 is redistributed unmodified, as shared libraries (libavutil, libavcodec, libavformat, libavfilter, libswscale, libswresample) in the decord, opencv-python and PyNvVideoCodec wheels and as a statically linked ffmpeg executable in the imageio-ffmpeg wheel. All are built from the unmodified upstream release without --enable-gpl, --enable-nonfree or --enable-version3, so FFmpeg is used under the GNU Lesser General Public License version 2.1 or later (the texts of LGPL 2.1 and 3 are in the license file below); the libraries report "LGPL version 2.1 or later" in their own license strings. NuRec applies no patches to FFmpeg.
+- Notice: FFmpeg 9.1 is redistributed unmodified, as shared libraries (libavutil, libavcodec, libavformat, libavfilter, libswscale, libswresample) in the decord and opencv-python wheels and as a statically linked ffmpeg executable in the imageio-ffmpeg wheel. All are built from the unmodified upstream release without --enable-gpl, --enable-nonfree or --enable-version3, so FFmpeg is used under the GNU Lesser General Public License version 2.1 or later (the texts of LGPL 2.1 and 3 are in the license file below); the libraries report "LGPL version 2.1 or later" in their own license strings. NuRec applies no patches to FFmpeg.
   Build configuration: decord: --enable-shared --disable-static --enable-pic --disable-gpl --disable-nonfree --disable-doc --disable-debug. opencv-python: the same, plus --enable-libdav1d (dav1d, BSD-2-Clause, bundled in the wheel). imageio-ffmpeg: --enable-static --disable-shared --disable-gpl --disable-nonfree --disable-doc --disable-debug --enable-nvenc --enable-libsvtav1 (SVT-AV1 2.3.0 linked statically; NVENC is reached through the NVIDIA driver at run time). PyNvVideoCodec: NVIDIA's demux/mux-only build, see its own entry.
-  Source: the complete corresponding source is the upstream tarball https://ffmpeg.org/releases/ffmpeg-9.0.1.tar.xz (sha256 cf38e0e28c7e5605942c4a77755349b0145804a397af37eb1fb4c77cb237f635), which is also shipped inside the imageio-ffmpeg wheel (imageio_ffmpeg/binaries/ffmpeg-9.0.1.tar.xz) and the PyNvVideoCodec wheel (external/ffmpeg/src/ffmpeg-9.0.1.tar.xz). On request NVIDIA will also supply this source, with the configure options above, for at least three years after the last distribution of the corresponding binaries (contact: the maintainers of this project through its public issue tracker).
-  Replacing the libraries: the shared libraries sit in decord.libs/, opencv_python.libs/ and PyNvVideoCodec/ of the Python environment. You may replace them with your own build of FFmpeg 9.x (same major library versions, for example libavcodec.so.63) by installing it under the file name the dependent module links to, or by re-pointing the module with patchelf --replace-needed. The imageio-ffmpeg executable can be replaced by your own build, either by overwriting imageio_ffmpeg/binaries/ffmpeg-linux-<arch>-v9.0.1 or by setting the IMAGEIO_FFMPEG_EXE environment variable.
+  Source: the complete corresponding source is the upstream tarball https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz (sha256 1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433), which is also shipped inside the imageio-ffmpeg wheel (imageio_ffmpeg/binaries/ffmpeg-9.1.tar.xz). On request NVIDIA will also supply this source, with the configure options above, for at least three years after the last distribution of the corresponding binaries (contact: the maintainers of this project through its public issue tracker).
+  Replacing the libraries: the shared libraries sit in decord.libs/, opencv_python.libs/ and PyNvVideoCodec/ of the Python environment. You may replace them with your own build of FFmpeg 9.x (same major library versions, for example libavcodec.so.63) by installing it under the file name the dependent module links to, or by re-pointing the module with patchelf --replace-needed. The imageio-ffmpeg executable can be replaced by your own build, either by overwriting imageio_ffmpeg/binaries/ffmpeg-linux-<arch>-v9.1 or by setting the IMAGEIO_FFMPEG_EXE environment variable.
 - License text: [ffmpeg.txt](third_party_licenses/ffmpeg.txt)
+
+### flash-attention c055bdc6444a1a1984082a64b7fd62d6cb42a93d
+
+- License: BSD-3-Clause
+- Copyright (c) 2022, the respective contributors, as shown by the AUTHORS file.
+- https://github.com/Dao-AILab/flash-attention/tree/c055bdc6444a1a1984082a64b7fd62d6cb42a93d
+- Modified: patched, see apps/av/aux_gen/mask2former/m2f_flash_cuda_check.patch: return launch failures to TensorRT instead of terminating the process; kernel arithmetic unchanged.
+- License text: [flash-attention.txt](third_party_licenses/flash-attention.txt)
 
 ### glslang slang 2026.4 submodule 8b822ee
 
@@ -1862,7 +1915,7 @@ than installed as a package. Copyright lines are curated by hand.
 - https://github.com/KhronosGroup/glslang
 - License text: [glslang.txt](third_party_licenses/glslang.txt)
 
-### gsplat 98e9dba0
+### gsplat
 
 - License: Apache-2.0
 - Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES
@@ -1923,10 +1976,10 @@ than installed as a package. Copyright lines are curated by hand.
 - Copyright (c) OpenMMLab
 - Copyright (c) 2023, NVIDIA CORPORATION
 - https://github.com/open-mmlab/mmsegmentation
-- Modified: patched, see deps/mmseg_repo/mmseg_gpu_io.patch, deps/mmseg_repo/mmseg_early_trt.patch and deps/mmseg_repo/mmseg_lazy_imports.patch
+- Modified: patched, see deps/mmseg_repo/mmseg_gpu_io.patch, deps/mmseg_repo/mmseg_early_trt.patch, deps/mmseg_repo/mmseg_lazy_imports.patch, deps/mmseg_repo/mmseg_dataset_meta.patch, deps/mmseg_repo/mmseg_engine_source.patch
 - License text: [Apache-2.0](third_party_licenses/generic/Apache-2.0.txt)
 
-### ncore_pai_converter cbd8c16f
+### ncore_pai_converter 20.1.0 (a17ff04c)
 
 - License: Apache-2.0
 - Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES
@@ -1940,13 +1993,6 @@ than installed as a package. Copyright lines are curated by hand.
 - https://github.com/fwilliams/numpyeigen
 - License text: [MIT](third_party_licenses/generic/MIT.txt)
 
-### numpyeigen_pybind11 2.11 (c230777e)
-
-- License: BSD-3-Clause
-- Copyright (c) 2016 Wenzel Jakob <wenzel.jakob@epfl.ch>
-- https://github.com/fwilliams/pybind11
-- License text: [numpyeigen-pybind11.txt](third_party_licenses/numpyeigen-pybind11.txt)
-
 ### poisson_recon 18.76 (262b0f53)
 
 - License: MIT
@@ -1954,6 +2000,22 @@ than installed as a package. Copyright lines are curated by hand.
 - https://github.com/mkazhdan/PoissonRecon
 - Modified: patched, see deps/poisson_recon/no_image_include.patch
 - License text: [MIT](third_party_licenses/generic/MIT.txt)
+
+### ppisp_math 1.2.0 (e963ed1549bae89f4c653f6cc08d62effee36eb1)
+
+- License: Apache-2.0
+- Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+- https://github.com/nv-tlabs/ppisp/tree/e963ed1549bae89f4c653f6cc08d62effee36eb1
+- Modified: patched, see Whitespace-only formatting in nurec/models/post_processings/ppisp_batch/ppisp_math.cuh; VENDORED_SOURCE.json records upstream and in-tree hashes. The upstream copyright and Apache notice are preserved.
+- License text: [Apache-2.0](third_party_licenses/generic/Apache-2.0.txt)
+
+### pybind11 2.11 (c230777e)
+
+- License: BSD-3-Clause
+- Copyright (c) 2016 Wenzel Jakob <wenzel.jakob@epfl.ch>
+- https://github.com/fwilliams/pybind11
+- Modified: patched, see deps/pybind11/pybind_trt_abi.patch
+- License text: [pybind11.txt](third_party_licenses/pybind11.txt)
 
 ### python-build-standalone CPython 3.13.18, release 20261026
 
@@ -1986,12 +2048,12 @@ than installed as a package. Copyright lines are curated by hand.
 - Notice: rdma-core 50.0 is redistributed unmodified from the Ubuntu noble packages libibverbs1 and ibverbs-providers (50.0-2build2): libibverbs.so.1 and the provider drivers under libibverbs/, with their configuration in /etc/libibverbs.d. Its libibverbs headers are compiled into the NuRec RDMA transport. Every shipped file is licensed under a BSD license (the OpenIB.org BSD license, BSD-2-Clause or BSD-3-Clause), MIT or CC0-1.0, in most files as the alternative to GPL-2.0 (see the license file below); NuRec uses these non-GPL terms throughout. These libraries are only in run images built with --config=rdma.
 - License text: [rdma-core.txt](third_party_licenses/rdma-core.txt)
 
-### slang 2026.4 + PR 11040 + bf16 prelude fix
+### slang 2026.4-nre-tv64-array-r01-ubuntu2204-r01 (PR #11040, BF16 prelude fix, TensorView64)
 
 - License: Apache-2.0 WITH LLVM-exception
 - Slang project contributors (the upstream LICENSE file names no copyright holder)
 - https://github.com/shader-slang/slang/tree/v2026.4
-- Modified: patched, see upstream shader-slang/slang#11040 (emit torch::kBFloat16 for TensorView<BFloat16>) plus a local fix to make\_\_\_nv_bfloat161 in prelude/slang-cuda-prelude.h (modified by NVIDIA CORPORATION & AFFILIATES, 2026); the patches are in deps/slang/
+- Modified: patched, see the three patches in `deps/slang/` applied by NVIDIA CORPORATION & AFFILIATES in 2026. `pr11040-emit-bfloat16.patch` backports [shader-slang/slang#11040](https://github.com/shader-slang/slang/pull/11040) to emit `torch::kBFloat16` for `TensorView<BFloat16>`. The local `prelude-bfloat16.patch` fixes the return type and constructor of `make___nv_bfloat161` in `prelude/slang-cuda-prelude.h`. `nurec-wide-tensorview.patch` adds 64-bit TensorView sizes, byte strides and indexing, and preserves the rank of index arrays.
 - License text: [slang.txt](third_party_licenses/slang.txt)
 
 ### spirv-headers slang 2026.4 submodule f88a2d7
@@ -2015,6 +2077,13 @@ than installed as a package. Copyright lines are curated by hand.
 - https://gitlab.com/AOMediaCodec/SVT-AV1/-/tree/v2.3.0
 - Notice: Statically linked into the ffmpeg executable of the imageio-ffmpeg wheel as FFmpeg's libsvtav1 encoder. Under the Alliance for Open Media Patent License 1.0 (PATENTS.md, reproduced in the license file below) the license must accompany any binary distribution. The unmodified source (SVT-AV1 v2.3.0, sha256 in the wheel) is shipped inside the wheel as imageio_ffmpeg/binaries/svtav1-2.3.0.tar.gz and is available from https://gitlab.com/AOMediaCodec/SVT-AV1/-/archive/v2.3.0/SVT-AV1-v2.3.0.tar.gz. The license file also carries the notices of the SVT-AV1 third_party components built into it (cpuinfo, fastfeat, safestringlib).
 - License text: [svt-av1.txt](third_party_licenses/svt-av1.txt)
+
+### tensorrt_headers 10.13.0
+
+- License: Apache-2.0
+- Copyright (c) 1993-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+- https://github.com/NVIDIA/TensorRT/tree/v10.13.0/include
+- License text: [tensorrt-headers.txt](third_party_licenses/tensorrt-headers.txt)
 
 ### unordered_dense slang 2026.4 submodule 73f3cbb
 

@@ -8,19 +8,17 @@ import unittest
 import slangtorch
 import torch
 
-from nurec.libs.sensors.kernels.cameras import (
-    FThetaPolynomialType,
+from gsplat.sensors.kernels.cameras import (
+    FTHETA_MAX_POLYNOMIAL_TERMS,
     FThetaProjection,
     NoExternalDistortion,
     OpenCVFisheyeProjection,
     OpenCVPinholeProjection,
+    ReferencePolynomial,
     ShutterType,
 )
-from nurec.libs.sensors.models.cameras import (
-    FThetaCameraModel,
-    OpenCVFisheyeCameraModel,
-    OpenCVPinholeCameraModel,
-)
+from gsplat.sensors.models import CameraModel
+
 from nurec.libs.slang_gaussians.collector import get_slang_module_path
 from nurec.libs.slang_utils.utils import add_ninja_to_path
 
@@ -66,6 +64,7 @@ class TestSlangCollector(unittest.TestCase):
             ("test_camera_extra_signal_copy", "Collector_Copy<20>"),
             ("test_lidar_extra_signal_copy", "Collector_Copy<10>"),
             ("test_spherical_features_copy", "SphericalFeaturesCollector_Copy<3,45>"),
+            ("test_spherical_features_copy_fp16", "SphericalFeaturesCollector_Copy_FP16<3,45>"),
             (
                 "test_spherical_features_fourier_individual",
                 "SphericalFeaturesCollector_Fourier_Individual<3,45,20>",
@@ -113,64 +112,62 @@ class TestSlangCollector(unittest.TestCase):
         """Create small camera models that exercise different ray projection implementations."""
         resolution = (640, 480)
         focal_length = 500.0
-        resolution_tensor = torch.tensor(resolution, device=device, dtype=torch.float32)
         principal_point = torch.tensor(
             [(resolution[0] - 1) * 0.5, (resolution[1] - 1) * 0.5], device=device, dtype=torch.float32
         )
 
-        pinhole_projection = OpenCVPinholeProjection.from_components(
+        pinhole_projection = OpenCVPinholeProjection(
             focal_length=torch.tensor([focal_length, focal_length], device=device, dtype=torch.float32),
             principal_point=principal_point,
             radial_coeffs=torch.zeros(6, device=device, dtype=torch.float32),
             tangential_coeffs=torch.zeros(2, device=device, dtype=torch.float32),
             thin_prism_coeffs=torch.zeros(4, device=device, dtype=torch.float32),
-            resolution=resolution_tensor,
+            resolution=resolution,
         )
 
-        fisheye_projection = OpenCVFisheyeProjection.from_components(
+        fisheye_projection = OpenCVFisheyeProjection(
             principal_point=principal_point,
             focal_length=torch.tensor([focal_length, focal_length], device=device, dtype=torch.float32),
             forward_poly=torch.zeros(4, device=device, dtype=torch.float32),
-            resolution=resolution_tensor,
-            max_angle=1.2,
-            newton_iterations=10,
-            min_2d_norm=torch.tensor(1e-6, device=device, dtype=torch.float32),
-        )
-
-        ftheta_projection = FThetaProjection.from_components(
-            principal_point=principal_point,
-            fw_poly=torch.tensor([0.0, focal_length], device=device, dtype=torch.float32),
-            bw_poly=torch.tensor([0.0, 1.0 / focal_length], device=device, dtype=torch.float32),
-            A=torch.eye(2, device=device, dtype=torch.float32),
-            Ainv=torch.eye(2, device=device, dtype=torch.float32),
-            dfw_poly=torch.tensor([focal_length], device=device, dtype=torch.float32),
-            dbw_poly=torch.tensor([1.0 / focal_length], device=device, dtype=torch.float32),
-            reference_poly=FThetaPolynomialType.FORWARD,
+            approx_backward_factor=torch.ones(1, device=device, dtype=torch.float32),
+            resolution=resolution,
             max_angle=1.2,
             newton_iterations=10,
             min_2d_norm=1e-6,
         )
 
-        return [
-            OpenCVPinholeCameraModel(
-                projection=pinhole_projection,
+        fw_poly = torch.zeros(FTHETA_MAX_POLYNOMIAL_TERMS, device=device, dtype=torch.float32)
+        bw_poly = torch.zeros_like(fw_poly)
+        fw_poly[1] = focal_length
+        bw_poly[1] = 1.0 / focal_length
+        ftheta_projection = FThetaProjection(
+            principal_point=principal_point,
+            fw_poly=fw_poly,
+            bw_poly=bw_poly,
+            A=torch.eye(2, device=device, dtype=torch.float32).flatten(),
+            resolution=resolution,
+            reference_polynomial=int(ReferencePolynomial.FORWARD),
+            fw_poly_degree=1,
+            bw_poly_degree=1,
+            max_angle=1.2,
+            newton_iterations=10,
+            min_2d_norm=1e-6,
+        )
+
+        projections = {
+            "pinhole": pinhole_projection,
+            "fisheye": fisheye_projection,
+            "ftheta": ftheta_projection,
+        }
+        return {
+            name: CameraModel(
+                projection=projection,
                 external_distortion=NoExternalDistortion(),
                 resolution=resolution,
                 shutter_type=ShutterType.GLOBAL,
-            ),
-            OpenCVFisheyeCameraModel(
-                projection=fisheye_projection,
-                external_distortion=NoExternalDistortion(),
-                resolution=resolution,
-                shutter_type=ShutterType.GLOBAL,
-            ),
-            FThetaCameraModel(
-                projection=ftheta_projection,
-                external_distortion=NoExternalDistortion(),
-                resolution=resolution,
-                shutter_type=ShutterType.GLOBAL,
-            ),
-        ]
+            )
+            for name, projection in projections.items()
+        }
 
     @staticmethod
     def _camera_model_rays(camera_model, frame_start_timestamp, frame_end_timestamp):
@@ -352,8 +349,8 @@ class TestSlangCollector(unittest.TestCase):
         threads = 256
         build_threads = 128
 
-        for camera_model in self._timestamp_estimation_camera_models():
-            with self.subTest(camera_model=type(camera_model).__name__):
+        for name, camera_model in self._timestamp_estimation_camera_models().items():
+            with self.subTest(camera_model=name):
                 (
                     rays,
                     rays_timestamps,
@@ -539,6 +536,62 @@ class TestSlangCollector(unittest.TestCase):
             lambda x: torch.cat([x["albedo"], x["specular"]], dim=1),
             None,
         )
+
+    def _check_spherical_features_copy_fp16(self, out_offset, count):
+        """Copy `count` rows into an fp16 output at `out_offset`, then read their gradients back.
+
+        The first rows of the output and of its gradient hold values that differ from the rows at
+        `out_offset`, so a write or a read that lands at the start of the buffer is caught.
+        """
+        ALBEDO_DIM = 3
+        SPECULAR_DIM = 45
+        slang_module, kernel = self.kernels["test_spherical_features_copy_fp16"]
+        collector_type = slang_module.SphericalFeaturesCollector_Copy_FP16
+        blocks = (count + THREADS_PER_BLOCK - 1) // THREADS_PER_BLOCK
+
+        def launch(kernel, collector):
+            kernel(out_offset=out_offset, count=count, collector=collector).launchRaw(
+                blockSize=(THREADS_PER_BLOCK, 1, 1), gridSize=(blocks, 1, 1)
+            )
+
+        albedo = torch.randn(count, ALBEDO_DIM, device=device)
+        specular = torch.randn(count, SPECULAR_DIM, device=device)
+        ground_truth = torch.cat([albedo, specular], dim=1).to(torch.float16)
+        head = min(count, out_offset)
+
+        output = torch.zeros(out_offset + count, ALBEDO_DIM + SPECULAR_DIM, dtype=torch.float16, device=device)
+        output[:head] = -3.0
+        launch(kernel, collector_type(albedo=albedo, specular=specular, output=(output, output)))
+        self.assertTrue(torch.equal(output[out_offset:], ground_truth))
+        self.assertTrue(torch.all(output[:head] == -3.0))
+
+        output_grad = torch.zeros_like(output)
+        output_grad_ground_truth = torch.randn(count, ALBEDO_DIM + SPECULAR_DIM, device=device).to(torch.float16)
+        output_grad[out_offset:] = output_grad_ground_truth
+        output_grad[:head] = 5.0
+        albedo_grad = torch.zeros_like(albedo)
+        specular_grad = torch.zeros_like(specular)
+        launch(
+            kernel.bwd,
+            collector_type(
+                albedo=(albedo, albedo_grad), specular=(specular, specular_grad), output=(output, output_grad)
+            ),
+        )
+        self.assertTrue(torch.equal(albedo_grad, output_grad_ground_truth[:, :ALBEDO_DIM].float()))
+        self.assertTrue(torch.equal(specular_grad, output_grad_ground_truth[:, ALBEDO_DIM:].float()))
+
+    def test_spherical_features_copy_fp16(self):
+        self._check_spherical_features_copy_fp16(OFFSET, NB_GAUSSIANS)
+
+    @unittest.skipUnless(
+        os.environ.get("NUREC_TEST_COLLECT_PAST_4GIB") == "1",
+        "allocates 8.6 GB on the GPU; set NUREC_TEST_COLLECT_PAST_4GIB=1 to run",
+    )
+    def test_spherical_features_copy_fp16_across_4gib(self):
+        # Rows on both sides of byte offset 4 GiB in the fp16 output and in its gradient.
+        row_bytes = (3 + 45) * 2
+        count = 2 * THREADS_PER_BLOCK
+        self._check_spherical_features_copy_fp16((1 << 32) // row_bytes - count // 2, count)
 
     def test_spherical_features_fourier(self):
         atol = 1e-5

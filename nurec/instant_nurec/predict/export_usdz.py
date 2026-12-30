@@ -38,6 +38,30 @@ from nurec.utils.types import FrameConversion, HalfClosedInterval, NamedSerializ
 
 logger = logging.getLogger(__name__)
 
+# Same footprint as the old random-point Delaunay plane: a 1 km square, about 10 m cells.
+_FLAT_GROUND_SCALE_M = 1000.0
+_FLAT_GROUND_CELL_M = 10.0
+
+
+def build_flat_grid_ground_mesh(
+    ground_scale: float = _FLAT_GROUND_SCALE_M,
+    cell_size: float = _FLAT_GROUND_CELL_M,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Z=0 lattice covering a square, triangulated with grid topology."""
+    half = ground_scale / 2.0
+    coords = np.arange(-half, half + cell_size * 0.5, cell_size, dtype=np.float32)
+    xx, yy = np.meshgrid(coords, coords, indexing="xy")
+    points = np.column_stack(
+        [xx.ravel(), yy.ravel(), np.zeros(xx.size, dtype=np.float32)],
+    )
+    _, triangles, vertices, _ = DelaunayElevationMeshingAlgorithm(
+        enable_downsampling=False,
+        voxel_size=cell_size,
+        smoothing_passes=0,
+        mesh_topology="grid",
+    ).build_mesh_from_points(points)
+    return vertices, triangles
+
 
 def load_datasource_rig_trajectories(
     dataset_request: DatasetRequest,
@@ -106,7 +130,7 @@ def load_datasource_rig_trajectories(
                     sequence_id=sequence_id,
                     logical_sensor_name=camera_id,
                     unique_sensor_idx=unique_sensor_idx,
-                    T_sensor_rig=to_torch(unpack_optional(camera_sensor.T_sensor_rig), device="cpu"),
+                    T_sensor_rig=to_torch(unpack_optional(camera_sensor.get_T_sensor_rig()), device="cpu"),
                     camera_model_parameters=require_concrete_camera_parameters(camera_sensor.model_parameters),
                 ),
             )
@@ -130,7 +154,7 @@ def load_datasource_rig_trajectories(
                     sequence_id=sequence_id,
                     logical_sensor_name=lidar_id,
                     unique_sensor_idx=unique_sensor_idx,
-                    T_sensor_rig=to_torch(unpack_optional(lidar_sensor.T_sensor_rig), device="cpu"),
+                    T_sensor_rig=to_torch(unpack_optional(lidar_sensor.get_T_sensor_rig()), device="cpu"),
                     lidar_model_parameters=require_concrete_lidar_parameters(lidar_sensor.model_parameters),
                 ),
             )
@@ -251,18 +275,21 @@ def build_artifact_cache(
 
     # Simple ground mesh on X-Y plane for now
     if artifact_config.mesh.ground.enabled:
-        num_points, ground_scale = 10000, 1000.0
-        ground_points = np.concatenate(
-            [
-                np.random.uniform(-ground_scale / 2.0, ground_scale / 2.0, (num_points, 2)).astype(np.float32),
-                np.zeros((num_points, 1), dtype=np.float32),
-            ],
-            axis=1,
-        )
-        _, triangles, vertices, _ = DelaunayElevationMeshingAlgorithm(
-            enable_downsampling=False,
-            mesh_topology="delaunay",
-        ).build_mesh_from_points(ground_points)
+        if artifact_config.mesh.ground.mesh_topology == "grid":
+            vertices, triangles = build_flat_grid_ground_mesh()
+        else:
+            num_points, ground_scale = 10000, 1000.0
+            ground_points = np.concatenate(
+                [
+                    np.random.uniform(-ground_scale / 2.0, ground_scale / 2.0, (num_points, 2)).astype(np.float32),
+                    np.zeros((num_points, 1), dtype=np.float32),
+                ],
+                axis=1,
+            )
+            _, triangles, vertices, _ = DelaunayElevationMeshingAlgorithm(
+                enable_downsampling=False,
+                mesh_topology="delaunay",
+            ).build_mesh_from_points(ground_points)
         artifact_cache.meshes = serialize_mesh(
             mesh=Mesh(vertices=vertices, faces=triangles),
             export_disjoint_meshes=False,

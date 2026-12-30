@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import glob
 import logging
+import math
 import os
 import pathlib
 import shutil
@@ -132,6 +133,15 @@ class TimingLogger(Callback):
         super().on_train_epoch_start(trainer, pl_module)
         self.train_epoch_start_end_timer_s = time.time()
 
+    def on_train_start(self, trainer: Trainer, pl_module: LightningModule) -> None:
+        super().on_train_start(trainer, pl_module)
+        # Lightning can restore a checkpoint in the middle of an epoch without
+        # invoking on_train_epoch_start in the new process. Start a fallback
+        # timer for that resumed partial epoch; a normal epoch-start hook will
+        # immediately replace it with the more precise epoch boundary.
+        if self.train_epoch_start_end_timer_s is None:
+            self.train_epoch_start_end_timer_s = time.time()
+
     def on_train_epoch_end(self, trainer: Trainer, pl_module: LightningModule) -> None:
         super().on_train_epoch_end(trainer, pl_module)
         now = time.time()
@@ -148,6 +158,7 @@ class TimingLogger(Callback):
             f"{self.__class__.__name__}: contract error, time went backwards"
         )
         self.train_elapsed_time_s += now - self.train_epoch_start_end_timer_s
+        self.train_epoch_start_end_timer_s = None
 
     def on_validation_epoch_start(self, trainer: Trainer, pl_module: LightningModule) -> None:
         super().on_validation_epoch_start(trainer, pl_module)
@@ -226,6 +237,23 @@ class SmoothedProgressBar(TQDMProgressBar):
             smoothing=smoothing_alpha,
             bar_format=self.BAR_FORMAT,
         )
+
+    @property
+    def total_train_batches(self) -> int | float:
+        """The batches this epoch runs before trainer.max_steps stops training, not the dataloader's full length.
+
+        Lightning caps the bar at max_steps only when max_epochs is -1. A preset with training_step_scaling_factor 2
+        (car2sim_15k) keeps the sampler's epoch at its unscaled length (30000 samples) and stops at max_steps 15000,
+        so without the cap the bar ends at 50 percent with twice the real time remaining. The cap is counted from the
+        epoch, not from global_step, so a run resumed mid-epoch (whose batch index carries on) keeps the same total.
+        """
+        total = super().total_train_batches
+        max_steps = self.trainer.max_steps
+        num_batches = self.trainer.num_training_batches
+        if max_steps is None or max_steps <= 0 or not math.isfinite(num_batches):
+            return total
+        before_stop = max_steps * self.trainer.accumulate_grad_batches - self.trainer.current_epoch * num_batches
+        return min(total, max(before_stop, 0))
 
     def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):
         n = batch_idx + 1
@@ -336,7 +364,7 @@ class _EpochEndModelCheckpoint(ModelCheckpoint):
 
 
 def make_callbacks(config: NuRecConfig) -> list[Callback]:
-    callbacks = [
+    callbacks: list[Callback] = [
         _EpochEndModelCheckpoint(
             dirpath=config.ckpt_dir,
             filename="{step:06d}",
@@ -348,8 +376,13 @@ def make_callbacks(config: NuRecConfig) -> list[Callback]:
             save_last=True,
             auto_insert_metric_name=False,
         ),
-        LearningRateMonitor(logging_interval="step"),
     ]
+
+    # Only the logger reads the learning rates, and the dummy logger drops them.
+    # Each log step the monitor also copies every parameter group's learning rate into callback_metrics on the GPU.
+    # Each copy waits for the GPU.
+    if not isinstance(config.logger, DummyLoggerConfig):
+        callbacks.append(LearningRateMonitor(logging_interval="step"))
 
     if config.trainer.enable_progress_bar:
         callbacks.append(SmoothedProgressBar(refresh_rate=1))

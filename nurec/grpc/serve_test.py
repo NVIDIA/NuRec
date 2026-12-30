@@ -6,7 +6,6 @@ import contextlib
 import gc
 import hashlib
 import io
-import math
 import os
 import socket
 import tempfile
@@ -56,6 +55,10 @@ from nurec.grpc.protos.common_pb2 import Trajectory as ProtoTrajectory
 from nurec.grpc.protos.sensorsim_pb2 import (
     LIDAR_FLOATING_FILTER_SOURCE_ANGLE,
     LIDAR_FLOATING_FILTER_SOURCE_RANGEVIEW,
+    RESOLUTION_FIT_CROP_CENTER,
+    RESOLUTION_FIT_CROP_END,
+    RESOLUTION_FIT_CROP_START,
+    RESOLUTION_FIT_KEEP_ASPECT_RATIO,
     AspectState,
     AvailableCamerasRequest,
     AvailableCamerasReturn,
@@ -90,6 +93,7 @@ from nurec.grpc.protos.sensorsim_pb2 import (
     OverlayBoundingBoxSource,
     PosePair,
     PrefetchSceneRequest,
+    ResolutionFit,
     RestoreModelParametersRequest,
     RGBRenderRequest,
     RGBRenderReturn,
@@ -132,19 +136,24 @@ from nurec.grpc.serve import (
     _classify_render_exception,
     _fill_firing_pattern,
     _grpc_backend_cache_wait_policy,
+    _info_fit_mismatch_once,
+    _ipc_slots,
     _local_file_fingerprint,
     _register_local_artifact,
     _rig_trajectory_to_grpc_trajectory,
     _serve_once_harmonizer_loaded,
     _validate_local_artifact,
+    _warn_ipc_crop_once,
     actor_tracks_from_grpc,
     actor_tracks_to_grpc,
     actors_snapshot_from_render_request,
     add_sensorsim_servicer_to_server,
+    camera_rays_to_world_rays_batch,
     collect_cuda_worker_diagnostics,
     download_scene_to_cache,
     is_local_scene_uri,
 )
+from nurec.libs.cuda_ipc_transport.batch import IpcSlot
 from nurec.lidar.firing_patterns.schema import LidarFiringPatternTemplatesData
 from nurec.lidar.firing_patterns.templates import LidarFiringPatternTemplate
 from nurec.render.render import CameraFrame, LidarRayBundle, LidarRayFrame, MissingRenderOutputError, RenderableModel
@@ -217,7 +226,7 @@ def test_local_artifact_validation_detects_change_during_hash(tmp_path: Path) ->
 def test_metadata_change_allows_prefetch_and_sync_load(tmp_path: Path, camera_only: bool) -> None:
     source = tmp_path / "scene.usdz"
     source.write_bytes(_artifact_bytes("scene"))
-    service = _make_service_no_server(camera_only=camera_only)
+    service = _make_service_no_server(camera_only=camera_only, renderer="gsplat", gsplat_camera_tiling="macro-8")
     key = SceneCacheKey(scene_id="scene")
     registration = _register_local_artifact(Artifact(source), key)
     service._artifact_registrations[key.key_hash] = registration
@@ -230,6 +239,7 @@ def test_metadata_change_allows_prefetch_and_sync_load(tmp_path: Path, camera_on
         prepared_scene = service._prepare_scene(key)
     prepare.assert_called_once()
     assert prepare.call_args.kwargs["camera_only"] is camera_only
+    assert prepare.call_args.kwargs["camera_tiling_mode"] == "macro-8"
     assert prepared_scene is not None
     source.touch()
     with (
@@ -247,6 +257,7 @@ def test_metadata_change_allows_prefetch_and_sync_load(tmp_path: Path, camera_on
             assert loaded is backend
         sync_load.assert_called_once()
         assert sync_load.call_args.kwargs["camera_only"] is camera_only
+        assert sync_load.call_args.kwargs["camera_tiling_mode"] == "macro-8"
     service.close()
 
 
@@ -560,6 +571,67 @@ class TestBackendLidarDispatch(unittest.TestCase):
             ("hybrid", 5, True),
             firing_patterns={"hybrid": _firing_pattern_npz(7, template_count=2)},
         )
+
+    def test_lidar_snapshots_are_per_request_in_both_output_modes(self):
+        for mode in (LidarOutputMode.LIDAR_OUTPUT_PER_RAY, LidarOutputMode.LIDAR_OUTPUT_POINT_CLOUD):
+            with self.subTest(mode=mode):
+                backend = self._backend(self._mixed_artifact())
+                backend.renderable_model.supports_edit_actors.return_value = True
+                backend.renderable_model.actor_track_ids.return_value = {"managed", "car"}
+                render = (
+                    backend.renderable_model.render_lidar_ray_frame_from_ray_bundle
+                    if mode == LidarOutputMode.LIDAR_OUTPUT_PER_RAY
+                    else backend.renderable_model.render_lidar_frame_from_ray_bundle
+                )
+                requests = [self._request("model_free") for _ in range(5)]
+                for request in requests:
+                    request.output_mode = mode
+                requests[1].actor_snapshot_present = True
+                actor = requests[2].dynamic_objects.add(track_id="car")
+                actor.pose_pair.start_pose.vec.x = 2
+                actor.pose_pair.start_pose.quat.w = 1
+                actor.pose_pair.end_pose.vec.x = 4
+                actor.pose_pair.end_pose.quat.w = 1
+                requests[3].actor_snapshot_present = True
+                requests[3].actor_snapshot_scope.track_ids.append("managed")
+                requests[3].dynamic_objects.add().CopyFrom(actor)
+                with mock.patch.object(LidarRayBundle, "build_model_free", return_value=mock.sentinel.bundle):
+                    responses = [
+                        backend.render_lidar_request(request, enable_editing_actors=True) for request in requests
+                    ]
+                self.assertEqual(
+                    [response.actor_snapshot_applied for response in responses],
+                    ["", "owned-candidates-v1", "", "owned-candidates-v1", ""],
+                )
+                snapshots = [call.kwargs["actors_snapshot"] for call in render.call_args_list]
+                self.assertIsNone(snapshots[0])
+                self.assertEqual(snapshots[1].actor_ids, [])
+                self.assertCountEqual(snapshots[1].scope_actor_ids, ["managed", "car"])
+                self.assertEqual(snapshots[2].actor_ids, ["car"])
+                self.assertIsNone(snapshots[2].scope_actor_ids)
+                torch.testing.assert_close(snapshots[2].actor_poses[0, :, 0], torch.tensor([2.0, 4.0]))
+                self.assertEqual(snapshots[3].scope_actor_ids, ["managed"])
+                self.assertEqual(snapshots[3].actor_ids, ["car"])
+                torch.testing.assert_close(snapshots[3].actor_poses[0, :, 0], torch.tensor([2.0, 4.0]))
+                self.assertIsNone(snapshots[4])
+                requests[2].actor_snapshot_scope.track_ids.append("managed")
+                with mock.patch.object(LidarRayBundle, "build_model_free", return_value=mock.sentinel.bundle):
+                    scoped_legacy = backend.render_lidar_request(requests[2], enable_editing_actors=True)
+                self.assertEqual(scoped_legacy.actor_snapshot_applied, "owned-candidates-v1")
+
+                requests[2].actor_snapshot_scope.ClearField("track_ids")
+                with mock.patch.object(LidarRayBundle, "build_model_free", return_value=mock.sentinel.bundle):
+                    scoped_empty = backend.render_lidar_request(requests[2], enable_editing_actors=True)
+                self.assertEqual(scoped_empty.actor_snapshot_applied, "owned-candidates-v1")
+                snapshot = render.call_args.kwargs["actors_snapshot"]
+                self.assertEqual(snapshot.scope_actor_ids, [])
+                self.assertEqual(snapshot.actor_ids, ["car"])
+                torch.testing.assert_close(snapshot.actor_poses[0, :, 0], torch.tensor([2.0, 4.0]))
+
+                requests[1].dynamic_objects.add().CopyFrom(actor)
+                requests[1].actor_snapshot_present = False
+                with self.assertRaisesRegex(ValueError, "actor_snapshot_present=false"):
+                    backend.render_lidar_request(requests[1], enable_editing_actors=True)
 
     def test_defaults_a_modeled_lidar_to_point_cloud_without_exposed_geometry(self):
         backend = self._backend(self._mixed_artifact())
@@ -2040,7 +2112,9 @@ class TestBackendDynamicObjectValidation(unittest.TestCase):
         )
 
         with self.assertRaises(ValueError) as exc:
-            backend._validate_dynamic_object_updates_request(num_dynamic_objects=1, enable_editing_actors=False)
+            backend._validate_dynamic_object_updates_request(
+                RGBRenderRequest(dynamic_objects=[DynamicObject(track_id="car")]), enable_editing_actors=False
+            )
         self.assertIn("--enable-editing-actors", str(exc.exception))
 
     def test_dynamic_object_updates_require_model_support(self):
@@ -2058,8 +2132,28 @@ class TestBackendDynamicObjectValidation(unittest.TestCase):
         )
 
         with self.assertRaises(ValueError) as exc:
-            backend._validate_dynamic_object_updates_request(num_dynamic_objects=1, enable_editing_actors=True)
+            backend._validate_dynamic_object_updates_request(
+                RGBRenderRequest(dynamic_objects=[DynamicObject(track_id="car")]), enable_editing_actors=True
+            )
         self.assertIn("does not support actor updates", str(exc.exception))
+
+    def test_explicit_empty_is_an_edit_for_all_request_types(self):
+        backend = _make_backend()
+        for request_type in (RGBRenderRequest, CameraRenderRequest, LidarRenderRequest):
+            with self.subTest(request=request_type.__name__):
+                omitted = request_type()
+                self.assertFalse(backend._validate_dynamic_object_updates_request(omitted, False))
+                self.assertFalse(
+                    backend._validate_dynamic_object_updates_request(request_type(actor_snapshot_present=False), False)
+                )
+                request = request_type(actor_snapshot_present=True)
+                with self.assertRaisesRegex(ValueError, "--enable-editing-actors"):
+                    backend._validate_dynamic_object_updates_request(request, False)
+                backend.renderable_model.supports_edit_actors.return_value = False
+                with self.assertRaisesRegex(ValueError, "does not support actor updates"):
+                    backend._validate_dynamic_object_updates_request(request, True)
+                backend.renderable_model.supports_edit_actors.return_value = True
+                self.assertTrue(backend._validate_dynamic_object_updates_request(request, True))
 
     def test_insert_assets_uses_zero_dims_offset_not_track_padding(self):
         # asset_bank.dims_offset (track_padding_m) applies to replacement; inserted assets must
@@ -2224,7 +2318,7 @@ class TestRenderGrpcStatusCodes(unittest.TestCase):
             rgb_acquired.set()
             if not release_rgb.wait(timeout=5):
                 raise TimeoutError("Timed out waiting to release RGB")
-            return torch.zeros((1, 1, 3)), (1, 1)
+            return torch.zeros((1, 1, 3)), (1, 1), ""
 
         backend.render_rgb_request = mock.MagicMock(side_effect=render_camera)
         backend.render_lidar_request = mock.MagicMock(return_value=LidarRenderReturn())
@@ -2274,7 +2368,7 @@ class TestRenderGrpcStatusCodes(unittest.TestCase):
                 [("scene-a", 2, 1), ("scene-b", 1, 1)],
             )
             api_version = stub.get_version(Empty()).grpc_api_version
-            self.assertEqual((api_version.major, api_version.minor, api_version.patch), (0, 1, 0))
+            self.assertEqual((api_version.major, api_version.minor, api_version.patch), (0, 1, 2))
         finally:
             channel.close()
             server.stop(0)
@@ -2388,6 +2482,15 @@ class TestRenderGrpcStatusCodes(unittest.TestCase):
                 np.testing.assert_array_equal(
                     np.frombuffer(response.firing_pattern.timestamp_offsets_us, dtype="<i8"), np.arange(7)
                 )
+                self.assertEqual(response.actor_snapshot_applied, "")
+                service.enable_editing_actors = True
+                backend.renderable_model.supports_edit_actors.return_value = True
+                backend.renderable_model.actor_track_ids.return_value = {"managed"}
+                request.actor_snapshot_present = True
+                self.assertEqual(stub.render_lidar(request).actor_snapshot_applied, "owned-candidates-v1")
+                request.actor_snapshot_scope.track_ids.append("managed")
+                request.actor_snapshot_scope.required_track_ids.append("managed")
+                self.assertEqual(stub.render_lidar(request).actor_snapshot_applied, "owned-candidates-v1")
                 for values in ([0], [2, 0], [99]):
                     with self.subTest(return_types=values):
                         invalid = fixture._request("model_free")
@@ -3376,7 +3479,7 @@ class TestHarmonizerSession(unittest.TestCase):
         server, channel, stub, service = self._start_service(temporal_enabled=False)
         try:
             backend = mock.MagicMock()
-            backend.render_rgb_request.return_value = (torch.zeros((2, 2, 3)), (2, 2))
+            backend.render_rgb_request.return_value = (torch.zeros((2, 2, 3)), (2, 2), "")
 
             @contextlib.contextmanager
             def _backend_ctx(*args, **kwargs):
@@ -3482,7 +3585,7 @@ class TestHarmonizerSession(unittest.TestCase):
         server, channel, stub, service = self._start_service(temporal_enabled=True)
         try:
             backend = mock.MagicMock()
-            backend.render_rgb_request.return_value = (torch.zeros((2, 2, 3)), (2, 2))
+            backend.render_rgb_request.return_value = (torch.zeros((2, 2, 3)), (2, 2), "")
 
             @contextlib.contextmanager
             def _backend_ctx(*args, **kwargs):
@@ -3529,7 +3632,7 @@ class TestHarmonizerSession(unittest.TestCase):
             state.push(torch.zeros((3, 2, 2)))
 
             backend = mock.MagicMock()
-            backend.render_rgb_request.return_value = (torch.zeros((2, 2, 3)), (2, 2))
+            backend.render_rgb_request.return_value = (torch.zeros((2, 2, 3)), (2, 2), "")
 
             @contextlib.contextmanager
             def _backend_ctx(*args, **kwargs):
@@ -3679,7 +3782,7 @@ class TestHarmonizerSession(unittest.TestCase):
             service._harmonizer_ready.set()
 
             backend = mock.MagicMock()
-            backend.render_rgb_request.return_value = (torch.zeros((2, 2, 3)), (2, 2))
+            backend.render_rgb_request.return_value = (torch.zeros((2, 2, 3)), (2, 2), "")
 
             @contextlib.contextmanager
             def _backend_ctx(*args, **kwargs):
@@ -3819,7 +3922,7 @@ class TestHarmonizerSession(unittest.TestCase):
             service._harmonizer_ready.set()
 
             backend = mock.MagicMock()
-            backend.render_camera_request.return_value = (CameraFrame(color_image=torch.zeros(2, 2, 3)), None, None)
+            backend.render_camera_request.return_value = (CameraFrame(color_image=torch.zeros(2, 2, 3)), None, None, "")
             backend.source_artifact.semantic_class_colors = None
             backend.source_artifact.semantic_class_names = None
 
@@ -3877,14 +3980,14 @@ class TestHarmonizerSession(unittest.TestCase):
             service._harmonizer_ready.set()
 
             backend = mock.MagicMock()
-            backend.render_rgb_request.return_value = (torch.zeros((2, 2, 3)), (2, 2))
+            backend.render_rgb_request.return_value = (torch.zeros((2, 2, 3)), (2, 2), "")
 
             @contextlib.contextmanager
             def _backend_ctx(*args, **kwargs):
                 yield backend
 
             mgr = mock.MagicMock()
-            mgr.reserve_buffers.return_value = [3]
+            mgr.reserve_batch.return_value = [3]
 
             # A chunk size of 1 puts the two items in different chunks.
             with (
@@ -3950,7 +4053,7 @@ class TestHarmonizerSession(unittest.TestCase):
                     )
 
             self.assertEqual(ctx.exception.code(), grpc.StatusCode.NOT_FOUND)
-            mgr.reserve_buffers.assert_not_called()
+            mgr.reserve_batch.assert_not_called()
         finally:
             channel.close()
             server.stop(0)
@@ -3970,7 +4073,7 @@ class TestHarmonizerSession(unittest.TestCase):
             service._harmonizer_ready.set()
 
             backend = mock.MagicMock()
-            backend.render_rgb_request.return_value = (torch.zeros((2, 2, 3)), (2, 2))
+            backend.render_rgb_request.return_value = (torch.zeros((2, 2, 3)), (2, 2), "")
 
             with mock.patch.object(service, "get_backend", return_value=contextlib.nullcontext(backend)):
                 response = stub.batch_render_rgb(
@@ -4032,7 +4135,7 @@ class TestHarmonizerSession(unittest.TestCase):
             service._harmonizer_ready.set()
 
             backend = mock.MagicMock()
-            backend.render_rgb_request.return_value = (torch.zeros((2, 2, 3)), (2, 2))
+            backend.render_rgb_request.return_value = (torch.zeros((2, 2, 3)), (2, 2), "")
 
             with mock.patch.object(service, "get_backend", return_value=contextlib.nullcontext(backend)):
                 response = stub.batch_render_rgb(
@@ -4198,9 +4301,11 @@ class TestServerConfig(unittest.TestCase):
             "health_port": "null",
             "test_scenes_are_valid": "False",
             "renderer": "default",
+            "gsplat_camera_tiling": "plain",
+            "gsplat_tile_local_rays": "False",
             "allowed_image_formats": "null",
             "enable_harmonizer": "False",
-            "harmonizer_url": "https://huggingface.co/nvidia/Harmonizer/blob/main/harmonizer_nontemporal.pt",
+            "harmonizer_url": "https://huggingface.co/nvidia/Harmonizer/resolve/20ca33d4612b1e98e0526b3a7ee604af5b289f58/harmonizer_nontemporal.pt",
             "harmonizer_cache": "~/.cache/nurec/harmonizer",
             "harmonizer_model_filename": "harmonizer_nontemporal.pt",
             "harmonizer_resolution": "(576, 1024)",
@@ -4394,6 +4499,8 @@ class TestNvjpegBatchEncoderSemantics(unittest.TestCase):
             self._pending_jpeg("cam_1", pixel_value=20, quality=90),
             self._pending_jpeg("cam_2", pixel_value=30, quality=90),
         ]
+        pending[0].actor_snapshot_applied = "owned-candidates-v1"
+        pending[2].actor_snapshot_applied = "owned-candidates-v1"
 
         with mock.patch.object(service, "_get_nvjpeg_batch_encoder", return_value=encoder):
             results = service._finish_pending_batch_rgb_results(pending)
@@ -4401,6 +4508,10 @@ class TestNvjpegBatchEncoderSemantics(unittest.TestCase):
         self.assertEqual([result.camera_name for result in results], ["cam_0", "cam_1", "cam_2"])
         self.assertTrue(all(result.success for result in results))
         self.assertEqual([result.result.image_bytes for result in results], [b"90:10", b"90:20", b"90:30"])
+        self.assertEqual(
+            [result.result.actor_snapshot_applied for result in results],
+            ["owned-candidates-v1", "", "owned-candidates-v1"],
+        )
         encoder.encode.assert_called_once()
         images_arg, quality_arg = encoder.encode.call_args.args
         self.assertEqual(len(images_arg), 3)
@@ -4434,6 +4545,7 @@ class TestNvjpegBatchEncoderSemantics(unittest.TestCase):
             self._pending_jpeg("cam_bad", pixel_value=20, quality=0),
             self._pending_jpeg("cam_2", pixel_value=30, quality=95),
         ]
+        pending[1].actor_snapshot_applied = "owned-candidates-v1"
 
         with mock.patch.object(service, "_get_nvjpeg_batch_encoder", return_value=encoder):
             results = service._finish_pending_batch_rgb_results(pending)
@@ -4443,6 +4555,7 @@ class TestNvjpegBatchEncoderSemantics(unittest.TestCase):
         self.assertEqual(results[0].result.image_bytes, b"80:10")
         self.assertIn("quality", results[1].error_message.lower())
         self.assertEqual(results[2].result.image_bytes, b"95:30")
+        self.assertEqual(results[1].result.actor_snapshot_applied, "")
         self.assertCountEqual(
             [(len(call.args[0]), call.args[1]) for call in encoder.encode.call_args_list],
             [(1, 80), (1, 95)],
@@ -4564,6 +4677,7 @@ class TestNvjpegBatchEncoderSemantics(unittest.TestCase):
             CameraFrame(color_image=torch.zeros(4, 4, 3), distance_image=torch.zeros(4, 4)),
             None,
             None,
+            "",
         )
         backend.source_artifact.semantic_class_names = None
         backend.source_artifact.semantic_class_colors = None
@@ -4599,8 +4713,8 @@ class TestNvjpegBatchEncoderSemantics(unittest.TestCase):
         service = SensorSimService(None, artifacts_glob=None, ray_chunk_size=1)
         backend = mock.MagicMock()
         backend.render_camera_request.side_effect = [
-            (CameraFrame(color_image=torch.zeros(4, 4, 3)), None, None),
-            (CameraFrame(color_image=torch.ones(4, 4, 3)), None, None),
+            (CameraFrame(color_image=torch.zeros(4, 4, 3)), None, None, "owned-candidates-v1"),
+            (CameraFrame(color_image=torch.ones(4, 4, 3)), None, None, ""),
         ]
         backend.source_artifact.semantic_class_names = None
         backend.source_artifact.semantic_class_colors = None
@@ -4656,6 +4770,7 @@ class TestNvjpegBatchEncoderSemantics(unittest.TestCase):
             result = service.batch_render_camera(request, context)
 
         self.assertEqual([item.success for item in result.items], [True, True])
+        self.assertEqual([item.result.actor_snapshot_applied for item in result.items], ["owned-candidates-v1", ""])
         self.assertEqual(
             [item.result.camera_render_outputs[0].image_bytes for item in result.items],
             [b"90:0", b"90:255"],
@@ -4685,7 +4800,7 @@ class TestNvjpegBatchEncoderSemantics(unittest.TestCase):
                 backend_checked_out = False
 
         def render_image(*args, **kwargs):
-            return torch.zeros((2, 2, 3), dtype=torch.uint8)
+            return torch.zeros((2, 2, 3), dtype=torch.uint8), ""
 
         original_encode = encoder.encode.side_effect
 
@@ -4826,7 +4941,7 @@ class TestNvjpegBatchEncoderSemantics(unittest.TestCase):
             with mock.patch.object(
                 service,
                 "_render_single_camera_image_for_batch",
-                return_value=torch.zeros((2, 2, 3), dtype=torch.uint8),
+                return_value=(torch.zeros((2, 2, 3), dtype=torch.uint8), ""),
             ):
                 service.batch_render_rgb(request, context)
 
@@ -5674,6 +5789,106 @@ def test_torch_camera_preserves_uniform_scale_for_rounded_resolution() -> None:
     np.testing.assert_allclose(transformed.principal_point, [500.0, 281.25])
 
 
+def _pinhole_camera(width: int, height: int) -> TorchCamera:
+    camera_parameters = ncore.data.OpenCVPinholeCameraModelParameters(
+        resolution=np.array([width, height], dtype=np.uint64),
+        focal_length=np.array([float(width), float(height)], dtype=np.float32),
+        principal_point=np.array([width / 2, height / 2], dtype=np.float32),
+        radial_coeffs=np.zeros(6, dtype=np.float32),
+        tangential_coeffs=np.zeros(2, dtype=np.float32),
+        thin_prism_coeffs=np.zeros(4, dtype=np.float32),
+        shutter_type=ncore.data.ShutterType.GLOBAL,
+    )
+    return TorchCamera(
+        time_range_us=HalfClosedInterval(1_000_000, 2_000_000),
+        camera_model_parameters=camera_parameters,
+        logical_camera_id="camera_front_wide_120fov",
+        unique_sensor_idx=0,
+        world_to_nurec=FrameConversion(matrix=np.eye(4, dtype=np.float32)),
+        T_camera_rig=torch.eye(4),
+    )
+
+
+@pytest.mark.parametrize(
+    ("resolution_fit", "y_offset", "anchor_name"),
+    [
+        (RESOLUTION_FIT_CROP_START, 0, "START"),
+        (RESOLUTION_FIT_CROP_CENTER, 1, "CENTER"),
+        (RESOLUTION_FIT_CROP_END, 2, "END"),
+    ],
+)
+def test_torch_camera_crop_renders_exact_requested_resolution(
+    resolution_fit: ResolutionFit, y_offset: int, anchor_name: str
+) -> None:
+    camera = _pinhole_camera(3848, 2168)
+    request = RGBRenderRequest(resolution_w=1920, resolution_h=1080)
+
+    np.testing.assert_array_equal(camera._camera_parameters(request).resolution, [1920, 1081])
+
+    request.resolution_fit = resolution_fit
+    with mock.patch("nurec.grpc.serve.log.warning") as warning:
+        cropped = camera._camera_parameters(request)
+        camera._render_cache = None
+        camera._camera_parameters(request)
+
+    assert isinstance(cropped, ncore.data.OpenCVPinholeCameraModelParameters)
+    np.testing.assert_array_equal(cropped.resolution, [1920, 1080])
+    scale = 1920 / 3848
+    np.testing.assert_allclose(cropped.focal_length, [3848 * scale, 2168 * scale], rtol=1e-6)
+    np.testing.assert_allclose(cropped.principal_point, [1924 * scale, 1084 * scale - y_offset], rtol=1e-6)
+    warning.assert_called_once()
+    assert "1920x1081" in warning.call_args.args[0]
+    assert f"RESOLUTION_FIT_CROP_{anchor_name}" in warning.call_args.args[0]
+
+
+def test_torch_camera_center_crop_is_a_no_op_when_aspect_fit_is_exact() -> None:
+    camera = _pinhole_camera(3840, 2160)
+    request = RGBRenderRequest(resolution_w=1920, resolution_h=1080, resolution_fit=RESOLUTION_FIT_CROP_CENTER)
+
+    with mock.patch("nurec.grpc.serve.log.warning") as warning:
+        transformed = camera._camera_parameters(request)
+
+    np.testing.assert_array_equal(transformed.resolution, [1920, 1080])
+    np.testing.assert_allclose(transformed.principal_point, [960.0, 540.0])
+    warning.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("resolution_fit", "x_offset"),
+    [
+        (RESOLUTION_FIT_CROP_START, 0),
+        (RESOLUTION_FIT_CROP_CENTER, 100),
+        (RESOLUTION_FIT_CROP_END, 200),
+    ],
+)
+def test_torch_camera_horizontal_crop_shifts_intrinsics(resolution_fit: ResolutionFit, x_offset: int) -> None:
+    camera = _pinhole_camera(2000, 1000)
+    request = RGBRenderRequest(resolution_w=1000, resolution_h=600, resolution_fit=resolution_fit)
+
+    transformed = camera._camera_parameters(request)
+
+    np.testing.assert_array_equal(transformed.resolution, [1000, 600])
+    np.testing.assert_allclose(transformed.principal_point, [600.0 - x_offset, 300.0])
+
+
+def test_torch_camera_aspect_fit_mismatch_logs_info_once() -> None:
+    _info_fit_mismatch_once.cache_clear()
+    try:
+        camera = _pinhole_camera(3848, 2168)
+        with mock.patch("nurec.grpc.serve.log.info") as info:
+            camera.image_transform(1920, 1080, RESOLUTION_FIT_KEEP_ASPECT_RATIO)
+            camera.image_transform(1920, 1080, RESOLUTION_FIT_KEEP_ASPECT_RATIO)
+            info.assert_called_once()
+            assert "asked 1920x1080, rendering 1920x1081" in info.call_args.args[0]
+
+        exact_fit_camera = _pinhole_camera(3840, 2160)
+        with mock.patch("nurec.grpc.serve.log.info") as info:
+            exact_fit_camera.image_transform(1920, 1080, RESOLUTION_FIT_KEEP_ASPECT_RATIO)
+            info.assert_not_called()
+    finally:
+        _info_fit_mismatch_once.cache_clear()
+
+
 def _make_custom_ftheta_spec(logical_id):
     return CameraSpec(
         logical_id=logical_id,
@@ -5693,24 +5908,60 @@ def _make_custom_ftheta_spec(logical_id):
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
-def test_global_camera_ray_batch_matches_individual_bundles() -> None:
+@pytest.mark.parametrize(
+    ("fisheye_coeffs", "at_cutoff"),
+    [
+        pytest.param(None, False, id="ftheta"),
+        pytest.param((0.02, 0, 0, 0), False, id="fisheye"),
+        pytest.param((-1.0 / 3.0, 0, 0, 0), False, id="fisheye-bounded"),
+        pytest.param((0, 0.125, 0, 0), True, id="fisheye-cutoff"),
+    ],
+)
+def test_global_camera_ray_batch_matches_individual_bundles(
+    fisheye_coeffs: tuple[float, float, float, float] | None, at_cutoff: bool
+) -> None:
     camera = _make_torch_camera(unique_sensor_idx=7)
+    width, height = (64, 32) if at_cutoff else (320, 567)
+    if fisheye_coeffs is not None:
+        # The cutoff case puts the last pixel of row 15 near theta=1.5.
+        principal_point = (24.312503814697266, 15.5) if at_cutoff else (160.0, 283.5)
+        focal_length = (16.0, 16.0) if at_cutoff else (250.0, 260.0)
+        camera.camera_model_parameters = ncore.data.OpenCVFisheyeCameraModelParameters(
+            resolution=np.array([width, height], dtype=np.uint64),
+            principal_point=np.array(principal_point, dtype=np.float32),
+            focal_length=np.array(focal_length, dtype=np.float32),
+            radial_coeffs=np.array(fisheye_coeffs, dtype=np.float32),
+            max_angle=1.5,
+            shutter_type=ncore.data.ShutterType.GLOBAL,
+        )
     camera.world_to_nurec = FrameConversion(
         matrix=np.array([[0, -1, 0, 3], [1, 0, 0, -2], [0, 0, 1, 1], [0, 0, 0, 1]], dtype=np.float32)
     )
     pose_a = Pose(quat={"w": 1.0})
-    pose_b = Pose(vec={"x": 2.0}, quat={"z": math.sqrt(0.5), "w": math.sqrt(0.5)})
+    pose_b = Pose(vec={"x": 2.0}, quat={"z": 2.0, "w": 2.0})
 
-    def request(start_pose: Pose, end_pose: Pose) -> CameraRenderRequest:
+    def request(start_pose: Pose, end_pose: Pose | None) -> CameraRenderRequest:
         return CameraRenderRequest(
-            resolution_h=567,
-            resolution_w=320,
+            resolution_h=height,
+            resolution_w=width,
             frame_start_us=1_000_010,
             frame_end_us=1_000_011,
             sensor_pose=PosePair(start_pose=start_pose, end_pose=end_pose),
         )
 
-    requests = [request(pose_a, pose_b), request(pose_b, pose_a)]
+    tiny_identity = Pose(quat={"w": 1e-11})
+    translation_only = Pose(vec={"x": 4.0})
+    requests = [
+        request(pose_a, pose_b),
+        request(tiny_identity, pose_b),
+        request(pose_b, None),
+        request(pose_b, Pose()),
+        request(pose_b, translation_only),
+    ]
+    assert not requests[2].sensor_pose.HasField("end_pose")
+    assert requests[3].sensor_pose.HasField("end_pose")
+    end_pose = camera._pose_range(requests[4]).end_pose_tquat_sensor_world
+    torch.testing.assert_close(end_pose[:3], torch.tensor([4.0, 0.0, 0.0]))
     individual = [camera.build_ray_bundle(item) for item in requests]
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):
@@ -5723,6 +5974,21 @@ def test_global_camera_ray_batch_matches_individual_bundles() -> None:
         assert actual.training_frame_idx == bundle.frame_meta.training_frame_idx
     expected = RenderingData.collate_fn([bundle.rendering_data for bundle in individual], device=torch.device("cuda"))
     torch.testing.assert_close(batched.rays, expected.rays)
+    explicit_end = camera.build_ray_bundle(request(pose_b, pose_b)).rendering_data
+    torch.testing.assert_close(individual[1].rendering_data.rays, individual[0].rendering_data.rays)
+    for index in (2, 3, 4):
+        torch.testing.assert_close(individual[index].rendering_data.rays, explicit_end.rays)
+        torch.testing.assert_close(batched.rays[index], explicit_end.rays.reshape_as(batched.rays[index]))
+    local, _ = camera.build_ray_batch(requests, torch.device("cuda"), tile_local_rays=True)
+    world_rays = camera_rays_to_world_rays_batch(
+        local.rays[0, ..., 3:].reshape(-1, 3).contiguous(),
+        local.poses_tquat_startend[:, 0, :3].contiguous(),
+        local.poses_tquat_startend[:, 0, 3:].roll(1, dims=-1),
+    ).reshape_as(expected.rays)
+    torch.testing.assert_close(world_rays, expected.rays)
+    assert local.rays_in_camera_space and local[1].rays_in_camera_space
+    assert local.rays.untyped_storage().nbytes() == local.rays[0].numel() * local.rays.element_size()
+    torch.testing.assert_close(local.rays[..., :3], torch.zeros_like(local.rays[..., :3]))
     torch.testing.assert_close(batched.poses_tquat_startend, expected.poses_tquat_startend)
     torch.testing.assert_close(batched.timestamps_startend_us, expected.timestamps_startend_us)
     torch.testing.assert_close(batched.timestamps_startend_us_cpu, expected.timestamps_startend_us_cpu)
@@ -6232,7 +6498,7 @@ def _mock_backend_ctx(*args, **kwargs):
 
 
 def _mock_backend_ctx_with_frame(frame: CameraFrame):
-    """Build a get_backend replacement whose backend.render_camera_request returns (frame, None).
+    """Build a get_backend replacement returning the frame and empty overlay/receipt.
 
     Sets the artifact's semantic metadata to None explicitly. Without this, MagicMock makes
     ``backend.source_artifact.semantic_class_names`` truthy but iterable-as-empty, and the
@@ -6242,9 +6508,8 @@ def _mock_backend_ctx_with_frame(frame: CameraFrame):
     @contextlib.contextmanager
     def _ctx(*args, **kwargs):
         backend = mock.MagicMock()
-        # Backend.render_camera_request returns (frame, (h, w), model_overlay_snapshot); the
-        # snapshot is None unless overlay_bounding_boxes=MODEL was set on the request.
-        backend.render_camera_request.return_value = (frame, None, None)
+        # Return frame, size, optional MODEL overlay snapshot and per-render receipt.
+        backend.render_camera_request.return_value = (frame, None, None, "")
         backend.source_artifact.semantic_class_names = None
         backend.source_artifact.semantic_class_colors = None
         yield backend
@@ -6352,7 +6617,7 @@ class TestRenderCameraStatusCodes(unittest.TestCase):
 
             def render(request, **kwargs):
                 camera.build_ray_bundle(request)
-                return CameraFrame(color_image=torch.zeros(4, 4, 3)), (4, 4), None
+                return CameraFrame(color_image=torch.zeros(4, 4, 3)), (4, 4), None, ""
 
             backend.render_camera_request.side_effect = render
             yield backend
@@ -6652,6 +6917,22 @@ class TestBatchRenderCameraValidation(unittest.TestCase):
 
 
 class TestCameraBatchDispatch(unittest.TestCase):
+    def test_tile_local_camera_batch_uses_supported_models_only(self):
+        for supported in (True, False):
+            with self.subTest(supported=supported):
+                backend, camera, model = self._camera_batch_backend(ncore.data.ShutterType.GLOBAL, set())
+                model.supports_tile_local_camera_rays.return_value = supported
+                requests = [self._camera_batch_request(track_id=None) for _ in range(2)]
+                frames, dispatch, _ = backend.render_camera_batch_shared_scene(requests, tile_local_rays=True)
+                self.assertEqual(len(frames or []), 2)
+                self.assertEqual(
+                    dispatch,
+                    _CameraBatchDispatch.NATIVE_TILE_LOCAL_RAYS
+                    if supported
+                    else _CameraBatchDispatch.NATIVE_BATCHED_RAYS,
+                )
+                self.assertEqual(camera.build_ray_batch.call_args.kwargs["tile_local_rays"], supported)
+
     @staticmethod
     def _camera_batch_request(
         *, track_id: str | None = "car", moving: bool = False, aspect: str | None = None
@@ -6707,6 +6988,13 @@ class TestCameraBatchDispatch(unittest.TestCase):
             _CameraBatchDispatch.SEQUENTIAL_INTRINSICS_MISMATCH,
         )
 
+        other = self._camera_batch_request()
+        other.resolution_w = first.resolution_w + 1
+        self.assertEqual(
+            _camera_batch_incompatibility([first, other], {"car"}),
+            _CameraBatchDispatch.SEQUENTIAL_RESOLUTION_MISMATCH,
+        )
+
         moving = self._camera_batch_request(moving=True)
         self.assertEqual(
             _camera_batch_incompatibility([first, moving], {"car"}),
@@ -6726,6 +7014,49 @@ class TestCameraBatchDispatch(unittest.TestCase):
 
         without_overrides = [self._camera_batch_request(track_id=None) for _ in range(2)]
         self.assertIsNone(_camera_batch_incompatibility(without_overrides, {"car"}))
+        explicit_empty = self._camera_batch_request(track_id=None)
+        explicit_empty.actor_snapshot_present = True
+        self.assertEqual(
+            _camera_batch_incompatibility([without_overrides[0], explicit_empty], {"car"}),
+            _CameraBatchDispatch.SEQUENTIAL_ACTOR_OVERRIDES_MISMATCH,
+        )
+        self.assertIsNone(_camera_batch_incompatibility([explicit_empty, explicit_empty], {"car"}))
+        legacy = self._camera_batch_request()
+        present = self._camera_batch_request()
+        present.actor_snapshot_present = True
+        self.assertEqual(
+            _camera_batch_incompatibility([legacy, present], {"car"}),
+            _CameraBatchDispatch.SEQUENTIAL_ACTOR_OVERRIDES_MISMATCH,
+        )
+        legacy.actor_snapshot_scope.track_ids.append("car")
+        present.actor_snapshot_scope.track_ids.append("car")
+        self.assertIsNone(_camera_batch_incompatibility([legacy, present], {"car"}))
+        invalid = self._camera_batch_request()
+        invalid.actor_snapshot_present = False
+        with self.assertRaisesRegex(ValueError, "actor_snapshot_present=false"):
+            _camera_batch_incompatibility([invalid, invalid], {"car"})
+        scoped = self._camera_batch_request(track_id=None)
+        scoped.actor_snapshot_present = True
+        scoped.actor_snapshot_scope.track_ids.extend(["static-a", "static-b"])
+        matching = self._camera_batch_request(track_id=None)
+        matching.actor_snapshot_present = True
+        matching.actor_snapshot_scope.track_ids.extend(["static-b", "static-a"])
+        self.assertIsNone(_camera_batch_incompatibility([scoped, matching], {"car"}))
+        matching.actor_snapshot_scope.required_track_ids.append("static-a")
+        self.assertEqual(
+            _camera_batch_incompatibility([scoped, matching], {"car"}),
+            _CameraBatchDispatch.SEQUENTIAL_ACTOR_OVERRIDES_MISMATCH,
+        )
+        matching.actor_snapshot_scope.ClearField("required_track_ids")
+        matching.actor_snapshot_scope.track_ids.pop()
+        self.assertEqual(
+            _camera_batch_incompatibility([scoped, matching], {"car"}),
+            _CameraBatchDispatch.SEQUENTIAL_ACTOR_OVERRIDES_MISMATCH,
+        )
+        self.assertEqual(
+            _camera_batch_incompatibility([scoped, explicit_empty], {"car"}),
+            _CameraBatchDispatch.SEQUENTIAL_ACTOR_OVERRIDES_MISMATCH,
+        )
 
     def _camera_batch_backend(self, shutter_type, dynamic_actor_ids):
         renderable_model = mock.create_autospec(RenderableModel, instance=True)
@@ -6733,6 +7064,7 @@ class TestCameraBatchDispatch(unittest.TestCase):
         renderable_model.supports_shared_camera_batch.return_value = True
         renderable_model.supports_edit_actors.return_value = True
         renderable_model.dynamic_actor_ids.return_value = dynamic_actor_ids
+        renderable_model.actor_track_ids.return_value = set(dynamic_actor_ids) | {"static-a", "static-b"}
         frames = [
             mock.MagicMock(),
             mock.MagicMock(),
@@ -6798,7 +7130,7 @@ class TestCameraBatchDispatch(unittest.TestCase):
                 backend, camera, renderable_model = self._camera_batch_backend(shutter_type, dynamic_actor_ids)
                 requests = [self._camera_batch_request(track_id=track_id) for _ in range(2)]
 
-                frames, dispatch = backend.render_camera_batch_shared_scene(
+                frames, dispatch, receipts = backend.render_camera_batch_shared_scene(
                     requests,
                     enable_editing_actors=enable_editing_actors,
                 )
@@ -6818,8 +7150,62 @@ class TestCameraBatchDispatch(unittest.TestCase):
                 elif expected == _CameraBatchDispatch.NATIVE_PER_CAMERA_RAYS:
                     renderable_model.render_camera_color_batch_from_ray_bundles.assert_called_once()
 
+    def test_camera_batch_keeps_explicit_empty_and_never_reuses_it(self):
+        backend, _camera, model = self._camera_batch_backend(ncore.data.ShutterType.GLOBAL, {"car"})
+        empty = [self._camera_batch_request(track_id=None) for _ in range(2)]
+        for request in empty:
+            request.actor_snapshot_present = True
+        frames, dispatch, receipts = backend.render_camera_batch_shared_scene(empty, enable_editing_actors=True)
+        self.assertEqual(dispatch, _CameraBatchDispatch.NATIVE_BATCHED_RAYS)
+        self.assertEqual(len(frames or []), 2)
+        self.assertEqual(receipts, ["owned-candidates-v1", "owned-candidates-v1"])
+        self.assertEqual(model.render_camera_color_batch.call_args.kwargs["actors_snapshot"].actor_ids, [])
+        self.assertCountEqual(
+            model.render_camera_color_batch.call_args.kwargs["actors_snapshot"].scope_actor_ids,
+            ["car", "static-a", "static-b"],
+        )
+        scoped = [self._camera_batch_request(track_id=None) for _ in range(2)]
+        for request in scoped:
+            request.actor_snapshot_present = True
+            request.actor_snapshot_scope.track_ids.append("static-a")
+        backend.render_camera_batch_shared_scene(scoped, enable_editing_actors=True)
+        self.assertEqual(
+            model.render_camera_color_batch.call_args.kwargs["actors_snapshot"].scope_actor_ids, ["static-a"]
+        )
+        # Sets match after normalization, but one item's duplicate must not be
+        # hidden by shared-scene batching's set comparison.
+        scoped[1].actor_snapshot_scope.track_ids.append("static-a@duplicate")
+        with self.assertRaisesRegex(ValueError, "duplicate normalized"):
+            backend.render_camera_batch_shared_scene(scoped, enable_editing_actors=True)
+        scoped[1].actor_snapshot_scope.track_ids.pop()
+        omitted = [self._camera_batch_request(track_id=None) for _ in range(2)]
+        backend.render_camera_batch_shared_scene(omitted, enable_editing_actors=True)
+        self.assertIsNone(model.render_camera_color_batch.call_args.kwargs["actors_snapshot"])
+        # Identical poses cannot share a scene when omission semantics differ.
+        legacy, explicit = [self._camera_batch_request(track_id="car") for _ in range(2)]
+        explicit.actor_snapshot_present = True
+        _, dispatch, receipts = backend.render_camera_batch_shared_scene([legacy, explicit], enable_editing_actors=True)
+        self.assertEqual(dispatch, _CameraBatchDispatch.SEQUENTIAL_ACTOR_OVERRIDES_MISMATCH)
+        self.assertEqual(receipts, [])
+        _, dispatch, receipts = backend.render_camera_batch_shared_scene([explicit, legacy], enable_editing_actors=True)
+        self.assertEqual(dispatch, _CameraBatchDispatch.SEQUENTIAL_ACTOR_OVERRIDES_MISMATCH)
+        self.assertEqual(receipts, [])
+        legacy.actor_snapshot_scope.track_ids.append("car")
+        explicit.actor_snapshot_scope.track_ids.append("car")
+        # Matching scopes restore compatibility for legacy and explicit markers.
+        _, dispatch, receipts = backend.render_camera_batch_shared_scene([legacy, explicit], enable_editing_actors=True)
+        self.assertEqual(dispatch, _CameraBatchDispatch.NATIVE_BATCHED_RAYS)
+        self.assertEqual(receipts, ["owned-candidates-v1", "owned-candidates-v1"])
+        model.supports_edit_actors.return_value = False
+        with self.assertRaisesRegex(ValueError, "does not support actor updates"):
+            backend.render_camera_batch_shared_scene(empty, enable_editing_actors=True)
+        self.assertEqual(
+            backend.render_camera_batch_shared_scene(empty, enable_editing_actors=False)[1],
+            _CameraBatchDispatch.SEQUENTIAL_ACTOR_EDITING_DISABLED,
+        )
 
-def _make_service_no_server(*, camera_only: bool = False) -> SensorSimService:
+
+def _make_service_no_server(**config: object) -> SensorSimService:
     """Construct a SensorSimService without binding a port — for unit-testing internal helpers."""
     return SensorSimService(
         server=None,
@@ -6831,15 +7217,15 @@ def _make_service_no_server(*, camera_only: bool = False) -> SensorSimService:
         cache_size=1,
         metrics_output_dir=None,
         enable_editing_actors=False,
-        server_config=GrpcServerConfig(camera_only=camera_only),
+        server_config=GrpcServerConfig.model_validate(config),
     )
 
 
 class TestCudaIpcTransport(unittest.TestCase):
     """Test IPC RPC validation and cleanup with a mocked native manager."""
 
-    def _service_with_mock_mgr(self) -> tuple[SensorSimService, mock.MagicMock]:
-        service = _make_service_no_server()
+    def _service_with_mock_mgr(self, **config: object) -> tuple[SensorSimService, mock.MagicMock]:
+        service = _make_service_no_server(**config)
         mgr = mock.MagicMock()
         service._get_ipc_mgr = mock.MagicMock(return_value=mgr)
         mgr.ready_event_handles.return_value = []
@@ -6859,13 +7245,151 @@ class TestCudaIpcTransport(unittest.TestCase):
 
         response = service.open_ipc_session(request, mock.MagicMock())
 
-        mgr.open_session.assert_called_once_with(8, 6, 2, event_ordered=False)
+        mgr.open_session.assert_called_once_with(8, 6, 2, event_ordered=False, fit_within=False)
+        self.assertEqual(response.fit_policy, ipc_pb2.FIT_EXACT)
         self.assertEqual(response.session_id, "sess-1")
         self.assertEqual(list(response.cuda_ipc_mem_handles), [b"h0" * 32, b"h1" * 32])
         self.assertEqual(response.buffer_size, 1234)
         self.assertEqual(response.actual_width, 8)
         self.assertEqual(response.actual_height, 6)
         self.assertEqual(service._ipc_open_sessions, 1)
+
+    def test_render_rpcs_reject_unknown_resolution_fit(self):
+        for rpc_name in ("render_rgb", "render_camera"):
+            with self.subTest(rpc_name=rpc_name):
+                self._assert_render_rpc_rejects_unknown_resolution_fit(rpc_name)
+
+    def _assert_render_rpc_rejects_unknown_resolution_fit(self, rpc_name):
+        service, _ = self._service_with_mock_mgr()
+        camera = _pinhole_camera(1920, 1080)
+        backend = SimpleNamespace()
+        service.get_backend = mock.Mock(return_value=contextlib.nullcontext(backend))
+        service._request_scene_cache_key = mock.Mock(return_value="scene-key")
+        if rpc_name == "render_rgb":
+            backend.render_rgb_request = mock.Mock(
+                side_effect=lambda request, *args: camera.image_transform(
+                    request.resolution_w, request.resolution_h, request.resolution_fit
+                )
+            )
+            request = RGBRenderRequest(scene_id="scene", resolution_w=128, resolution_h=72, resolution_fit=99)
+        else:
+            service._camera_render_return_from_request = mock.Mock(
+                side_effect=lambda backend, request, **kwargs: camera.image_transform(
+                    request.resolution_w, request.resolution_h, request.resolution_fit
+                )
+            )
+            request = CameraRenderRequest(scene_id="scene", resolution_w=128, resolution_h=72, resolution_fit=99)
+        context = mock.MagicMock()
+        context.abort.side_effect = RuntimeError("aborted")
+
+        with self.assertRaisesRegex(RuntimeError, "aborted"):
+            getattr(service, rpc_name)(request, context)
+
+        self.assertEqual(context.abort.call_args.args[0], grpc.StatusCode.INVALID_ARGUMENT)
+        self.assertIn("Unknown resolution_fit value: 99", context.abort.call_args.args[1])
+
+    def test_ipc_mixed_sensor_batch_crop_uses_one_session_reservation(self):
+        for rpc_name in ("batch_render_rgb", "batch_render_camera"):
+            with self.subTest(rpc_name=rpc_name):
+                self._assert_ipc_mixed_sensor_batch_crop_uses_one_session_reservation(rpc_name)
+
+    def _assert_ipc_mixed_sensor_batch_crop_uses_one_session_reservation(self, rpc_name):
+        service, mgr = self._service_with_mock_mgr()
+        mgr.layout.return_value = (128, 72, False)
+        mgr.reserve_batch.return_value = [0, 1]
+        cameras = {
+            "camera_16_9": _pinhole_camera(480, 270),
+            "camera_non_16_9": _pinhole_camera(480, 274),
+        }
+        cameras["camera_non_16_9"].logical_camera_id = "camera_non_16_9"
+        backend = SimpleNamespace(
+            camera_bank=SimpleNamespace(_get_camera=mock.Mock(side_effect=lambda spec: cameras[spec.logical_id])),
+            render_camera_request=mock.Mock(
+                side_effect=lambda request, **kwargs: (SimpleNamespace(color_image=object()), (72, 128), None, "")
+            ),
+        )
+        service.get_backend = mock.Mock(return_value=contextlib.nullcontext(backend))
+        service._request_scene_cache_key = mock.Mock(return_value="scene-key")
+        service._metrics_manager = mock.MagicMock()
+        service._resolve_batch_harmonizer_states = mock.Mock(return_value=[None, None])
+        service._render_single_camera_raster_for_batch = mock.Mock(
+            return_value=(torch.zeros((72, 128, 3), dtype=torch.float32), "")
+        )
+        service._ipc_write_reserved_rgb = mock.Mock(
+            side_effect=lambda raster, request, buffer_id: RGBRenderReturn(
+                format="rgb_uint8_planar", buffer_id=buffer_id
+            )
+        )
+
+        class FakeRaster:
+            shape = (72, 128, 3)
+            dtype = torch.float32
+            device = torch.device("cpu")
+
+            def __getitem__(self, key):
+                return self
+
+            def stride(self, axis):
+                return (384, 3, 1)[axis]
+
+            def record_stream(self, stream):
+                pass
+
+            def data_ptr(self):
+                return 1
+
+        service._apply_color_postprocessing_f32 = mock.Mock(return_value=FakeRaster())
+        specs = {camera_id: CameraSpec(logical_id=camera_id) for camera_id in ("camera_16_9", "camera_non_16_9")}
+        if rpc_name == "batch_render_rgb":
+            batch_request = BatchRGBRenderRequest(
+                items=[
+                    BatchRGBRenderRequestItem(
+                        camera_name=camera_id,
+                        request=RGBRenderRequest(
+                            scene_id="scene",
+                            resolution_w=128,
+                            resolution_h=72,
+                            camera_intrinsics=specs[camera_id],
+                            image_format=ImageFormat.RGB_UINT8_PLANAR,
+                            use_cuda_ipc=True,
+                            ipc_session_id="session",
+                            resolution_fit=RESOLUTION_FIT_CROP_CENTER,
+                        ),
+                    )
+                    for camera_id in specs
+                ]
+            )
+        else:
+            batch_request = BatchCameraRenderRequest(
+                items=[
+                    BatchCameraRenderRequestItem(
+                        camera_name=camera_id,
+                        request=CameraRenderRequest(
+                            scene_id="scene",
+                            resolution_w=128,
+                            resolution_h=72,
+                            camera_intrinsics=specs[camera_id],
+                            image_format=ImageFormat.RGB_UINT8_PLANAR,
+                            use_cuda_ipc=True,
+                            ipc_session_id="session",
+                            resolution_fit=RESOLUTION_FIT_CROP_CENTER,
+                        ),
+                    )
+                    for camera_id in specs
+                ]
+            )
+        context = mock.MagicMock()
+        stream = SimpleNamespace(device=torch.device("cpu"), cuda_stream=0)
+
+        with (
+            mock.patch("nurec.grpc.serve.torch.cuda.device", return_value=contextlib.nullcontext()),
+            mock.patch("nurec.grpc.serve.torch.cuda.current_stream", return_value=stream),
+        ):
+            response = getattr(service, rpc_name)(batch_request, context)
+
+        self.assertEqual(len(response.items), 2)
+        self.assertTrue(all(item.success for item in response.items))
+        mgr.reserve_batch.assert_called_once_with([("session", None), ("session", None)])
 
     def test_close_ipc_session_decrements_only_when_a_session_was_removed(self):
         service, mgr = self._service_with_mock_mgr()
@@ -6894,21 +7418,58 @@ class TestCudaIpcTransport(unittest.TestCase):
             ),
             mock.MagicMock(),
         )
-        mgr.open_session.assert_called_once_with(3, 2, 1, event_ordered=True)
+        mgr.open_session.assert_called_once_with(3, 2, 1, event_ordered=True, fit_within=False)
         self.assertEqual(response.completion_mode, ipc_pb2.EVENT_ORDERED)
         self.assertEqual(list(response.cuda_ipc_ready_event_handles), [b"e" * 64])
         self.assertEqual(response.cuda_runtime_version, 12080)
         self.assertTrue(response.linux_boot_id)
 
+    def test_open_ipc_session_passes_and_echoes_the_fit_policy(self):
+        service, mgr = self._service_with_mock_mgr()
+        mgr.open_session.return_value = ("session", [b"m" * 64], 18, b"u" * 16, 3, 2)
+        request = ipc_pb2.OpenIpcSessionRequest(
+            requested_width=3, requested_height=2, requested_buffer_count=1, fit_policy=ipc_pb2.FIT_WITHIN
+        )
+
+        response = service.open_ipc_session(request, mock.MagicMock())
+
+        mgr.open_session.assert_called_once_with(3, 2, 1, event_ordered=False, fit_within=True)
+        self.assertEqual(response.fit_policy, ipc_pb2.FIT_WITHIN)
+
+    def test_open_ipc_session_rejects_an_unknown_fit_policy(self):
+        service, mgr = self._service_with_mock_mgr()
+        request = ipc_pb2.OpenIpcSessionRequest(requested_width=3, requested_height=2, requested_buffer_count=1)
+        setattr(request, "fit_policy", 7)
+        context = mock.MagicMock()
+        context.abort.side_effect = RuntimeError("aborted")
+
+        with self.assertRaisesRegex(RuntimeError, "aborted"):
+            service.open_ipc_session(request, context)
+
+        context.abort.assert_called_once_with(grpc.StatusCode.INVALID_ARGUMENT, "Unknown CUDA IPC fit policy")
+        mgr.open_session.assert_not_called()
+
+    def test_ipc_slots_map_each_request_to_its_session_and_release(self):
+        requests = [
+            CameraRenderRequest(use_cuda_ipc=True, ipc_session_id="b", released_buffer_id=0),
+            RGBRenderRequest(ipc_session_id="ignored"),  # not delivered over IPC
+            RGBRenderRequest(use_cuda_ipc=True, ipc_session_id="a"),
+        ]
+
+        self.assertEqual(_ipc_slots(requests), {0: IpcSlot("b", 0), 2: IpcSlot("a", None)})
+
     def test_camera_batch_rejects_invalid_layout_before_reserving(self):
         for field, value in (
             ("use_cuda_ipc", False),
-            ("ipc_session_id", "other"),
             ("scene_id", "other"),
             ("resolution_w", 4),
         ):
             with self.subTest(field=field):
                 service, mgr = self._service_with_mock_mgr()
+                if field == "resolution_w":
+                    mgr.require_fit.side_effect = ValueError(
+                        "frame dimensions 4x2 do not fit the exact CUDA IPC session of 3x2"
+                    )
                 request = BatchCameraRenderRequest(
                     items=[
                         BatchCameraRenderRequestItem(
@@ -6931,9 +7492,10 @@ class TestCudaIpcTransport(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "aborted"):
                     service.batch_render_camera(request, context)
                 self.assertEqual(context.abort.call_args.args[0], grpc.StatusCode.INVALID_ARGUMENT)
-                mgr.reserve_buffers.assert_not_called()
+                mgr.reserve_batch.assert_not_called()
                 if field == "resolution_w":
                     self.assertIn("dimensions", context.abort.call_args.args[1])
+                    mgr.require_fit.assert_called_once_with("session", 2, 4)
 
     def test_camera_batch_rejects_temporal_history_before_side_effects(self):
         for fields in (
@@ -6979,10 +7541,10 @@ class TestCudaIpcTransport(unittest.TestCase):
     def test_camera_batch_allows_raw_requests_on_temporal_server(self):
         service, mgr = self._service_with_mock_mgr()
         service.harmonizer_temporal_enabled = True
-        mgr.reserve_buffers.return_value = [0, 1]
+        mgr.reserve_batch.return_value = [0, 1]
         image = torch.rand(2, 3, 3, device="cuda")
         backend = mock.MagicMock()
-        backend.render_camera_request.return_value = (mock.Mock(color_image=image), None, None)
+        backend.render_camera_request.return_value = (mock.Mock(color_image=image), None, None, "")
         request = BatchCameraRenderRequest(
             items=[
                 BatchCameraRenderRequestItem(
@@ -7013,7 +7575,9 @@ class TestCudaIpcTransport(unittest.TestCase):
         self.assertEqual([item.camera_name for item in response.items], ["0", "1"])
         self.assertEqual([item.result.camera_render_outputs[0].buffer_id for item in response.items], [0, 1])
         mgr.write_reserved_buffers.assert_called_once_with(
-            "session", [0, 1], [image.data_ptr()] * 2, [9, 9], 2, 3, torch.cuda.current_stream().cuda_stream
+            "session",
+            [(buffer_id, image.data_ptr(), 9, 2, 3) for buffer_id in (0, 1)],
+            torch.cuda.current_stream().cuda_stream,
         )
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA IPC packing needs a CUDA device")
@@ -7022,15 +7586,19 @@ class TestCudaIpcTransport(unittest.TestCase):
         frame = mock.Mock(color_image=image)
         for error in (None, ValueError("batch unsupported"), torch.cuda.OutOfMemoryError("out of memory")):
             with self.subTest(error=error):
-                service, mgr = self._service_with_mock_mgr()
-                mgr.reserve_buffers.return_value = [0, 1]
+                service, mgr = self._service_with_mock_mgr(renderer="gsplat", gsplat_tile_local_rays=True)
+                mgr.reserve_batch.return_value = [0, 1]
                 backend = mock.MagicMock()
                 backend.render_camera_batch_shared_scene.return_value = (
                     [frame, frame],
                     _CameraBatchDispatch.NATIVE_PER_CAMERA_RAYS,
+                    ["owned-candidates-v1", ""],
                 )
                 backend.render_camera_batch_shared_scene.side_effect = error
-                backend.render_camera_request.return_value = (frame, None, None)
+                backend.render_camera_request.side_effect = [
+                    (frame, None, None, "owned-candidates-v1"),
+                    (frame, None, None, ""),
+                ]
                 request = BatchCameraRenderRequest(
                     prefer_camera_batching=True,
                     items=[
@@ -7063,15 +7631,19 @@ class TestCudaIpcTransport(unittest.TestCase):
                     else:
                         response = service.batch_render_camera(request, context)
                         self.assertTrue(all(item.success for item in response.items))
+                        self.assertEqual(
+                            [item.result.actor_snapshot_applied for item in response.items], ["owned-candidates-v1", ""]
+                        )
                         mgr.write_reserved_buffers.assert_called_once()
                         mgr.release_buffer.assert_not_called()
                 backend.render_camera_batch_shared_scene.assert_called_once()
+                self.assertTrue(backend.render_camera_batch_shared_scene.call_args.kwargs["tile_local_rays"])
                 self.assertEqual(backend.render_camera_request.call_count, 2 if isinstance(error, ValueError) else 0)
 
     def test_camera_batch_fatal_shared_scene_error_propagates_without_retry(self):
         service, mgr = self._service_with_mock_mgr()
         mgr.layout.return_value = (3, 2, False)
-        mgr.reserve_buffers.return_value = [0, 1]
+        mgr.reserve_batch.return_value = [0, 1]
         backend = mock.MagicMock()
         backend.render_camera_batch_shared_scene.side_effect = RuntimeError(
             "CUDA error: an illegal memory access was encountered"
@@ -7131,13 +7703,19 @@ class TestCudaIpcTransport(unittest.TestCase):
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA IPC packing needs a CUDA device")
     def test_camera_batch_packs_crops_on_current_stream_and_reclaims_failed_items(self):
         service, mgr = self._service_with_mock_mgr()
-        mgr.reserve_buffers.return_value = [0, 1, 2]
+        mgr.reserve_batch.return_value = [0, 1, 2]
+
+        def require_fit(session_id, height, width):
+            if session_id != "session" or (height, width) != (2, 3):
+                raise ValueError("frame does not fit the exact CUDA IPC session")
+
+        mgr.require_fit.side_effect = require_fit
         images = [torch.rand(2, 4, 3, device="cuda"), torch.rand(3, 3, 3, device="cuda")]
         backend = mock.MagicMock()
         backend.render_camera_request.side_effect = [
-            (mock.Mock(color_image=images[0]), None, None),
+            (mock.Mock(color_image=images[0]), None, None, ""),
             ValueError("camera missing"),
-            (mock.Mock(color_image=images[1]), None, None),
+            (mock.Mock(color_image=images[1]), None, None, ""),
         ]
         request = BatchCameraRenderRequest(
             items=[
@@ -7167,12 +7745,128 @@ class TestCudaIpcTransport(unittest.TestCase):
             response = service.batch_render_camera(request, mock.MagicMock())
         self.assertEqual([item.success for item in response.items], [True, False, True])
         self.assertIn("camera missing", response.items[1].error_message)
-        mgr.reserve_buffers.assert_called_once_with("session", [3], 3)
+        mgr.reserve_batch.assert_called_once_with([("session", 3), ("session", None), ("session", None)])
         mgr.write_reserved_buffers.assert_called_once_with(
-            "session", [0, 2], [image.data_ptr() for image in images], [12, 9], 2, 3, stream.cuda_stream
+            "session",
+            [(0, images[0].data_ptr(), 12, 2, 3), (2, images[1].data_ptr(), 9, 2, 3)],
+            stream.cuda_stream,
         )
         mgr.release_buffer.assert_called_once_with("session", 1)
+        self.assertEqual(
+            [
+                (output.image_height, output.image_width)
+                for item in response.items
+                for output in item.result.camera_render_outputs
+            ],
+            [(2, 3), (2, 3)],
+        )
         stream.synchronize()
+
+    @staticmethod
+    def _camera_ipc_item(
+        name: str, session: str = "session", height: int = 2, width: int = 3, **request_fields
+    ) -> BatchCameraRenderRequestItem:
+        return TestHarmonizerSession._camera_batch_item(
+            name,
+            use_cuda_ipc=True,
+            ipc_session_id=session,
+            resolution_h=height,
+            resolution_w=width,
+            image_format=ImageFormat.RGB_UINT8_PLANAR,
+            **request_fields,
+        )
+
+    def _render_camera_ipc_batch(self, service, items, images):
+        """Run batch_render_camera with the backend rendering one of `images` per item."""
+        backend = mock.MagicMock()
+        backend.render_camera_request.side_effect = [(mock.Mock(color_image=image), None, None, "") for image in images]
+        with (
+            mock.patch.object(service, "get_backend", return_value=contextlib.nullcontext(backend)),
+            mock.patch.object(service, "_apply_color_postprocessing_f32", side_effect=lambda image, *_: image),
+        ):
+            return service.batch_render_camera(BatchCameraRenderRequest(items=items), mock.MagicMock())
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA IPC packing needs a CUDA device")
+    def test_camera_batch_warns_once_per_cropped_camera_and_size(self):
+        _warn_ipc_crop_once.cache_clear()
+        service, mgr = self._service_with_mock_mgr()
+        mgr.reserve_batch.return_value = [0]
+
+        def require_fit(session_id, height, width):
+            if session_id != "session" or (height, width) != (2, 3):
+                raise ValueError("frame does not fit the exact CUDA IPC session")
+
+        mgr.require_fit.side_effect = require_fit
+        image = torch.rand(3, 3, 3, device="cuda")  # one row over the 3x2 request
+        item = self._camera_ipc_item("front", camera_intrinsics=CameraSpec(logical_id="front"))
+
+        with self.assertLogs("nurec.grpc.serve", level="WARNING") as logs:
+            for _ in range(2):
+                response = self._render_camera_ipc_batch(service, [item], [image])
+                self.assertTrue(response.items[0].success)
+
+        crops = [line for line in logs.output if "dropping the extra row or column" in line]
+        self.assertEqual(len(crops), 1)
+        self.assertIn("camera front rendered 3x3 for a 3x2 request", crops[0])
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA IPC packing needs a CUDA device")
+    def test_camera_batch_delivers_the_uncropped_frame_when_it_fits_the_session(self):
+        _warn_ipc_crop_once.cache_clear()
+        service, mgr = self._service_with_mock_mgr()
+        mgr.reserve_batch.return_value = [0]
+        image = torch.rand(3, 3, 3, device="cuda")
+
+        with self.assertNoLogs("nurec.grpc.serve", level="WARNING"):
+            response = self._render_camera_ipc_batch(service, [self._camera_ipc_item("front")], [image])
+
+        self.assertTrue(response.items[0].success)
+        output = response.items[0].result.camera_render_outputs[0]
+        self.assertEqual((output.image_height, output.image_width), (3, 3))
+        mgr.write_reserved_buffers.assert_called_once_with(
+            "session",
+            [(0, image.data_ptr(), 9, 3, 3)],
+            torch.cuda.current_stream().cuda_stream,
+        )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA IPC packing needs a CUDA device")
+    def test_camera_batch_delivers_each_item_into_its_own_session(self):
+        service, mgr = self._service_with_mock_mgr()
+        mgr.reserve_batch.return_value = [0, 7, 1]
+        sizes = {"small": (2, 3), "large": (4, 5)}
+        sessions = ["small", "large", "small"]
+        items = [self._camera_ipc_item(str(i), session, *sizes[session]) for i, session in enumerate(sessions)]
+        images = [torch.rand(*sizes[session], 3, device="cuda") for session in sessions]
+
+        response = self._render_camera_ipc_batch(service, items, images)
+
+        mgr.reserve_batch.assert_called_once_with([("small", None), ("large", None), ("small", None)])
+        self.assertEqual([call.args[0] for call in mgr.write_reserved_buffers.call_args_list], ["small", "large"])
+        outputs = [item.result.camera_render_outputs[0] for item in response.items]
+        self.assertEqual([output.buffer_id for output in outputs], [0, 7, 1])
+        self.assertEqual([(output.image_height, output.image_width) for output in outputs], [(2, 3), (4, 5), (2, 3)])
+        mgr.release_buffer.assert_not_called()
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA IPC packing needs a CUDA device")
+    def test_camera_batch_frame_that_does_not_fit_fails_only_its_item(self):
+        service, mgr = self._service_with_mock_mgr()
+        mgr.reserve_batch.return_value = [0, 1]
+        images = [torch.rand(2, 3, 3, device="cuda"), torch.rand(6, 3, 3, device="cuda")]
+
+        def require_fit(session_id, height, width):
+            if height == 6:
+                raise ValueError("frame dimensions 3x6 do not fit the fit-within CUDA IPC session of 3x2")
+
+        mgr.require_fit.side_effect = require_fit
+
+        response = self._render_camera_ipc_batch(service, [self._camera_ipc_item(str(i)) for i in range(2)], images)
+
+        self.assertEqual([item.success for item in response.items], [True, False])
+        self.assertEqual(
+            response.items[1].error_message,
+            "INVALID_ARGUMENT: frame dimensions 3x6 do not fit the fit-within CUDA IPC session of 3x2",
+        )
+        mgr.release_buffer.assert_called_once_with("session", 1)
+        self.assertEqual([frame[0] for frame in mgr.write_reserved_buffers.call_args.args[1]], [0])
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA IPC packing needs a CUDA device")
     def test_camera_batch_failure_reclaims_unpublished_buffers(self):
@@ -7196,9 +7890,9 @@ class TestCudaIpcTransport(unittest.TestCase):
         for stage, status in (("render", grpc.StatusCode.RESOURCE_EXHAUSTED), ("pack", grpc.StatusCode.INTERNAL)):
             with self.subTest(stage=stage):
                 service, mgr = self._service_with_mock_mgr()
-                mgr.reserve_buffers.return_value = [0]
+                mgr.reserve_batch.return_value = [0]
                 backend = mock.MagicMock()
-                backend.render_camera_request.return_value = (mock.Mock(color_image=image), None, None)
+                backend.render_camera_request.return_value = (mock.Mock(color_image=image), None, None, "")
                 if stage == "render":
                     backend.render_camera_request.side_effect = torch.OutOfMemoryError("render failed")
                 else:
@@ -7394,14 +8088,16 @@ class TestCudaIpcTransport(unittest.TestCase):
             use_cuda_ipc=True,
             ipc_session_id="sess-1",
             image_format=ImageFormat.RGB_UINT8_PLANAR,
+            actor_snapshot_present=True,
             **request_kwargs,
         )
         backend = mock.MagicMock()
-        backend.render_rgb_request.return_value = (raster, (2, 3))
+        backend.render_rgb_request.return_value = (raster, (2, 3), "owned-candidates-v1")
         with mock.patch.object(service, "get_backend", return_value=contextlib.nullcontext(backend)):
             response = service.render_rgb(request, mock.MagicMock())
         self.assertEqual(response.buffer_id, 1)
         self.assertEqual(response.format, "rgb_uint8_planar")
+        self.assertEqual(response.actor_snapshot_applied, "owned-candidates-v1")
         return mgr
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA IPC render path needs a CUDA device")
@@ -7451,7 +8147,7 @@ class TestCudaIpcTransport(unittest.TestCase):
             resolution_w=8,
         )
         backend = mock.MagicMock()
-        backend.render_rgb_request.return_value = (raster, (2, 3))
+        backend.render_rgb_request.return_value = (raster, (2, 3), "")
         context = mock.MagicMock()
         context.abort.side_effect = RuntimeError("aborted")
         with mock.patch.object(service, "get_backend", return_value=contextlib.nullcontext(backend)):
@@ -7474,7 +8170,7 @@ class TestCudaIpcTransport(unittest.TestCase):
             image_format=ImageFormat.RGB_UINT8_PLANAR,
         )
         backend = mock.MagicMock()
-        backend.render_rgb_request.return_value = (raster, (2, 3))
+        backend.render_rgb_request.return_value = (raster, (2, 3), "")
         context = mock.MagicMock()
         context.abort.side_effect = RuntimeError("aborted")
         with mock.patch.object(service, "get_backend", return_value=contextlib.nullcontext(backend)):
@@ -7495,19 +8191,49 @@ class TestCudaIpcTransport(unittest.TestCase):
             use_cuda_ipc=True,
             ipc_session_id="sess-1",
             image_format=ImageFormat.RGB_UINT8_PLANAR,
+            actor_snapshot_present=True,
         )
         backend = mock.MagicMock()
-        backend.render_camera_request.return_value = (CameraFrame(color_image=raster), None, None)
+        backend.render_camera_request.return_value = (
+            CameraFrame(color_image=raster),
+            None,
+            None,
+            "owned-candidates-v1",
+        )
         with mock.patch.object(service, "get_backend", return_value=contextlib.nullcontext(backend)):
             response = service.render_camera(request, mock.MagicMock())
 
         self.assertEqual(len(response.camera_render_outputs), 1)
+        self.assertEqual(response.actor_snapshot_applied, "owned-candidates-v1")
         output = response.camera_render_outputs[0]
         self.assertEqual(output.buffer_id, 4)
         self.assertEqual(output.format, "rgb_uint8_planar")
         self.assertEqual(output.render_product, CameraRenderProduct.CAMERA_RENDER_PRODUCT_COLOR)
         self.assertFalse(output.image_bytes)
         mgr.write_render_hwc_f32.assert_called_once()
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA IPC render path needs a CUDA device")
+    def test_render_camera_ipc_reports_a_frame_that_differs_from_the_request(self):
+        # A camera reply carries the frame size, so the frame only has to fit its session
+        # (the native write checks that); it need not equal the requested resolution.
+        service, mgr = self._service_with_mock_mgr()
+        mgr.write_render_hwc_f32.return_value = 0
+        raster = torch.zeros(2, 3, 3, dtype=torch.float32, device="cuda")
+        request = CameraRenderRequest(
+            use_cuda_ipc=True,
+            ipc_session_id="sess-1",
+            image_format=ImageFormat.RGB_UINT8_PLANAR,
+            resolution_h=1,
+            resolution_w=3,
+        )
+        backend = mock.MagicMock()
+        backend.render_camera_request.return_value = (CameraFrame(color_image=raster), None, None, "")
+        with mock.patch.object(service, "get_backend", return_value=contextlib.nullcontext(backend)):
+            response = service.render_camera(request, mock.MagicMock())
+
+        output = response.camera_render_outputs[0]
+        self.assertEqual((output.image_height, output.image_width), (2, 3))
+        mgr.write_render_hwc_f32.assert_called_once_with("sess-1", None, raster.data_ptr(), 2, 3)
 
     def test_render_camera_ipc_requires_single_color_product(self):
         # The IPC path always delivers exactly one RGB_UINT8_PLANAR COLOR output written by the
@@ -7578,39 +8304,33 @@ class TestCudaIpcTransport(unittest.TestCase):
             request.released_buffer_id = released_buffer_id
         return BatchRGBRenderRequestItem(camera_name=camera_name, request=request)
 
-    def test_batch_render_rgb_ipc_requires_a_single_shared_session(self):
-        # Every use_cuda_ipc item's buffer comes from one session's pool, reserved in one
-        # call; there is no single pool to check "does this batch fit" against otherwise.
-        service, _mgr = self._service_with_mock_mgr()
-        request = BatchRGBRenderRequest(
-            items=[
-                self._ipc_batch_item("cam_0"),
-                BatchRGBRenderRequestItem(
-                    camera_name="cam_1",
-                    request=RGBRenderRequest(
-                        scene_id="scene",
-                        use_cuda_ipc=True,
-                        ipc_session_id="sess-2",
-                        image_format=ImageFormat.RGB_UINT8_PLANAR,
-                    ),
-                ),
-            ]
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA IPC render path needs a CUDA device")
+    def test_batch_render_rgb_ipc_reserves_from_each_items_session(self):
+        service, mgr = self._service_with_mock_mgr()
+        mgr.reserve_batch.return_value = [3, 5]
+        other = self._ipc_batch_item("cam_1", released_buffer_id=2)
+        other.request.ipc_session_id = "sess-2"
+        request = BatchRGBRenderRequest(items=[self._ipc_batch_item("cam_0"), other])
+        raster = torch.zeros(2, 3, 3, dtype=torch.float32, device="cuda")
+        with (
+            mock.patch.object(service, "get_backend", return_value=contextlib.nullcontext(mock.MagicMock())),
+            mock.patch.object(service, "_render_single_camera_raster_for_batch", return_value=(raster, "")),
+        ):
+            result = service.batch_render_rgb(request, mock.MagicMock())
+
+        mgr.reserve_batch.assert_called_once_with([("sess-1", None), ("sess-2", 2)])
+        self.assertEqual(
+            [call.args[:2] for call in mgr.write_reserved_buffer.call_args_list], [("sess-1", 3), ("sess-2", 5)]
         )
-        context = mock.MagicMock()
-        context.abort.side_effect = RuntimeError("aborted")
-        with self.assertRaisesRegex(RuntimeError, "aborted"):
-            service.batch_render_rgb(request, context)
-        context.abort.assert_called_once()
-        args, _kwargs = context.abort.call_args
-        self.assertEqual(args[0], grpc.StatusCode.INVALID_ARGUMENT)
-        self.assertIn("ipc_session_id", args[1])
+        self.assertEqual([item.result.buffer_id for item in result.items], [3, 5])
+        mgr.release_buffer.assert_not_called()
 
     def test_batch_render_rgb_ipc_insufficient_free_buffers_aborts_resource_exhausted(self):
         # The "reject the whole batch" design: if the batch's IPC items don't all fit in
         # the session's currently-free buffers, none of them are written -- no partial
         # fulfillment, and no item is left holding a buffer the others couldn't get.
         service, mgr = self._service_with_mock_mgr()
-        mgr.reserve_buffers.side_effect = RuntimeError(
+        mgr.reserve_batch.side_effect = RuntimeError(
             "insufficient free CUDA IPC buffers: requested 2, 1 free of 2 total in session sess-1"
         )
         request = BatchRGBRenderRequest(items=[self._ipc_batch_item("cam_0"), self._ipc_batch_item("cam_1")])
@@ -7618,14 +8338,14 @@ class TestCudaIpcTransport(unittest.TestCase):
         context.abort.side_effect = RuntimeError("aborted")
         with self.assertRaisesRegex(RuntimeError, "aborted"):
             service.batch_render_rgb(request, context)
-        mgr.reserve_buffers.assert_called_once_with("sess-1", [], 2)
+        mgr.reserve_batch.assert_called_once_with([("sess-1", None), ("sess-1", None)])
         context.abort.assert_called_once()
         args, _kwargs = context.abort.call_args
         self.assertEqual(args[0], grpc.StatusCode.RESOURCE_EXHAUSTED)
 
     def test_batch_render_rgb_ipc_reservation_applies_released_buffer_ids(self):
         service, mgr = self._service_with_mock_mgr()
-        mgr.reserve_buffers.return_value = [0]
+        mgr.reserve_batch.return_value = [0]
         request = BatchRGBRenderRequest(items=[self._ipc_batch_item("cam_0", released_buffer_id=4)])
         context = mock.MagicMock()
         context.abort.side_effect = RuntimeError("aborted")
@@ -7634,24 +8354,29 @@ class TestCudaIpcTransport(unittest.TestCase):
         with mock.patch.object(service, "get_backend", side_effect=RuntimeError("stop before render")):
             with self.assertRaises(RuntimeError):
                 service.batch_render_rgb(request, context)
-        mgr.reserve_buffers.assert_called_once_with("sess-1", [4], 1)
+        mgr.reserve_batch.assert_called_once_with([("sess-1", 4)])
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA IPC render path needs a CUDA device")
     def test_batch_render_rgb_ipc_writes_into_reserved_buffers(self):
         service, mgr = self._service_with_mock_mgr()
-        mgr.reserve_buffers.return_value = [3, 5]
+        mgr.reserve_batch.return_value = [3, 5]
         request = BatchRGBRenderRequest(items=[self._ipc_batch_item("cam_0"), self._ipc_batch_item("cam_1")])
         raster = torch.zeros(2, 3, 3, dtype=torch.float32, device="cuda")
         backend = mock.MagicMock()
         with (
             mock.patch.object(service, "get_backend", return_value=contextlib.nullcontext(backend)),
-            mock.patch.object(service, "_render_single_camera_raster_for_batch", return_value=raster),
+            mock.patch.object(
+                service,
+                "_render_single_camera_raster_for_batch",
+                side_effect=[(raster, "owned-candidates-v1"), (raster, "")],
+            ),
         ):
             result = service.batch_render_rgb(request, mock.MagicMock())
 
-        mgr.reserve_buffers.assert_called_once_with("sess-1", [], 2)
+        mgr.reserve_batch.assert_called_once_with([("sess-1", None), ("sess-1", None)])
         self.assertEqual([call.args[1] for call in mgr.write_reserved_buffer.call_args_list], [3, 5])
         self.assertTrue(all(item.success for item in result.items))
+        self.assertEqual([item.result.actor_snapshot_applied for item in result.items], ["owned-candidates-v1", ""])
         self.assertEqual([item.result.buffer_id for item in result.items], [3, 5])
         self.assertEqual([item.result.format for item in result.items], ["rgb_uint8_planar", "rgb_uint8_planar"])
 
@@ -7659,7 +8384,7 @@ class TestCudaIpcTransport(unittest.TestCase):
         # A reserved buffer whose render then fails has no successful result to carry its
         # id back to the client, so it must be freed here or it would sit in_use forever.
         service, mgr = self._service_with_mock_mgr()
-        mgr.reserve_buffers.return_value = [3]
+        mgr.reserve_batch.return_value = [3]
         request = BatchRGBRenderRequest(items=[self._ipc_batch_item("cam_0")])
         backend = mock.MagicMock()
         with (
@@ -7675,7 +8400,7 @@ class TestCudaIpcTransport(unittest.TestCase):
 
     def test_batch_render_rgb_ipc_cleanup_failure_preserves_item_error(self):
         service, mgr = self._service_with_mock_mgr()
-        mgr.reserve_buffers.return_value = [3]
+        mgr.reserve_batch.return_value = [3]
         mgr.release_buffer.side_effect = RuntimeError("release failed")
         request = BatchRGBRenderRequest(items=[self._ipc_batch_item("cam_0")])
         with (
@@ -7693,7 +8418,7 @@ class TestCudaIpcTransport(unittest.TestCase):
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA IPC render path needs a CUDA device")
     def test_batch_render_rgb_allows_mixing_ipc_and_encoded_items(self):
         service, mgr = self._service_with_mock_mgr()
-        mgr.reserve_buffers.return_value = [2]
+        mgr.reserve_batch.return_value = [2]
         request = BatchRGBRenderRequest(
             items=[
                 self._ipc_batch_item("cam_ipc"),
@@ -7710,15 +8435,17 @@ class TestCudaIpcTransport(unittest.TestCase):
         encoder.encode.side_effect = lambda images, quality: [b"jpeg" for _ in images]
         with (
             mock.patch.object(service, "get_backend", return_value=contextlib.nullcontext(backend)),
-            mock.patch.object(service, "_render_single_camera_raster_for_batch", return_value=raster),
+            mock.patch.object(service, "_render_single_camera_raster_for_batch", return_value=(raster, "")),
             mock.patch.object(
-                service, "_render_single_camera_image_for_batch", return_value=torch.zeros((2, 2, 3), dtype=torch.uint8)
+                service,
+                "_render_single_camera_image_for_batch",
+                return_value=(torch.zeros((2, 2, 3), dtype=torch.uint8), ""),
             ),
             mock.patch.object(service, "_get_nvjpeg_batch_encoder", return_value=encoder),
         ):
             result = service.batch_render_rgb(request, mock.MagicMock())
 
-        mgr.reserve_buffers.assert_called_once_with("sess-1", [], 1)
+        mgr.reserve_batch.assert_called_once_with([("sess-1", None)])
         self.assertTrue(all(item.success for item in result.items))
         self.assertEqual(result.items[0].result.buffer_id, 2)
         self.assertEqual(result.items[1].result.image_bytes, b"jpeg")
@@ -7730,7 +8457,7 @@ class TestCudaIpcTransport(unittest.TestCase):
         # earlier item's already-*successful* buffer, which the per-item handler never touches,
         # must be released here too, or it leaks as in_use until the session is closed.
         service, mgr = self._service_with_mock_mgr()
-        mgr.reserve_buffers.return_value = [3, 5, 7]
+        mgr.reserve_batch.return_value = [3, 5, 7]
         request = BatchRGBRenderRequest(
             items=[self._ipc_batch_item("cam_ok"), self._ipc_batch_item("cam_oom"), self._ipc_batch_item("cam_never")]
         )
@@ -7739,7 +8466,7 @@ class TestCudaIpcTransport(unittest.TestCase):
         def _raster_side_effect(_backend, item, *_args, **_kwargs):
             if item.camera_name == "cam_oom":
                 raise torch.cuda.OutOfMemoryError("simulated OOM")
-            return raster
+            return raster, ""
 
         backend = mock.MagicMock()
         context = mock.MagicMock()
@@ -7764,7 +8491,7 @@ class TestCudaIpcTransport(unittest.TestCase):
         # strands every reserved buffer just as surely as a mid-item OOM would, since the
         # per-item handler never runs at all.
         service, mgr = self._service_with_mock_mgr()
-        mgr.reserve_buffers.return_value = [1, 2]
+        mgr.reserve_batch.return_value = [1, 2]
         request = BatchRGBRenderRequest(items=[self._ipc_batch_item("cam_0"), self._ipc_batch_item("cam_1")])
         context = mock.MagicMock()
         with mock.patch.object(service, "get_backend", side_effect=RuntimeError("scene cache full")):
@@ -7778,7 +8505,7 @@ class TestCudaIpcTransport(unittest.TestCase):
 
     def test_batch_render_rgb_ipc_cleanup_failure_preserves_batch_error(self):
         service, mgr = self._service_with_mock_mgr()
-        mgr.reserve_buffers.return_value = [1, 2]
+        mgr.reserve_batch.return_value = [1, 2]
         mgr.release_buffer.side_effect = RuntimeError("release failed")
         request = BatchRGBRenderRequest(items=[self._ipc_batch_item("cam_0"), self._ipc_batch_item("cam_1")])
         context = mock.MagicMock()
@@ -7899,15 +8626,17 @@ class TestRdmaTransport(unittest.TestCase):
             rdma_session_id="sess-1",
             rdma_buffer_id=5,
             image_format=ImageFormat.RGB_UINT8_PLANAR,
+            actor_snapshot_present=True,
             resolution_h=8,
             resolution_w=8,
         )
         backend = mock.MagicMock()
-        backend.render_rgb_request.return_value = (raster, (2, 3))
+        backend.render_rgb_request.return_value = (raster, (2, 3), "owned-candidates-v1")
         with mock.patch.object(service, "get_backend", return_value=contextlib.nullcontext(backend)):
             response = service.render_rgb(request, mock.MagicMock())
 
         self.assertEqual(response.bytes_written, 18)
+        self.assertEqual(response.actor_snapshot_applied, "owned-candidates-v1")
         self.assertEqual(response.buffer_id, 5)
         self.assertEqual(response.format, "rgb_uint8_planar")
         self.assertFalse(response.image_bytes)
@@ -7924,13 +8653,20 @@ class TestRdmaTransport(unittest.TestCase):
             rdma_session_id="sess-1",
             rdma_buffer_id=5,
             image_format=ImageFormat.RGB_UINT8_PLANAR,
+            actor_snapshot_present=True,
         )
         backend = mock.MagicMock()
-        backend.render_camera_request.return_value = (CameraFrame(color_image=raster), None, None)
+        backend.render_camera_request.return_value = (
+            CameraFrame(color_image=raster),
+            None,
+            None,
+            "owned-candidates-v1",
+        )
         with mock.patch.object(service, "get_backend", return_value=contextlib.nullcontext(backend)):
             response = service.render_camera(request, mock.MagicMock())
 
         self.assertEqual(len(response.camera_render_outputs), 1)
+        self.assertEqual(response.actor_snapshot_applied, "owned-candidates-v1")
         output = response.camera_render_outputs[0]
         self.assertEqual(output.bytes_written, 18)
         self.assertEqual(output.buffer_id, 5)
@@ -7944,7 +8680,11 @@ class TestRdmaTransport(unittest.TestCase):
         service, mgr = self._service_with_mock_mgr()
         mgr.cuda_device = 1
         backend = mock.MagicMock()
-        backend.render_rgb_request.return_value = (torch.zeros(2, 3, 3, dtype=torch.float32, device="cuda:0"), (2, 3))
+        backend.render_rgb_request.return_value = (
+            torch.zeros(2, 3, 3, dtype=torch.float32, device="cuda:0"),
+            (2, 3),
+            "",
+        )
         request = RGBRenderRequest(use_rdma=True, rdma_session_id="sess-1", image_format=ImageFormat.RGB_UINT8_PLANAR)
         with mock.patch.object(service, "get_backend", return_value=contextlib.nullcontext(backend)):
             args = self._abort_args(lambda context: service.render_rgb(request, context))
@@ -8225,6 +8965,34 @@ class TestApplyBoundingBoxOverlayGate(unittest.TestCase):
         )
         self.assertIs(out, image)
 
+    def test_overlay_projects_with_the_render_camera_parameters(self):
+        service = _make_service_no_server()
+        image = torch.zeros((4, 4, 3), dtype=torch.uint8)
+        request = CameraRenderRequest(
+            render_products=[CameraRenderProduct.CAMERA_RENDER_PRODUCT_COLOR],
+            overlay_bounding_boxes=OverlayBoundingBoxSource.OVERLAY_BOUNDING_BOX_SOURCE_MODEL,
+            resolution_w=1920,
+            resolution_h=1080,
+            resolution_fit=RESOLUTION_FIT_CROP_END,
+        )
+        backend = mock.MagicMock()
+        camera = backend.camera_bank._get_camera.return_value
+        cam_params = mock.sentinel.cam_params
+        camera._camera_parameters.return_value = cam_params
+        snapshot = mock.MagicMock()
+        snapshot.num_actors.return_value = 1
+        snapshot.cuboid_dims = object()
+        overlay_image = np.zeros((4, 4, 3), dtype=np.uint8)
+
+        with mock.patch("nurec.grpc.serve.overlay_bounding_boxes", return_value=overlay_image) as overlay:
+            out = service._apply_bounding_box_overlay_if_requested(
+                image, request, backend, model_actors_snapshot=snapshot
+            )
+
+        camera._camera_parameters.assert_called_once_with(request)
+        self.assertIs(overlay.call_args.args[1], cam_params)
+        self.assertEqual(tuple(out.shape), (4, 4, 3))
+
     def test_unknown_overlay_source_raises(self):
         service = _make_service_no_server()
         image = torch.zeros((4, 4, 3), dtype=torch.uint8)
@@ -8294,6 +9062,9 @@ class TestBackendRenderCameraRequestModelOverlay(unittest.TestCase):
         renderable_model = mock.MagicMock()
         renderable_model.supports_edit_actors.return_value = True
         renderable_model.get_actor_tracks.return_value = actor_tracks
+        renderable_model.actor_track_ids.return_value = set(actor_tracks.known_track_ids()) | {
+            "different-controlled-track"
+        }
         renderable_model.render_camera_frame_from_ray_bundle.return_value = CameraFrame(
             color_image=torch.zeros(4, 4, 3, dtype=torch.uint8)
         )
@@ -8314,6 +9085,164 @@ class TestBackendRenderCameraRequestModelOverlay(unittest.TestCase):
             source_artifact=mock.MagicMock(),
             backend_cache_key=_test_backend_cache_key(),
         )
+
+    def test_zero_model_tracks_rejects_legacy_overlay_requests(self):
+        from nurec.render.actors import ActorTracks
+
+        for mode in ("omitted", "false_empty", "legacy_nonempty", "explicit_nonempty"):
+            with self.subTest(mode=mode):
+                backend = self._make_backend_with_actor_tracks(ActorTracks())
+                request = CameraRenderRequest(
+                    overlay_bounding_boxes=OverlayBoundingBoxSource.OVERLAY_BOUNDING_BOX_SOURCE_MODEL,
+                    frame_start_us=0,
+                    frame_end_us=100_000,
+                )
+                if mode == "false_empty":
+                    request.actor_snapshot_present = False
+                if mode in ("legacy_nonempty", "explicit_nonempty"):
+                    actor = request.dynamic_objects.add(track_id="different-controlled-track")
+                    actor.pose_pair.start_pose.quat.w = actor.pose_pair.end_pose.quat.w = 1.0
+                if mode == "explicit_nonempty":
+                    request.actor_snapshot_present = True
+                with self.assertRaisesRegex(ValueError, "resolved actor tracks contain no tracks"):
+                    backend.render_camera_request(request, enable_editing_actors=True)
+
+    def test_zero_model_tracks_accepts_explicit_empty_and_scoped_empty_overlays(self):
+        from nurec.render.actors import ActorTracks
+
+        for scoped in (False, True):
+            with self.subTest(scoped=scoped):
+                backend = self._make_backend_with_actor_tracks(ActorTracks())
+                request = CameraRenderRequest(
+                    overlay_bounding_boxes=OverlayBoundingBoxSource.OVERLAY_BOUNDING_BOX_SOURCE_MODEL,
+                    frame_start_us=0,
+                    frame_end_us=100_000,
+                    actor_snapshot_present=True,
+                )
+                if scoped:
+                    request.actor_snapshot_scope.SetInParent()
+                _, _, overlay, receipt = backend.render_camera_request(request, enable_editing_actors=True)
+                self.assertIsNotNone(overlay)
+                assert overlay is not None
+                self.assertEqual(overlay.actor_ids, [])
+                self.assertEqual(overlay.actor_poses.shape, (0, 2, 7))
+                self.assertIsNotNone(overlay.cuboid_dims)
+                self.assertEqual(receipt, "owned-candidates-v1")
+
+    def test_rgb_and_camera_follow_snapshot_and_overlay_for_each_frame(self):
+        actor_tracks = _make_actor_tracks_with_one_track("actor-42", (4.0, 2.0, 1.8))
+        for request_type in (RGBRenderRequest, CameraRenderRequest):
+            with self.subTest(request=request_type.__name__):
+                backend = self._make_backend_with_actor_tracks(actor_tracks)
+                requests = [request_type(frame_start_us=0, frame_end_us=100_000) for _ in range(4)]
+                if request_type is CameraRenderRequest:
+                    for request in requests:
+                        request.overlay_bounding_boxes = OverlayBoundingBoxSource.OVERLAY_BOUNDING_BOX_SOURCE_MODEL
+                requests[1].actor_snapshot_present = True
+                actor = requests[2].dynamic_objects.add(track_id="actor-42")
+                actor.pose_pair.start_pose.vec.x = 4
+                actor.pose_pair.start_pose.quat.w = 1
+                actor.pose_pair.end_pose.vec.x = 8
+                actor.pose_pair.end_pose.quat.w = 1
+                overlays = []
+                for request in requests:
+                    if request_type is CameraRenderRequest:
+                        _, _, overlay, _ = backend.render_camera_request(request, enable_editing_actors=True)
+                        overlays.append(overlay)
+                    else:
+                        backend.render_rgb_request(request, enable_editing_actors=True)
+                calls = backend.renderable_model.render_camera_frame_from_ray_bundle.call_args_list
+                snapshots = [call.kwargs["actors_snapshot"] for call in calls]
+                self.assertIsNone(snapshots[0])
+                self.assertEqual(snapshots[1].actor_ids, [])
+                self.assertEqual(snapshots[2].actor_ids, ["actor-42"])
+                torch.testing.assert_close(snapshots[2].actor_poses[0, :, 0], torch.tensor([4.0, 8.0]))
+                self.assertIsNone(snapshots[3])
+                if overlays:
+                    self.assertEqual(
+                        [overlay.actor_ids for overlay in overlays], [["actor-42"], [], ["actor-42"], ["actor-42"]]
+                    )
+                    torch.testing.assert_close(overlays[2].actor_poses[0, :, 0], torch.tensor([4.0, 8.0]))
+                mixed = request_type(frame_start_us=0, frame_end_us=100_000, actor_snapshot_present=True)
+                mixed.actor_snapshot_scope.track_ids.append("different-controlled-track")
+                mixed.dynamic_objects.add().CopyFrom(actor)
+                if request_type is CameraRenderRequest:
+                    backend.render_camera_request(mixed, enable_editing_actors=True)
+                else:
+                    backend.render_rgb_request(mixed, enable_editing_actors=True)
+                mixed_snapshot = backend.renderable_model.render_camera_frame_from_ray_bundle.call_args.kwargs[
+                    "actors_snapshot"
+                ]
+                self.assertEqual(mixed_snapshot.scope_actor_ids, ["different-controlled-track"])
+                self.assertEqual(mixed_snapshot.actor_ids, ["actor-42"])
+
+                requests[2].actor_snapshot_present = False
+                with self.assertRaisesRegex(ValueError, "actor_snapshot_present=false"):
+                    if request_type is CameraRenderRequest:
+                        backend.render_camera_request(requests[2], enable_editing_actors=True)
+                    else:
+                        backend.render_rgb_request(requests[2], enable_editing_actors=True)
+                with self.assertRaisesRegex(ValueError, "--enable-editing-actors"):
+                    if request_type is CameraRenderRequest:
+                        backend.render_camera_request(requests[1], enable_editing_actors=False)
+                    else:
+                        backend.render_rgb_request(requests[1], enable_editing_actors=False)
+
+    def test_scoped_overlay_keeps_unaffected_tracks_and_request_poses(self):
+        from nurec.render.actors import ActorTracks
+
+        first = _make_actor_tracks_with_one_track("controlled", (4.0, 2.0, 1.8))
+        second = _make_actor_tracks_with_one_track("unmanaged", (2.0, 1.0, 1.0))
+        tracks = ActorTracks(
+            _cuboid_tracks_list=first._cuboid_tracks_list + second._cuboid_tracks_list,
+            _interpolator_list=first._interpolator_list + second._interpolator_list,
+        )
+        backend = self._make_backend_with_actor_tracks(tracks)
+        request = CameraRenderRequest(
+            overlay_bounding_boxes=OverlayBoundingBoxSource.OVERLAY_BOUNDING_BOX_SOURCE_MODEL,
+            frame_start_us=0,
+            frame_end_us=100_000,
+            actor_snapshot_present=True,
+        )
+        request.actor_snapshot_scope.track_ids.append("controlled")
+        _, _, hidden, _ = backend.render_camera_request(request, enable_editing_actors=True)
+        self.assertEqual(hidden.actor_ids, ["unmanaged"])
+        actor = request.dynamic_objects.add(track_id="controlled")
+        actor.pose_pair.start_pose.vec.x = 7.0
+        actor.pose_pair.end_pose.vec.x = 9.0
+        actor.pose_pair.start_pose.quat.w = actor.pose_pair.end_pose.quat.w = 1.0
+        _, _, visible, _ = backend.render_camera_request(request, enable_editing_actors=True)
+        self.assertEqual(visible.actor_ids, ["controlled", "unmanaged"])
+        torch.testing.assert_close(visible.actor_poses[0, :, 0], torch.tensor([7.0, 9.0]))
+        torch.testing.assert_close(visible.actor_poses[1, :, 0], torch.zeros(2))
+        # An unscoped pose overrides the default, but cannot produce a duplicate
+        # default box for the same actor. The omitted scoped actor remains hidden.
+        request.ClearField("dynamic_objects")
+        actor = request.dynamic_objects.add(track_id="unmanaged")
+        actor.pose_pair.start_pose.vec.x = 12.0
+        actor.pose_pair.end_pose.vec.x = 14.0
+        actor.pose_pair.start_pose.quat.w = actor.pose_pair.end_pose.quat.w = 1.0
+        _, _, outside_scope, _ = backend.render_camera_request(request, enable_editing_actors=True)
+        self.assertEqual(outside_scope.actor_ids, ["unmanaged"])
+        torch.testing.assert_close(outside_scope.actor_poses[0, :, 0], torch.tensor([12.0, 14.0]))
+        request.ClearField("dynamic_objects")
+        request.actor_snapshot_scope.ClearField("track_ids")
+        _, _, empty_scope, _ = backend.render_camera_request(request, enable_editing_actors=True)
+        self.assertEqual(empty_scope.actor_ids, ["controlled", "unmanaged"])
+        backend.renderable_model.get_actor_tracks.assert_called_with()
+        actor = request.dynamic_objects.add(track_id="controlled")
+        actor.pose_pair.start_pose.vec.x = 3.0
+        actor.pose_pair.end_pose.vec.x = 5.0
+        actor.pose_pair.start_pose.quat.w = actor.pose_pair.end_pose.quat.w = 1.0
+        _, _, empty_scope_pose, _ = backend.render_camera_request(request, enable_editing_actors=True)
+        self.assertEqual(empty_scope_pose.actor_ids, ["controlled", "unmanaged"])
+        torch.testing.assert_close(empty_scope_pose.actor_poses[0, :, 0], torch.tensor([3.0, 5.0]))
+        torch.testing.assert_close(empty_scope_pose.actor_poses[1, :, 0], torch.zeros(2))
+
+        request.ClearField("actor_snapshot_present")
+        request.ClearField("actor_snapshot_scope")
+        _, _, legacy_overlay, _ = backend.render_camera_request(request, enable_editing_actors=True)
+        self.assertEqual(legacy_overlay.actor_ids, ["controlled"])
 
     def test_dynamic_objects_pose_used_for_overlay_not_model_track_pose(self):
         """When dynamic_objects are present, the MODEL overlay snapshot must use the request
@@ -8343,7 +9272,7 @@ class TestBackendRenderCameraRequestModelOverlay(unittest.TestCase):
             frame_end_us=100_000,
         )
 
-        _, _, snapshot = backend.render_camera_request(request, enable_editing_actors=True)
+        _, _, snapshot, _ = backend.render_camera_request(request, enable_editing_actors=True)
 
         self.assertIsNotNone(snapshot)
         self.assertEqual(snapshot.actor_ids, [track_id])
@@ -8401,7 +9330,7 @@ class TestBackendRenderCameraRequestModelOverlay(unittest.TestCase):
             frame_end_us=100_000,
         )
 
-        _, _, snapshot = backend.render_camera_request(request, enable_editing_actors=False)
+        _, _, snapshot, _ = backend.render_camera_request(request, enable_editing_actors=False)
 
         self.assertIsNotNone(snapshot)
         self.assertEqual(snapshot.actor_ids, [track_id])
@@ -8584,6 +9513,39 @@ class TestBackendFromArtifact(unittest.TestCase):
         self.assertIn("model.renderer.name=3dgut-gsplat", overrides)
         self.assertIn("model.renderer.outputs.camera.enable_extended_features=True", overrides)
         self.assertIn("model.renderer.outputs.camera.enable_distance=True", overrides)
+
+    def test_camera_tiling_mode_overrides_saved_mode_in_both_loaders(self):
+        artifact = mock.MagicMock()
+        artifact.semantic_class_names = None
+        artifact.parsed_config = {"model": {"renderer": {"name": "3dgut-gsplat", "camera_tiling_mode": "macro-8"}}}
+        artifact.is_compact = False
+        for loader in (Backend, PreparedBackend):
+            for renderer, mode in (
+                (Backend.RendererType.GSPLAT, "plain"),
+                (Backend.RendererType.GSPLAT, "macro-auto"),
+                (Backend.RendererType.GSPLAT, "macro-8"),
+                (Backend.RendererType.DEFAULT, "plain"),
+            ):
+                with self.subTest(loader=loader, renderer=renderer, mode=mode):
+                    expected = mode if renderer == Backend.RendererType.GSPLAT else "macro-8"
+
+                    def check_config(config, loaded_artifact, original_config, device):
+                        self.assertEqual(config.model.renderer.camera_tiling_mode, expected)
+                        self.assertEqual(original_config.model.renderer.camera_tiling_mode, "macro-8")
+                        raise RuntimeError("Reached model loading")
+
+                    with (
+                        mock.patch.dict(os.environ),
+                        mock.patch.object(RenderableModel, "_load_model_and_upgrade", side_effect=check_config),
+                        self.assertRaisesRegex(RuntimeError, "Reached model loading"),
+                    ):
+                        loader.from_artifact(
+                            artifact,
+                            renderer,
+                            1,
+                            backend_cache_key=_test_backend_cache_key(),
+                            camera_tiling_mode=mode,
+                        )
 
     def test_prepared_backend_stays_on_cpu_until_activation(self):
         artifact = mock.MagicMock()

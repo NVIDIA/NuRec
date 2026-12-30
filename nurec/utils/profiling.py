@@ -12,6 +12,7 @@ import os
 import queue
 import re
 import signal
+import statistics
 import sys
 import threading
 import time
@@ -31,6 +32,7 @@ import torch
 from omegaconf import DictConfig
 
 from nurec.config.scopedtimer import ProfilerBackend, ScopedTimerConfig, VerbosityLevel, VerbosityLiteral
+from nurec.config.trainer import TrainerConfig
 from nurec.utils.trainer import adjust_step_for_world_size
 
 
@@ -351,6 +353,8 @@ def _convert_color_for_backend(color: Optional[ProfileColor], backend: ProfilerB
 def create_profiler(config: DictConfig) -> "PyTorchProfiler":
     """Construct a Pytorch Lightning profiling object, which wraps Pytorch's profiler.
 
+    The saved trainer configuration supplies the mean views per step for the profiler schedule.
+
     This setup will produce three output:
 
     1. A file containing a table with the most time consuming cuda calls: fit-profiling_summary.txt
@@ -359,6 +363,7 @@ def create_profiler(config: DictConfig) -> "PyTorchProfiler":
         NOTE: to use this you must `pip install torch_tb_profiler` - recommended to do so in a new conda env.
         tensorboard --logdir=<out_dir>
     """
+    trainer_config = TrainerConfig.model_validate(config.trainer)
     params = config.profiling.params
     log.info("[Profiling] Enabled with configuration: %s", params)
 
@@ -378,8 +383,8 @@ def create_profiler(config: DictConfig) -> "PyTorchProfiler":
     else:
         log.info("[Profiling] Not emitting NVTX information")
 
-    params.start_step = adjust_step_for_world_size(config.trainer, params.start_step)
-    params.num_steps = adjust_step_for_world_size(config.trainer, params.num_steps)
+    params.start_step = adjust_step_for_world_size(trainer_config, params.start_step)
+    params.num_steps = adjust_step_for_world_size(trainer_config, params.num_steps)
 
     log.info(f"[Profiling] start_step={params.start_step} num_steps={params.num_steps}")
 
@@ -439,6 +444,21 @@ C = TypeVar("C", bound=Callable)
 class TimingTag(IntEnum):
     DEFAULT = auto()
     DATALOADER = auto()
+
+
+def _timing_statistics(durations_ms: list[float]) -> str:
+    """Summarizes the durations of a timer: the mean excluding the first (warm-up) duration as before, and the count,
+    median, p90 and max of all durations"""
+    if len(durations_ms) == 1:
+        return f"{durations_ms[0]} (ms)"
+    mean = sum(durations_ms[1:]) / len(durations_ms[1:])
+    ordered = sorted(durations_ms)
+    median = statistics.median(ordered)
+    p90 = ordered[min(len(ordered) - 1, int(0.9 * len(ordered)))]
+    return (
+        f"{mean} (ms) [n={len(durations_ms)} median={median:.2f} p90={p90:.2f} max={ordered[-1]:.2f}"
+        f" total={sum(durations_ms):.2f}]"
+    )
 
 
 class BackgroundLogger:
@@ -1027,10 +1047,7 @@ class ScopedTimer:
         print_func = ScopedTimer.get_global_print_func()
         print_func("--- Timings Summary: ---")
         for key, value in results.items():
-            if len(value) > 1:
-                print_func(f" - {key} {sum(value[1:]) / len(value[1:])} (ms)")
-            else:  # len(value)<=1 (actually ==1)
-                print_func(f" - {key} {value[0]} (ms)")
+            print_func(f" - {key} {_timing_statistics(value)}")
 
     @staticmethod
     def _local_summary(pid: int, depth: int, action: str, duration: float) -> None:

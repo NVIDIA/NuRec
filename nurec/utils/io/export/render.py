@@ -56,6 +56,14 @@ from nurec.render import (
 from nurec.utils.cli import SettingsCollector
 from nurec.utils.cudaeventtimer import CudaEventTimer
 from nurec.utils.geometry import pose_offsets_to_se3, se3_matrix_to_tquat
+from nurec.utils.io.export.render_batch_types import (
+    BatchAxis,
+    BatchRunOptions,
+    BatchSelection,
+    FrameRequestOptions,
+    ImageExportOptions,
+)
+from nurec.utils.io.export.render_camera_batch import render_camera_batch_frames
 from nurec.utils.io.export.render_frame_pipeline import FramePipelineRecorder
 from nurec.utils.io.export.render_helpers import (
     CameraOutputSubdir,
@@ -846,6 +854,27 @@ def validate_camera_output(
     required=False,
 )
 @click.option(
+    "--camera-batch-size",
+    type=click.IntRange(min=1),
+    default=1,
+    show_default=True,
+    help="Render up to N selected cameras together for each frame index. "
+    "Requires a Gaussian model using GSplat. "
+    "Omit both batch-size options for individual camera rendering; explicit N=1 uses the batching path. "
+    "Cameras with incompatible rasterization settings "
+    "use separate batches. Batch timings describe all cameras in a call.",
+)
+@click.option(
+    "--frame-batch-size",
+    type=click.IntRange(min=1),
+    default=1,
+    show_default=True,
+    help="Render up to N consecutive selected frames from each camera together. "
+    "Requires a Gaussian model using GSplat. "
+    "The final incomplete batch is rendered. Cannot be combined with --camera-batch-size greater than 1. "
+    "Explicit N=1 uses the batching path. Timings cover the entire frame batch.",
+)
+@click.option(
     "--height",  # Keeping this option as is for CLI backward-compatibility.
     type=int,
     help="Height of the rendered frames in pixels for all selected cameras."
@@ -907,9 +936,10 @@ def validate_camera_output(
 @click.option(
     "--nsight",
     is_flag=True,
-    help="Capture one continuous Nsight report per camera or LiDAR sensor, including all selected frames and iterations. "
+    help="Capture one continuous Nsight report per camera or LiDAR sensor, or one shared report for camera batching. "
+    "Reports include all selected frames and iterations. "
     "Each capture includes warm-up; the first also includes model initialization, all excluded from metrics. "
-    "Reports are exported between sensors, never between frames; captured timings include tracing overhead. "
+    "Reports are exported after each sensor or the complete batch run; captured timings include tracing overhead. "
     "Mutually exclusive with --list-tracks.",
 )
 @click.option(
@@ -965,6 +995,14 @@ def validate_camera_output(
     default="default",
     help="Renderer backend: 'default' uses the artifact's trained renderer (PyTorch forward pass), "
     "'gsplat' forces GSplatRenderer.",
+)
+@click.option(
+    "--ray-source",
+    type=click.Choice(["nre", "gsplat"], case_sensitive=False),
+    default=None,
+    help="Camera raster ray source: 'nre' supplies NRE rays; 'gsplat' generates rays inside GSplat. "
+    "Requires --renderer gsplat. Other NRE stages retain their ray inputs. "
+    "When omitted, use the renderer's use_rays setting (NRE rays by default for 3DGUT).",
 )
 @click.option(
     "--enable-editing-actors",
@@ -1156,6 +1194,8 @@ def render(
     height: Optional[int],
     image_scale: Optional[float],
     camera_ids: Optional[Tuple[str]],
+    camera_batch_size: int,
+    frame_batch_size: int,
     frame_step: int,
     frame_index: str,
     warmup_frames: int,
@@ -1170,6 +1210,7 @@ def render(
     video_fps: float,
     video_crf: int,
     renderer: str,
+    ray_source: Optional[str],
     enable_editing_actors: bool,
     demo_actor_transform: bool,
     rig_translation_offset: Tuple[float, float, float],
@@ -1203,6 +1244,16 @@ def render(
     except ValueError as error:
         raise click.BadParameter(str(error), param_hint="--frame-index") from error
 
+    if ray_source is not None and (renderer.lower() != "gsplat" or lidar):
+        raise click.UsageError("--ray-source requires --renderer gsplat and camera rendering.")
+
+    if camera_batch_size > 1 and frame_batch_size > 1:
+        raise click.UsageError("--camera-batch-size and --frame-batch-size cannot both be greater than 1.")
+    if frame_batch_size > 1 and list_tracks is not None:
+        raise click.UsageError("--frame-batch-size is not applicable to --list-tracks.")
+    if camera_batch_size > 1 and list_tracks is not None:
+        raise click.UsageError("--camera-batch-size is not applicable to --list-tracks.")
+
     if nsight and list_tracks is not None:
         raise click.UsageError(
             "--nsight and --list-tracks are mutually exclusive: --list-tracks exits without rendering."
@@ -1214,6 +1265,8 @@ def render(
         # Defaults are harmless; explicitly requested camera/image controls would be ignored.
         rgb_options = (
             "camera_ids",
+            "camera_batch_size",
+            "frame_batch_size",
             "height",
             "image_scale",
             "rolling_shutter_duration",
@@ -1425,6 +1478,8 @@ def render(
     config_overrides_list = list(hydra_overrides)
     if renderer.lower() == "gsplat":
         config_overrides_list.append("model.renderer.name=3dgut-gsplat")
+    if ray_source is not None:
+        config_overrides_list.append(f"model.renderer.use_rays={str(ray_source.lower() == 'nre').lower()}")
     # Probed before the (expensive) model load, and independently of --asset-edits-schedule:
     # an edit-baked artifact rendered without a schedule shows every controllable cluster in
     # its baked state with nothing driving it, which is not a useful render.
@@ -1780,6 +1835,86 @@ def render(
             _, metrics_sequence_id = split_unique_sensor_ids(
                 [calib_provider.get_unique_sensor_id(cid) for cid in render_camera_ids]
             )
+        # Explicit size 1 benchmarks batch preparation/kernels; omitted options select the scalar route.
+        explicit_batch_options = {
+            name
+            for name in ("camera_batch_size", "frame_batch_size")
+            if ctx.get_parameter_source(name) == click.core.ParameterSource.COMMANDLINE
+        }
+        if camera_batch_size > 1 or frame_batch_size > 1 or explicit_batch_options:
+            batch_selection = BatchSelection(
+                camera_ids=render_camera_ids,
+                axis=BatchAxis.FRAME
+                if frame_batch_size > 1 or (camera_batch_size == 1 and "frame_batch_size" in explicit_batch_options)
+                else BatchAxis.CAMERA,
+                batch_size=frame_batch_size if frame_batch_size > 1 else camera_batch_size,
+                frame_index=frame_index,
+                frame_step=frame_step,
+                height=height,
+                image_scale=image_scale,
+            )
+            frame_request_options = FrameRequestOptions(
+                replicate_training_views=replicate_training_views,
+                training_frame_mapping=training_frame_mapping,
+                rendering_clip_start_us=rendering_clip_start_us,
+                rendering_clip_end_us=rendering_clip_end_us,
+                actor_tracks=actor_tracks,
+                demo_actor_transform=demo_actor_transform,
+            )
+            batch_run_options = BatchRunOptions(
+                warmup_frames=warmup_frames,
+                iterations=iterations,
+                render_options=render_options,
+                report=metrics_collector is not None,
+                save_outputs="none" not in save_modes,
+                nsight_capture=nsight_capture,
+            )
+            image_export_options = ImageExportOptions(
+                output_dir=Path(output_dir),
+                save_modes=save_modes,
+                frame_naming=frame_naming,
+                image_format=image_format,
+                max_pending_save_tasks=max_pending_save_tasks,
+                save_workers=save_workers,
+                render_options=render_options,
+                actor_tracks_to_overlay=actor_tracks_to_overlay,
+                render_bboxes=render_bboxes,
+                bbox_color=bbox_color,
+                label_labeler=label_labeler,
+                class_color_lut=class_color_lut,
+                colorization_max_distance=colorization_max_distance,
+            )
+            capture_name = f"{batch_selection.axis.name.lower()}-batches"
+            with nsight_capture.camera_batches(capture_dir=Path(output_dir) / "nsight" / capture_name):
+                render_camera_batch_frames(
+                    renderable,
+                    calib_provider,
+                    selection=batch_selection,
+                    request_options=frame_request_options,
+                    execution=batch_run_options,
+                    output=image_export_options,
+                    metrics_collector=metrics_collector,
+                    metrics_sequence_id=metrics_sequence_id or "",
+                )
+            if export_video:
+                for subdir, enabled in (
+                    (CameraOutputSubdir.COLOR, render_options.color_image),
+                    (CameraOutputSubdir.DISTANCE_COLORIZED, render_options.distance_image),
+                    (CameraOutputSubdir.SEMANTICS_COLORIZED, render_options.semantic_image),
+                ):
+                    if enabled:
+                        export_videos_and_json(
+                            output_dir,
+                            render_camera_ids,
+                            fps=video_fps,
+                            crf=video_crf,
+                            image_extension=image_format.lower(),
+                            frames_subdir=subdir,
+                        )
+            if metrics_collector is not None:
+                metrics_collector.write_metrics_to_yaml(output_dir)
+            return
+
         cuda_timer = CudaEventTimer("nurec.render.forward")
         pipeline = FramePipelineRecorder(
             enabled=report,
@@ -2031,7 +2166,7 @@ def render(
                             overlay_actors_snapshot: Optional[ActorsSnapshot] = None
                             # Report after the timer even when output handling continues the loop early.
                             try:
-                                with pipeline.measure(camera_id, frame_idx, iteration=iteration) as pipeline_timing:
+                                with pipeline.measure([camera_id], [frame_idx], iteration=iteration) as pipeline_timing:
                                     # Get the camera-to-world pose of the current frame.
                                     camera_to_world = calib_provider.get_camera_view_pose(camera_id, frame_idx)
 

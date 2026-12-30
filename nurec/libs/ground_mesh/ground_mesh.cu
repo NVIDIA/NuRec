@@ -120,191 +120,157 @@ __global__ void build_vertices_kernel(
     }
 }
 
-__global__ void mark_horizontal_brackets_kernel(
+// Occupancy bitmasks: row words (bit = x) laid out [y][x / 32], column words (bit = y) laid out [y / 32][x].
+// Launched with 32x32 thread blocks over 32x32 cell tiles.
+__global__ void occupancy_bits_kernel(
     const int* __restrict__ counts,
-    const float* __restrict__ z_sums,
-    const float* __restrict__ color_sums,
-    uint8_t* __restrict__ horizontal_bracket,
-    float* __restrict__ fill_z_sums,
-    float* __restrict__ fill_color_sums,
-    int* __restrict__ fill_weight_sums,
+    uint32_t* __restrict__ row_bits,
+    uint32_t* __restrict__ col_bits,
     int width,
     int height,
+    int words_x,
     int min_points_per_cell) {
-    const int row = threadIdx.x + blockIdx.x * blockDim.x;
-    if (row >= height) {
-        return;
+    __shared__ uint8_t tile[32][33];
+    const int x            = blockIdx.x * 32 + threadIdx.x;
+    const int y            = blockIdx.y * 32 + threadIdx.y;
+    const bool occupied    = x < width && y < height && counts[y * width + x] >= min_points_per_cell;
+    const uint32_t row_bit = __ballot_sync(~0u, occupied);
+    if (threadIdx.x == 0 && y < height) {
+        row_bits[y * words_x + blockIdx.x] = row_bit;
     }
+    tile[threadIdx.y][threadIdx.x] = occupied;
+    __syncthreads();
+    const uint32_t col_bit = __ballot_sync(~0u, tile[threadIdx.x][threadIdx.y] != 0);
+    const int col          = blockIdx.x * 32 + threadIdx.y;
+    if (threadIdx.x == 0 && col < width) {
+        col_bits[blockIdx.y * width + col] = col_bit;
+    }
+}
 
-    const int row_base = row * width;
-    bool left_seen     = false;
-    float left_z       = 0.0f;
-    float left_color0  = 0.0f;
-    float left_color1  = 0.0f;
-    float left_color2  = 0.0f;
-    for (int x = 0; x < width; ++x) {
-        const int cell  = row_base + x;
-        const int count = counts[cell];
-        if (count >= min_points_per_cell) {
-            const float inv_count = ONE / static_cast<float>(count);
-            left_seen             = true;
-            left_z                = z_sums[cell] * inv_count;
-            if (fill_color_sums != nullptr) {
-                left_color0 = color_sums[cell * 3 + 0] * inv_count;
-                left_color1 = color_sums[cell * 3 + 1] * inv_count;
-                left_color2 = color_sums[cell * 3 + 2] * inv_count;
-            }
-            horizontal_bracket[cell] = 0;
-        } else if (left_seen) {
-            horizontal_bracket[cell] = 1;
-            fill_z_sums[cell]        = left_z;
-            fill_weight_sums[cell]   = 1;
-            if (fill_color_sums != nullptr) {
-                fill_color_sums[cell * 3 + 0] = left_color0;
-                fill_color_sums[cell * 3 + 1] = left_color1;
-                fill_color_sums[cell * 3 + 2] = left_color2;
-            }
-        } else {
-            horizontal_bracket[cell] = 0;
+// Nearest set bit strictly before / after position p in a bit string whose words are stride apart.
+__device__ __forceinline__ int find_prev_bit(const uint32_t* bits, int stride, int p) {
+    int word      = p >> 5;
+    uint32_t mask = bits[word * stride] & ((1u << (p & 31)) - 1u);
+    while (mask == 0) {
+        if (--word < 0) {
+            return -1;
         }
+        mask = bits[word * stride];
     }
+    return (word << 5) + 31 - __clz(mask);
+}
 
-    bool right_seen    = false;
-    float right_z      = 0.0f;
-    float right_color0 = 0.0f;
-    float right_color1 = 0.0f;
-    float right_color2 = 0.0f;
-    for (int x = width - 1; x >= 0; --x) {
-        const int cell  = row_base + x;
-        const int count = counts[cell];
-        if (count >= min_points_per_cell) {
-            const float inv_count = ONE / static_cast<float>(count);
-            right_seen            = true;
-            right_z               = z_sums[cell] * inv_count;
-            if (fill_color_sums != nullptr) {
-                right_color0 = color_sums[cell * 3 + 0] * inv_count;
-                right_color1 = color_sums[cell * 3 + 1] * inv_count;
-                right_color2 = color_sums[cell * 3 + 2] * inv_count;
-            }
-        } else if (horizontal_bracket[cell] != 0 && right_seen) {
-            fill_z_sums[cell] += right_z;
-            fill_weight_sums[cell] += 1;
-            if (fill_color_sums != nullptr) {
-                fill_color_sums[cell * 3 + 0] += right_color0;
-                fill_color_sums[cell * 3 + 1] += right_color1;
-                fill_color_sums[cell * 3 + 2] += right_color2;
-            }
-        } else {
-            horizontal_bracket[cell] = 0;
+__device__ __forceinline__ int find_next_bit(const uint32_t* bits, int stride, int p, int n_words) {
+    int word      = p >> 5;
+    uint32_t mask = bits[word * stride] & ~((2u << (p & 31)) - 1u);
+    while (mask == 0) {
+        if (++word >= n_words) {
+            return -1;
+        }
+        mask = bits[word * stride];
+    }
+    return (word << 5) + __ffs(mask) - 1;
+}
+
+// Adds an occupied cell's mean to a hole's fill sums; the first bracket assigns. The _rn intrinsics
+// keep the product and the sum separately rounded, as in the serial scans this replaces.
+__device__ __forceinline__ void add_bracket(
+    const int* counts,
+    const float* z_sums,
+    const float* color_sums,
+    int source,
+    int cell,
+    bool first,
+    float* fill_z_sums,
+    float* fill_color_sums,
+    int* fill_weight_sums) {
+    const float inv_count = ONE / static_cast<float>(counts[source]);
+    const float z         = __fmul_rn(z_sums[source], inv_count);
+    fill_z_sums[cell]     = first ? z : __fadd_rn(fill_z_sums[cell], z);
+    fill_weight_sums[cell] += 1;
+    if (fill_color_sums != nullptr) {
+        for (int channel = 0; channel < 3; ++channel) {
+            const float color = __fmul_rn(color_sums[source * 3 + channel], inv_count);
+            float& sum        = fill_color_sums[cell * 3 + channel];
+            sum               = first ? color : __fadd_rn(sum, color);
         }
     }
 }
 
-__global__ void mark_vertical_brackets_kernel(
+// One thread per cell. An empty cell is fillable with enough occupied neighbors, or when occupied
+// cells bracket it on both axes; bracket fills sum the nearest occupied cell means.
+__global__ void mark_hole_fill_kernel(
     const int* __restrict__ counts,
     const float* __restrict__ z_sums,
     const float* __restrict__ color_sums,
-    const uint8_t* __restrict__ horizontal_bracket,
-    uint8_t* __restrict__ vertical_bracket,
+    const uint32_t* __restrict__ row_bits,
+    const uint32_t* __restrict__ col_bits,
     uint8_t* __restrict__ fillable,
     float* __restrict__ fill_z_sums,
     float* __restrict__ fill_color_sums,
     int* __restrict__ fill_weight_sums,
     int width,
     int height,
+    int words_x,
+    int words_y,
     int min_points_per_cell,
     int hole_fill_min_neighbors) {
-    const int col = threadIdx.x + blockIdx.x * blockDim.x;
-    if (col >= width) {
+    const int x = threadIdx.x + blockIdx.x * blockDim.x;
+    const int y = threadIdx.y + blockIdx.y * blockDim.y;
+    if (x >= width || y >= height) {
+        return;
+    }
+    const int cell = y * width + x;
+    if (counts[cell] >= min_points_per_cell) {
         return;
     }
 
-    bool up_seen    = false;
-    float up_z      = 0.0f;
-    float up_color0 = 0.0f;
-    float up_color1 = 0.0f;
-    float up_color2 = 0.0f;
-    for (int y = 0; y < height; ++y) {
-        const int cell  = y * width + col;
-        const int count = counts[cell];
-        if (count >= min_points_per_cell) {
-            const float inv_count = ONE / static_cast<float>(count);
-            up_seen               = true;
-            up_z                  = z_sums[cell] * inv_count;
-            if (fill_color_sums != nullptr) {
-                up_color0 = color_sums[cell * 3 + 0] * inv_count;
-                up_color1 = color_sums[cell * 3 + 1] * inv_count;
-                up_color2 = color_sums[cell * 3 + 2] * inv_count;
+    if (hole_fill_min_neighbors > 0) {
+        int neighbors = 0;
+        for (int dy = -1; dy <= 1; ++dy) {
+            const int ny = y + dy;
+            if (ny < 0 || ny >= height) {
+                continue;
             }
-            vertical_bracket[cell] = 0;
-            continue;
-        }
-
-        if (hole_fill_min_neighbors > 0) {
-            int neighbors = 0;
-            for (int dy = -1; dy <= 1; ++dy) {
-                const int ny = y + dy;
-                if (ny < 0 || ny >= height) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) {
                     continue;
                 }
-                for (int dx = -1; dx <= 1; ++dx) {
-                    if (dx == 0 && dy == 0) {
-                        continue;
-                    }
-                    const int nx = col + dx;
-                    if (nx < 0 || nx >= width) {
-                        continue;
-                    }
-                    neighbors += counts[ny * width + nx] >= min_points_per_cell ? 1 : 0;
+                const int nx = x + dx;
+                if (nx < 0 || nx >= width) {
+                    continue;
                 }
-            }
-            if (neighbors >= hole_fill_min_neighbors) {
-                fillable[cell] = 1;
+                neighbors += counts[ny * width + nx] >= min_points_per_cell ? 1 : 0;
             }
         }
-
-        if (horizontal_bracket[cell] != 0 && up_seen) {
-            vertical_bracket[cell] = 1;
-            fill_z_sums[cell] += up_z;
-            fill_weight_sums[cell] += 1;
-            if (fill_color_sums != nullptr) {
-                fill_color_sums[cell * 3 + 0] += up_color0;
-                fill_color_sums[cell * 3 + 1] += up_color1;
-                fill_color_sums[cell * 3 + 2] += up_color2;
-            }
-        } else {
-            vertical_bracket[cell] = 0;
-        }
-    }
-
-    bool down_seen    = false;
-    float down_z      = 0.0f;
-    float down_color0 = 0.0f;
-    float down_color1 = 0.0f;
-    float down_color2 = 0.0f;
-    for (int y = height - 1; y >= 0; --y) {
-        const int cell  = y * width + col;
-        const int count = counts[cell];
-        if (count >= min_points_per_cell) {
-            const float inv_count = ONE / static_cast<float>(count);
-            down_seen             = true;
-            down_z                = z_sums[cell] * inv_count;
-            if (fill_color_sums != nullptr) {
-                down_color0 = color_sums[cell * 3 + 0] * inv_count;
-                down_color1 = color_sums[cell * 3 + 1] * inv_count;
-                down_color2 = color_sums[cell * 3 + 2] * inv_count;
-            }
-        } else if (vertical_bracket[cell] != 0 && down_seen) {
-            fill_z_sums[cell] += down_z;
-            fill_weight_sums[cell] += 1;
-            if (fill_color_sums != nullptr) {
-                fill_color_sums[cell * 3 + 0] += down_color0;
-                fill_color_sums[cell * 3 + 1] += down_color1;
-                fill_color_sums[cell * 3 + 2] += down_color2;
-            }
+        if (neighbors >= hole_fill_min_neighbors) {
             fillable[cell] = 1;
         }
     }
+
+    const uint32_t* row = row_bits + y * words_x;
+    const uint32_t* col = col_bits + x;
+    const int left      = find_prev_bit(row, 1, x);
+    if (left < 0) {
+        return;
+    }
+    add_bracket(counts, z_sums, color_sums, y * width + left, cell, true, fill_z_sums, fill_color_sums, fill_weight_sums);
+    const int right = find_next_bit(row, 1, x, words_x);
+    if (right < 0) {
+        return;
+    }
+    add_bracket(counts, z_sums, color_sums, y * width + right, cell, false, fill_z_sums, fill_color_sums, fill_weight_sums);
+    const int up = find_prev_bit(col, width, y);
+    if (up < 0) {
+        return;
+    }
+    add_bracket(counts, z_sums, color_sums, up * width + x, cell, false, fill_z_sums, fill_color_sums, fill_weight_sums);
+    const int down = find_next_bit(col, width, y, words_y);
+    if (down < 0) {
+        return;
+    }
+    add_bracket(counts, z_sums, color_sums, down * width + x, cell, false, fill_z_sums, fill_color_sums, fill_weight_sums);
+    fillable[cell] = 1;
 }
 
 __global__ void build_filled_vertices_kernel(
@@ -490,6 +456,302 @@ __global__ void remap_triangles_kernel(
         return;
     }
     triangles[idx] = old_to_new[triangles[idx]];
+}
+
+// Flat blocks stop at 4 cells so fixed-scale road Gaussians on the kept vertices still overlap.
+inline constexpr int MAX_FLAT_BLOCK          = 4;
+inline constexpr int MAX_FAN_RING            = 4 * MAX_FLAT_BLOCK;
+inline constexpr double FLAT_BLOCK_TOLERANCE = 0.1;
+inline constexpr double BARYCENTRIC_EPSILON  = 1.0e-9;
+
+struct LatticeBlock {
+    const int* ids;
+    const float* vertices;
+    int width;
+    int ox;
+    int oy;
+    int size;
+
+    __device__ int id(int u, int v) const {
+        return ids[(oy + v) * width + ox + u];
+    }
+    __device__ double height(int u, int v) const {
+        return vertices[id(u, v) * 3 + 2];
+    }
+};
+
+// Counter-clockwise walk around the block boundary, starting at its origin corner.
+__device__ __forceinline__ void ring_position(int k, int size, int& u, int& v) {
+    const int s = k % size;
+    switch (k / size) {
+    case 0: u = s, v = 0; break;
+    case 1: u = size, v = s; break;
+    case 2: u = size - s, v = size; break;
+    default: u = 0, v = size - s; break;
+    }
+}
+
+// Height of the dense grid triangulation, which splits every quad along its (0, 0)-(1, 1) diagonal.
+__device__ double grid_surface_height(const LatticeBlock& block, double x, double y) {
+    const int qx     = min(max(static_cast<int>(floor(x)), 0), block.size - 1);
+    const int qy     = min(max(static_cast<int>(floor(y)), 0), block.size - 1);
+    const double fx  = x - qx;
+    const double fy  = y - qy;
+    const double z00 = block.height(qx, qy);
+    const double z11 = block.height(qx + 1, qy + 1);
+    return fx >= fy ? z00 + fx * (block.height(qx + 1, qy) - z00) + fy * (z11 - block.height(qx + 1, qy))
+                    : z00 + fy * (block.height(qx, qy + 1) - z00) + fx * (z11 - block.height(qx, qy + 1));
+}
+
+// Max |dense surface - center fan| over the block. Both surfaces are piecewise linear, so the max is
+// attained at a vertex of their overlay: a lattice point or a spoke crossing a dense-grid edge.
+// A null ``keep`` evaluates the fan over the four corners only.
+__device__ double fan_max_error(const LatticeBlock& block, const uint8_t* keep) {
+    const int size  = block.size;
+    const int half  = size / 2;
+    const double zc = block.height(half, half);
+    int fan_u[MAX_FAN_RING];
+    int fan_v[MAX_FAN_RING];
+    double fan_z[MAX_FAN_RING];
+    int n_fan = 0;
+    for (int k = 0; k < 4 * size; ++k) {
+        int u, v;
+        ring_position(k, size, u, v);
+        if (k % size == 0 || (keep != nullptr && keep[block.id(u, v)] != 0)) {
+            fan_u[n_fan] = u;
+            fan_v[n_fan] = v;
+            fan_z[n_fan] = block.height(u, v);
+            ++n_fan;
+        }
+    }
+
+    double max_error = 0.0;
+    auto spoke_error = [&](int i, double t) {
+        const double x = half + t * (fan_u[i] - half);
+        const double y = half + t * (fan_v[i] - half);
+        max_error      = fmax(max_error, fabs(grid_surface_height(block, x, y) - (zc + t * (fan_z[i] - zc))));
+    };
+    for (int i = 0; i < n_fan; ++i) {
+        const int dx = fan_u[i] - half;
+        const int dy = fan_v[i] - half;
+        const int dd = fan_u[i] - fan_v[i];
+        for (int k = min(0, dx) + 1; k < max(0, dx); ++k)
+            spoke_error(i, static_cast<double>(k) / dx);
+        for (int k = min(0, dy) + 1; k < max(0, dy); ++k)
+            spoke_error(i, static_cast<double>(k) / dy);
+        for (int k = min(0, dd) + 1; k < max(0, dd); ++k)
+            spoke_error(i, static_cast<double>(k) / dd);
+    }
+
+    for (int v = 0; v <= size; ++v) {
+        for (int u = 0; u <= size; ++u) {
+            const double px = u - half;
+            const double py = v - half;
+            for (int i = 0; i < n_fan; ++i) {
+                const int j     = (i + 1) % n_fan;
+                const double ax = fan_u[i] - half, ay = fan_v[i] - half;
+                const double bx = fan_u[j] - half, by = fan_v[j] - half;
+                const double det = ax * by - ay * bx;
+                const double wa  = (px * by - py * bx) / det;
+                const double wb  = (ax * py - ay * px) / det;
+                if (wa >= -BARYCENTRIC_EPSILON && wb >= -BARYCENTRIC_EPSILON && wa + wb <= 1.0 + BARYCENTRIC_EPSILON) {
+                    const double fan = zc + wa * (fan_z[i] - zc) + wb * (fan_z[j] - zc);
+                    max_error        = fmax(max_error, fabs(block.height(u, v) - fan));
+                    break;
+                }
+            }
+        }
+    }
+    return max_error;
+}
+
+__global__ void scatter_lattice_kernel(
+    const float* __restrict__ vertices,
+    int* __restrict__ lattice,
+    int* __restrict__ lattice_ids,
+    int64_t n_vertices,
+    int width,
+    float min_x,
+    float min_y,
+    float inv_cell_size) {
+    const int64_t idx = threadIdx.x + static_cast<int64_t>(blockIdx.x) * blockDim.x;
+    if (idx >= n_vertices) {
+        return;
+    }
+    const int lx                 = static_cast<int>(lrintf((vertices[idx * 3 + 0] - min_x) * inv_cell_size));
+    const int ly                 = static_cast<int>(lrintf((vertices[idx * 3 + 1] - min_y) * inv_cell_size));
+    lattice[idx * 2 + 0]         = lx;
+    lattice[idx * 2 + 1]         = ly;
+    lattice_ids[ly * width + lx] = static_cast<int>(idx);
+}
+
+// Marks fully occupied blocks whose corner fan stays within tolerance, skipping cells a coarser
+// merged block already covers.
+__global__ void mark_flat_blocks_kernel(
+    const int* __restrict__ lattice_ids,
+    const float* __restrict__ vertices,
+    const uint8_t* __restrict__ coarse_merged,
+    uint8_t* __restrict__ merged,
+    int blocks_x,
+    int n_blocks,
+    int coarse_blocks_x,
+    int width,
+    int size,
+    double tolerance) {
+    const int idx = threadIdx.x + blockIdx.x * blockDim.x;
+    if (idx >= n_blocks) {
+        return;
+    }
+    const LatticeBlock block{lattice_ids, vertices, width, (idx % blocks_x) * size, (idx / blocks_x) * size, size};
+    if (coarse_merged != nullptr &&
+        coarse_merged[(block.oy / (2 * size)) * coarse_blocks_x + block.ox / (2 * size)] != 0) {
+        return;
+    }
+    for (int v = 0; v <= size; ++v) {
+        for (int u = 0; u <= size; ++u) {
+            if (block.id(u, v) < 0) {
+                return;
+            }
+        }
+    }
+    merged[idx] = fan_max_error(block, nullptr) <= tolerance ? 1 : 0;
+}
+
+// Reconsiders fine blocks that were skipped because their coarse parent was merged, but that parent
+// subsequently split when it was verified against its final ring vertices.
+__global__ void mark_split_subblocks_kernel(
+    const int* __restrict__ lattice_ids,
+    const float* __restrict__ vertices,
+    const uint8_t* __restrict__ coarse_split,
+    uint8_t* __restrict__ merged,
+    int blocks_x,
+    int n_blocks,
+    int coarse_blocks_x,
+    int width,
+    int size,
+    double tolerance) {
+    const int idx = threadIdx.x + blockIdx.x * blockDim.x;
+    if (idx >= n_blocks) {
+        return;
+    }
+    const LatticeBlock block{lattice_ids, vertices, width, (idx % blocks_x) * size, (idx / blocks_x) * size, size};
+    if (coarse_split[(block.oy / (2 * size)) * coarse_blocks_x + block.ox / (2 * size)] == 0) {
+        return;
+    }
+    // A split coarse block was fully occupied, so each of its sub-blocks is also fully occupied.
+    merged[idx] = fan_max_error(block, nullptr) <= tolerance ? 1 : 0;
+}
+
+__global__ void mark_kept_triangles_kernel(
+    const int* __restrict__ triangles,
+    const int* __restrict__ lattice,
+    const uint8_t* __restrict__ merged4,
+    const uint8_t* __restrict__ merged2,
+    uint8_t* __restrict__ triangle_kept,
+    uint8_t* __restrict__ keep,
+    int64_t n_triangles,
+    int blocks4_x,
+    int blocks2_x) {
+    const int64_t idx = threadIdx.x + static_cast<int64_t>(blockIdx.x) * blockDim.x;
+    if (idx >= n_triangles) {
+        return;
+    }
+    const int a        = triangles[idx * 3 + 0];
+    const int b        = triangles[idx * 3 + 1];
+    const int c        = triangles[idx * 3 + 2];
+    const int qx       = min(lattice[a * 2], min(lattice[b * 2], lattice[c * 2]));
+    const int qy       = min(lattice[a * 2 + 1], min(lattice[b * 2 + 1], lattice[c * 2 + 1]));
+    const bool kept    = merged4[(qy / 4) * blocks4_x + qx / 4] == 0 && merged2[(qy / 2) * blocks2_x + qx / 2] == 0;
+    triangle_kept[idx] = kept ? 1 : 0;
+    if (kept) {
+        keep[a] = 1;
+        keep[b] = 1;
+        keep[c] = 1;
+    }
+}
+
+__global__ void mark_block_anchors_kernel(
+    const int* __restrict__ lattice_ids,
+    const uint8_t* __restrict__ merged,
+    uint8_t* __restrict__ keep,
+    int blocks_x,
+    int n_blocks,
+    int width,
+    int size) {
+    const int idx = threadIdx.x + blockIdx.x * blockDim.x;
+    if (idx >= n_blocks || merged[idx] == 0) {
+        return;
+    }
+    const LatticeBlock block{lattice_ids, nullptr, width, (idx % blocks_x) * size, (idx / blocks_x) * size, size};
+    keep[block.id(0, 0)]               = 1;
+    keep[block.id(size, 0)]            = 1;
+    keep[block.id(0, size)]            = 1;
+    keep[block.id(size, size)]         = 1;
+    keep[block.id(size / 2, size / 2)] = 1;
+}
+
+// Splits merged blocks whose fan over the currently kept ring vertices leaves tolerance.
+__global__ void verify_flat_blocks_kernel(
+    const int* __restrict__ lattice_ids,
+    const float* __restrict__ vertices,
+    const uint8_t* __restrict__ keep,
+    uint8_t* __restrict__ merged,
+    uint8_t* __restrict__ split,
+    int* __restrict__ n_split,
+    int blocks_x,
+    int n_blocks,
+    int width,
+    int size,
+    double tolerance) {
+    const int idx = threadIdx.x + blockIdx.x * blockDim.x;
+    if (idx >= n_blocks || merged[idx] == 0) {
+        return;
+    }
+    const LatticeBlock block{lattice_ids, vertices, width, (idx % blocks_x) * size, (idx / blocks_x) * size, size};
+    if (fan_max_error(block, keep) > tolerance) {
+        merged[idx] = 0;
+        if (split != nullptr) {
+            split[idx] = 1;
+        }
+        atomicAdd(n_split, 1);
+    }
+}
+
+// Writes each merged block's fan into its own fixed slots; unused slots stay -1.
+__global__ void emit_block_fans_kernel(
+    const int* __restrict__ lattice_ids,
+    const int64_t* __restrict__ merged_ids,
+    const uint8_t* __restrict__ keep,
+    const int* __restrict__ old_to_new,
+    int* __restrict__ fans,
+    int blocks_x,
+    int64_t n_merged,
+    int width,
+    int size) {
+    const int64_t idx = threadIdx.x + static_cast<int64_t>(blockIdx.x) * blockDim.x;
+    if (idx >= n_merged) {
+        return;
+    }
+    const int block_idx = static_cast<int>(merged_ids[idx]);
+    const LatticeBlock block{
+        lattice_ids, nullptr, width, (block_idx % blocks_x) * size, (block_idx / blocks_x) * size, size};
+    const int center = old_to_new[block.id(size / 2, size / 2)];
+    int ring[MAX_FAN_RING];
+    int n_fan = 0;
+    for (int k = 0; k < 4 * size; ++k) {
+        int u, v;
+        ring_position(k, size, u, v);
+        const int id = block.id(u, v);
+        if (keep[id] != 0) {
+            ring[n_fan++] = old_to_new[id];
+        }
+    }
+    int* out = fans + static_cast<int64_t>(idx) * 4 * size * 3;
+    for (int i = 0; i < n_fan; ++i) {
+        out[i * 3 + 0] = center;
+        out[i * 3 + 1] = ring[i];
+        out[i * 3 + 2] = ring[(i + 1) % n_fan];
+    }
 }
 
 // Rows up to this degree use transposed storage for adjacent vertex threads.
@@ -1180,33 +1442,31 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> build_grid_mesh_mean_cu(
     if (has_colors) {
         fill_color_sums = torch::zeros({total_cells, 3}, point_options);
     }
-    auto fillable_mask      = torch::zeros({total_cells}, byte_options);
-    auto horizontal_bracket = torch::empty({total_cells}, byte_options);
-    auto vertical_bracket   = torch::empty({total_cells}, byte_options);
-    mark_horizontal_brackets_kernel<<<blocks_for(height), THREADS_PER_BLOCK, 0, stream>>>(
-        counts.data_ptr<int>(),
-        z_sums.data_ptr<float>(),
-        has_colors ? color_sums.data_ptr<float>() : nullptr,
-        horizontal_bracket.data_ptr<uint8_t>(),
-        fill_z_sums.data_ptr<float>(),
-        has_colors ? fill_color_sums.data_ptr<float>() : nullptr,
-        fill_weight_sums.data_ptr<int>(),
-        width,
-        height,
-        min_points_per_cell);
+    auto fillable_mask = torch::zeros({total_cells}, byte_options);
+    const int words_x  = (width + 31) / 32;
+    const int words_y  = (height + 31) / 32;
+    auto row_bits      = torch::empty({static_cast<int64_t>(height) * words_x}, int_options);
+    auto col_bits      = torch::empty({static_cast<int64_t>(words_y) * width}, int_options);
+    auto* row_bits_ptr = reinterpret_cast<uint32_t*>(row_bits.data_ptr<int>());
+    auto* col_bits_ptr = reinterpret_cast<uint32_t*>(col_bits.data_ptr<int>());
+    occupancy_bits_kernel<<<dim3(words_x, words_y), dim3(32, 32), 0, stream>>>(
+        counts.data_ptr<int>(), row_bits_ptr, col_bits_ptr, width, height, words_x, min_points_per_cell);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    mark_vertical_brackets_kernel<<<blocks_for(width), THREADS_PER_BLOCK, 0, stream>>>(
+    const dim3 fill_threads(32, 8);
+    mark_hole_fill_kernel<<<dim3(words_x, (height + fill_threads.y - 1) / fill_threads.y), fill_threads, 0, stream>>>(
         counts.data_ptr<int>(),
         z_sums.data_ptr<float>(),
         has_colors ? color_sums.data_ptr<float>() : nullptr,
-        horizontal_bracket.data_ptr<uint8_t>(),
-        vertical_bracket.data_ptr<uint8_t>(),
+        row_bits_ptr,
+        col_bits_ptr,
         fillable_mask.data_ptr<uint8_t>(),
         fill_z_sums.data_ptr<float>(),
         has_colors ? fill_color_sums.data_ptr<float>() : nullptr,
         fill_weight_sums.data_ptr<int>(),
         width,
         height,
+        words_x,
+        words_y,
         min_points_per_cell,
         hole_fill_min_neighbors);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -1312,6 +1572,148 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> build_grid_mesh_mean_cu(
     }
 
     return {vertices, triangles, vertex_colors};
+}
+
+std::tuple<torch::Tensor, torch::Tensor> consolidate_flat_grid_mesh_cu(
+    const torch::Tensor& vertices,
+    const torch::Tensor& triangles,
+    const double cell_size) {
+    CHECK_INPUT(vertices);
+    at::cuda::CUDAGuard device_guard(vertices.device());
+    CHECK_INPUT(triangles);
+    check_same_device(vertices, triangles, "triangles");
+    TORCH_CHECK(vertices.scalar_type() == torch::kFloat32, "vertices must be float32");
+    TORCH_CHECK(vertices.dim() == 2 && vertices.size(1) == 3, "vertices must have shape (N, 3)");
+    TORCH_CHECK(triangles.scalar_type() == torch::kInt32, "triangles must be int32");
+    TORCH_CHECK(triangles.dim() == 2 && triangles.size(1) == 3, "triangles must have shape (T, 3)");
+    TORCH_CHECK(cell_size > 0.0, "cell_size must be positive");
+
+    const int64_t n_vertices  = vertices.size(0);
+    const int64_t n_triangles = triangles.size(0);
+    auto index_options        = vertices.options().dtype(torch::kInt64);
+    if (n_vertices == 0 || n_triangles == 0) {
+        return {torch::arange(n_vertices, index_options), triangles.clone()};
+    }
+
+    auto xy               = vertices.slice(1, 0, 2);
+    auto bbox_min_t       = std::get<0>(xy.min(0)).cpu();
+    auto bbox_max_t       = std::get<0>(xy.max(0)).cpu();
+    const float min_x     = bbox_min_t[0].item<float>();
+    const float min_y     = bbox_min_t[1].item<float>();
+    const auto padded_dim = [&](float extent) {
+        const int64_t last = std::llround(extent / cell_size);
+        return (last / MAX_FLAT_BLOCK + 1) * MAX_FLAT_BLOCK + 1;
+    };
+    const int64_t width64  = padded_dim(bbox_max_t[0].item<float>() - min_x);
+    const int64_t height64 = padded_dim(bbox_max_t[1].item<float>() - min_y);
+    TORCH_CHECK(width64 * height64 <= std::numeric_limits<int>::max(), "vertex lattice is too large for int32 indexing");
+    const int width        = static_cast<int>(width64);
+    const int height       = static_cast<int>(height64);
+    const int blocks4_x    = (width - 1) / 4;
+    const int blocks4      = blocks4_x * ((height - 1) / 4);
+    const int blocks2_x    = (width - 1) / 2;
+    const int blocks2      = blocks2_x * ((height - 1) / 2);
+    const double tolerance = FLAT_BLOCK_TOLERANCE * cell_size;
+
+    auto int_options    = vertices.options().dtype(torch::kInt32);
+    auto byte_options   = vertices.options().dtype(torch::kUInt8);
+    auto lattice        = torch::empty({n_vertices, 2}, int_options);
+    auto lattice_ids    = torch::full({width64 * height64}, -1, int_options);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    scatter_lattice_kernel<<<blocks_for(n_vertices), THREADS_PER_BLOCK, 0, stream>>>(
+        vertices.data_ptr<float>(),
+        lattice.data_ptr<int>(),
+        lattice_ids.data_ptr<int>(),
+        n_vertices,
+        width,
+        min_x,
+        min_y,
+        static_cast<float>(1.0 / cell_size));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    auto merged4           = torch::zeros({blocks4}, byte_options);
+    auto merged2           = torch::zeros({blocks2}, byte_options);
+    const int* ids_ptr     = lattice_ids.data_ptr<int>();
+    const float* verts_ptr = vertices.data_ptr<float>();
+    mark_flat_blocks_kernel<<<blocks_for(blocks4), THREADS_PER_BLOCK, 0, stream>>>(
+        ids_ptr, verts_ptr, nullptr, merged4.data_ptr<uint8_t>(), blocks4_x, blocks4, 0, width, 4, tolerance);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    mark_flat_blocks_kernel<<<blocks_for(blocks2), THREADS_PER_BLOCK, 0, stream>>>(
+        ids_ptr, verts_ptr, merged4.data_ptr<uint8_t>(), merged2.data_ptr<uint8_t>(), blocks2_x, blocks2, blocks4_x,
+        width, 2, tolerance);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    // Kept ring vertices depend on neighboring blocks, so re-verify until no merged block splits.
+    // Splitting only ever removes merges, so this terminates.
+    auto keep          = torch::empty({n_vertices}, byte_options);
+    auto triangle_kept = torch::empty({n_triangles}, byte_options);
+    auto split4        = torch::empty({blocks4}, byte_options);
+    auto n_split       = torch::empty({1}, int_options);
+    while (true) {
+        keep.zero_();
+        mark_kept_triangles_kernel<<<blocks_for(n_triangles), THREADS_PER_BLOCK, 0, stream>>>(
+            triangles.data_ptr<int>(), lattice.data_ptr<int>(), merged4.data_ptr<uint8_t>(),
+            merged2.data_ptr<uint8_t>(), triangle_kept.data_ptr<uint8_t>(), keep.data_ptr<uint8_t>(), n_triangles,
+            blocks4_x, blocks2_x);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        mark_block_anchors_kernel<<<blocks_for(blocks4), THREADS_PER_BLOCK, 0, stream>>>(
+            ids_ptr, merged4.data_ptr<uint8_t>(), keep.data_ptr<uint8_t>(), blocks4_x, blocks4, width, 4);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        mark_block_anchors_kernel<<<blocks_for(blocks2), THREADS_PER_BLOCK, 0, stream>>>(
+            ids_ptr, merged2.data_ptr<uint8_t>(), keep.data_ptr<uint8_t>(), blocks2_x, blocks2, width, 2);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        n_split.zero_();
+        split4.zero_();
+        verify_flat_blocks_kernel<<<blocks_for(blocks4), THREADS_PER_BLOCK, 0, stream>>>(
+            ids_ptr, verts_ptr, keep.data_ptr<uint8_t>(), merged4.data_ptr<uint8_t>(), split4.data_ptr<uint8_t>(),
+            n_split.data_ptr<int>(),
+            blocks4_x, blocks4, width, 4, tolerance);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        mark_split_subblocks_kernel<<<blocks_for(blocks2), THREADS_PER_BLOCK, 0, stream>>>(
+            ids_ptr, verts_ptr, split4.data_ptr<uint8_t>(), merged2.data_ptr<uint8_t>(), blocks2_x, blocks2, blocks4_x,
+            width, 2, tolerance);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        verify_flat_blocks_kernel<<<blocks_for(blocks2), THREADS_PER_BLOCK, 0, stream>>>(
+            ids_ptr, verts_ptr, keep.data_ptr<uint8_t>(), merged2.data_ptr<uint8_t>(), nullptr, n_split.data_ptr<int>(),
+            blocks2_x, blocks2, width, 2, tolerance);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        if (n_split.item<int>() == 0) {
+            break;
+        }
+    }
+
+    auto keep_ids        = torch::nonzero(keep).flatten().contiguous();
+    const int64_t n_kept = keep_ids.size(0);
+    auto old_to_new      = torch::full({n_vertices}, -1, int_options);
+    build_old_to_new_kernel<<<blocks_for(n_kept), THREADS_PER_BLOCK, 0, stream>>>(
+        keep_ids.data_ptr<int64_t>(), old_to_new.data_ptr<int>(), n_kept);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    auto emit_fans = [&](const torch::Tensor& merged, int blocks_x, int size) {
+        auto merged_ids        = torch::nonzero(merged).flatten().contiguous();
+        const int64_t n_merged = merged_ids.size(0);
+        auto fans              = torch::full({n_merged * 4 * size, 3}, -1, int_options);
+        if (n_merged > 0) {
+            emit_block_fans_kernel<<<blocks_for(n_merged), THREADS_PER_BLOCK, 0, stream>>>(
+                ids_ptr, merged_ids.data_ptr<int64_t>(), keep.data_ptr<uint8_t>(), old_to_new.data_ptr<int>(),
+                fans.data_ptr<int>(), blocks_x, n_merged, width, size);
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+        }
+        return fans;
+    };
+    auto fans4 = emit_fans(merged4, blocks4_x, 4);
+    auto fans2 = emit_fans(merged2, blocks2_x, 2);
+
+    auto kept_triangles          = triangles.index_select(0, torch::nonzero(triangle_kept).flatten()).contiguous();
+    const int64_t n_kept_indices = kept_triangles.numel();
+    if (n_kept_indices > 0) {
+        remap_triangles_kernel<<<blocks_for(n_kept_indices), THREADS_PER_BLOCK, 0, stream>>>(
+            old_to_new.data_ptr<int>(), kept_triangles.data_ptr<int>(), n_kept_indices);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+    auto fan_triangles = torch::cat({fans4, fans2}, 0);
+    fan_triangles      = fan_triangles.index_select(0, torch::nonzero(fan_triangles.select(1, 0) >= 0).flatten());
+    return {keep_ids, torch::cat({kept_triangles, fan_triangles}, 0)};
 }
 
 template <typename Index>

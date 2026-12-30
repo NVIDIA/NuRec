@@ -8,8 +8,8 @@ load("//bazel/pytest:defs.bzl", "pytest_test")
 package(default_visibility = ["//skills/nurec-onboard:__subpackages__"])
 
 # Shared YAML-schema and workflow-summary validators consumed by workflow
-# SKILLs (`nurec-onboard/steps/build-ncore-converter`, `nurec-onboard/steps/validate-ncore-data`,
-# `nurec-onboard`, `nurec-onboard/steps/run-nurec`) and exercised by the
+# SKILLs (`build-ncore-converter`, `validate-ncore-data`,
+# `nurec-onboard`, `run-nurec`) and exercised by the
 # `*_test.py` unit tests below. Modules import as packages rooted at
 # `skills/nurec-onboard` (`from validators._validation_base import ...`).
 py_library(
@@ -23,7 +23,7 @@ py_library(
         "run_nurec_validator.py",
         "validate_ncore_data_validator.py",
     ],
-    data = ["//skills/nurec-onboard:nurec-onboard/SKILL.md"],
+    data = ["//skills/nurec-onboard:skills/nurec-onboard/SKILL.md"],
     imports = [".."],
     deps = [
         "//skills/nurec-onboard/lib:parse_input",
@@ -96,9 +96,9 @@ py_library(
         data = [
             "//skills/nurec-onboard:examples/input-pandaset.yaml",
             "//skills/nurec-onboard:examples/input-waymo.yaml",
-            "//skills/nurec-onboard:nurec-onboard/steps/audit-dataset/input-skeleton.yaml",
-            "//skills/nurec-onboard:nurec-onboard/steps/run-nurec/SKILL.md",
-            "//skills/nurec-onboard:nurec-onboard/steps/run-nurec/config-skeleton.yaml",
+            "//skills/nurec-onboard:run_nurec_config_assets",
+            "//skills/nurec-onboard:skills/audit-dataset/assets/input-skeleton.yaml",
+            "//skills/nurec-onboard:skills/run-nurec/SKILL.md",
         ],
         deps = [
             ":validator_test_helpers",

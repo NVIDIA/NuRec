@@ -43,7 +43,7 @@ cc_binary(
     linkshared = True,
     deps = [
         ":render_pack_cuda",
-        "@numpyeigen_pybind11//:pybind11",
+        "@pybind11",
         "@rules_cuda//cuda:runtime",
         "@rules_python//python/cc:current_py_cc_headers",
     ],

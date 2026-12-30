@@ -5,13 +5,10 @@
 
 Reusable helpers for the converter, grouped by sensor family:
 
-* **Sequence helpers** — :func:`sanitize_sequence_id` converts dotted source
-  identifiers into names compatible with NuRec auxiliary-data discovery and
-  rejects characters that are unsafe in store filenames and paths.
-  :func:`cuboid_track_sample_timestamps` selects the observation timestamps
-  to store for one cuboid track clipped to the stored sensor coverage, and
-  :func:`check_cuboid_track_timestamps` rejects a track whose stored
-  timestamps differ from that selection.
+* **Sequence helpers** — :func:`cuboid_track_sample_timestamps` selects the
+  observation timestamps to store for one cuboid track clipped to the stored
+  sensor coverage, and :func:`check_cuboid_track_timestamps` rejects a track
+  whose stored timestamps differ from that selection.
 
 * **LiDAR helpers** — :func:`bin_per_ray_to_columns` and
   :func:`build_lidar_model_from_per_frame_azimuth` build a
@@ -70,11 +67,8 @@ from ncore.data import (
     OpenCVPinholeCameraModelParameters,
     ShutterType,
 )
-from ncore.impl.common.transformations import (  # internal API; no public equivalent yet
-    PoseInterpolator,
-    se3_inverse,
-)
-from ncore.sensors import CameraModel
+from ncore.geometry import PoseInterpolator, se3_inverse
+from ncore.sensors import camera_model_from_parameters
 
 
 _log = logging.getLogger(__name__)
@@ -100,38 +94,6 @@ produce large image-point errors.
 # ---------------------------------------------------------------------------
 # Sequence helpers
 # ---------------------------------------------------------------------------
-
-
-def sanitize_sequence_id(name: str) -> str:
-    """Convert a source sequence name into a NuRec-safe sequence ID.
-
-    NuRec finds a sequence's auxiliary stores by truncating the data shard
-    filename at its first ``"."``, so a dotted sequence ID matches nothing and
-    the reconstruction silently runs without auxiliary data, so dots become
-    ``"-"``.  Path separators and whitespace do not break that match, but the
-    id also names the output directory and the store files, so they are
-    rejected rather than silently rewritten.
-
-    The mapping is not injective: ``"a.b"`` and ``"a-b"`` both yield
-    ``"a-b"``.  Since the sequence ID also names the output directory and the
-    auxiliary store prefix, callers converting a set of sequences should check
-    the sanitized IDs for duplicates before writing, or one conversion
-    overwrites another.
-
-    Args:
-        name: Source sequence name.
-
-    Returns:
-        The sequence ID with dots replaced by ``"-"``.
-
-    Raises:
-        ValueError: If ``name`` contains whitespace or a path separator.
-    """
-    invalid_characters = sorted({char for char in name if char == "/" or char.isspace()})
-    if invalid_characters:
-        formatted = ", ".join(repr(char) for char in invalid_characters)
-        raise ValueError(f"sequence name contains unsafe character(s): {formatted}")
-    return name.replace(".", "-")
 
 
 def cuboid_track_sample_timestamps(
@@ -315,12 +277,12 @@ def _order_preserving_unique(
 
 
 def _relative_angle_rad(ref: float, angle: np.ndarray, direction: Literal["cw", "ccw"]) -> np.ndarray:
-    """Mirror of :func:`ncore.impl.data.util.relative_angle` (radians only).
+    """Return the relative angle in radians, matching NCore's internal ``relative_angle`` helper.
 
-    Returns the relative angle from ``ref`` to each value in ``angle``
-    along ``direction``, projected to ``[0, 2*pi)``.  Used to validate
-    the same monotonicity invariant NCore enforces on
-    ``column_azimuths_rad``.
+    NCore keeps that helper private, so this local copy computes the
+    relative angle from ``ref`` to each value in ``angle`` along
+    ``direction``, projected to ``[0, 2*pi)``.  Used to validate the same
+    monotonicity invariant NCore enforces on ``column_azimuths_rad``.
     """
     two_pi = 2.0 * np.pi
     ref_w = ref % two_pi
@@ -822,7 +784,7 @@ def verify_camera_model_projection(
     if not np.isfinite(tol_px) or tol_px < 0.0:
         raise ValueError(f"tol_px must be finite and non-negative; got {tol_px}.")
 
-    model = CameraModel.from_parameters(params, device="cpu")
+    model = camera_model_from_parameters(params, device="cpu")
     projected = model.camera_rays_to_image_points(rays)
     actual = projected.image_points.detach().cpu().numpy().astype(np.float64)
     valid = projected.valid_flag.detach().cpu().numpy().astype(bool)
@@ -892,8 +854,8 @@ def build_pinhole_model_from_opencv_K_D(
     * ``focal_length``      = ``[K[0,0], K[1,1]]``           shape ``(2,)`` float32
     * ``principal_point``   = ``[K[0,2], K[1,2]]``           shape ``(2,)`` float32
 
-    See ``ncore/impl/data/types.py::OpenCVPinholeCameraModelParameters`` for
-    field definitions and shape/dtype assertions.
+    See ``ncore.data.OpenCVPinholeCameraModelParameters`` for field
+    definitions and the shape/dtype checks that raise ``ValueError``.
 
     Args:
         K: 3×3 camera matrix ``[[fx, 0, cx], [0, fy, cy], [0, 0, 1]]``.

@@ -156,6 +156,47 @@ class TestGetRenderedVisibilityMask:
         assert torch.equal(out, torch.ones(5, device=DEVICE, dtype=DTYPE))
         assert "visibility shape mismatch" in caplog.text
 
+    def test_view_counts_only_replace_the_camera_regularizer_mask(self):
+        camera = _rendered(visibility=torch.tensor([1.0, 1.0, 0.0]))
+        camera.visibility_count = torch.tensor([3.0, 1.0, 0.0])
+        result = _results(rendered_cam=camera)
+        counts = _call(result, element_count=3, visibility_filter=True, view_counts=True)
+        union = _call(result, element_count=3, visibility_filter=True)
+        torch.testing.assert_close(counts, torch.tensor([3.0, 1.0, 0.0]))
+        torch.testing.assert_close(union, torch.tensor([1.0, 1.0, 0.0]))
+
+    def test_view_counts_with_lidar_keep_camera_counts_and_lidar_only_gaussians(self):
+        camera = _rendered(visibility=torch.tensor([1.0, 1.0, 0.0, 0.0]))
+        camera.visibility_count = torch.tensor([3.0, 1.0, 0.0, 0.0])
+        lidar = _rendered(visibility=torch.tensor([1.0, 0.0, 1.0, 0.0]))
+        result = _results(rendered_cam=camera, rendered_lidar=lidar)
+        counts = _call(result, element_count=4, visibility_filter=True, view_counts=True)
+        union = _call(result, element_count=4, visibility_filter=True)
+        # Camera counts stay per view, a Gaussian that only lidar sees has weight 1, the binary union is unchanged.
+        torch.testing.assert_close(counts, torch.tensor([3.0, 1.0, 1.0, 0.0]))
+        torch.testing.assert_close(union, torch.tensor([1.0, 1.0, 1.0, 0.0]))
+
+    def test_occlusion_aware_regularizers_keep_the_accumulated_weight_union(self):
+        camera = _rendered(
+            visibility=torch.ones(3),
+            cumulated_weights=torch.tensor([0.0, 0.4, 0.8]),
+        )
+        camera.visibility_count = torch.tensor([3.0, 2.0, 1.0])
+        out = _call(
+            _results(rendered_cam=camera),
+            element_count=3,
+            visibility_filter=True,
+            occlusion_aware=True,
+            view_counts=True,
+        )
+        torch.testing.assert_close(out, torch.tensor([0.0, 1.0, 1.0]))
+
+    def test_counts_require_the_same_gaussian_rows_as_the_parameters(self):
+        camera = _rendered(visibility=torch.ones(3))
+        camera.visibility_count = torch.ones(2)
+        with pytest.raises(AssertionError, match="must match the Gaussian parameter rows"):
+            _call(_results(rendered_cam=camera), element_count=3, visibility_filter=True, view_counts=True)
+
 
 class TestMcmcCountersUseFrustumVisibility:
     """MCMC invisible-steps counting must ignore active-tile-mask narrowing: a gaussian
@@ -172,7 +213,7 @@ class TestMcmcCountersUseFrustumVisibility:
         model = object.__new__(GaussiansComposite)
         torch.nn.Module.__init__(model)
         model.gaussians_strategy = SimpleNamespace(  # type: ignore[assignment]
-            update_visibility_counters=lambda **kwargs: calls.append(kwargs)
+            mark_visible=lambda **kwargs: calls.append(kwargs)
         )
         model.gaussians_nodes = {}  # type: ignore[assignment]
         return model

@@ -28,8 +28,8 @@ class LauncherTestBase(unittest.TestCase):
         """Create isolated agent homes, inputs, and fake executables."""
         self.temp_dir = tempfile.TemporaryDirectory()
         self.root = Path(self.temp_dir.name)
-        self.nre_root = self.root / "nre"
-        self.nurec_onboard_dir = self.nre_root / "skills" / "nurec-onboard"
+        self.nurec_root = self.root / "nurec"
+        self.nurec_onboard_dir = self.nurec_root / "skills" / "nurec-onboard"
         self.home = self.root / "home"
         self.fake_bin = self.root / "bin"
         self.data = self.root / "data"
@@ -42,19 +42,20 @@ class LauncherTestBase(unittest.TestCase):
             self.workdir,
         ):
             path.mkdir(parents=True)
-        (self.nre_root / "MODULE.bazel").write_text('module(name = "nre")\n')
-        (self.nre_root / "run.py").touch()
-        (self.nre_root / ".bazelversion").write_text("8.3.1")
-        (self.nre_root / "configs").mkdir()
-        self.software_guide = self.nre_root / "docs/fern/versions/26.10/pages/basics/software.mdx"
-        self.software_guide.parent.mkdir(parents=True)
-        self.software_guide.write_text("ghcr.io/nvidia/nurec/nurec_dev_deps:test-release")
+        (self.nurec_root / "MODULE.bazel").write_text('module(name = "nurec")\n')
+        (self.nurec_root / "run.py").touch()
+        (self.nurec_root / ".bazelversion").write_text("8.3.1")
+        (self.nurec_root / "configs").mkdir()
+        self.version_file = self.nurec_root / "bazel/version/VERSION_FILE"
+        self.version_file.parent.mkdir(parents=True)
+        self.version_file.write_text("VERSION_MAJOR=90\nVERSION_MINOR=1\n")
+        self.release_image = "ghcr.io/nvidia/nurec/nurec_dev_deps:90.01"
 
         for name in (
             "run.sh",
             "defaults.yaml",
             "lib",
-            "nurec-onboard",
+            "skills",
             ".claude",
             ".codex",
         ):

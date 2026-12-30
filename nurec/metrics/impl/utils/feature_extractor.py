@@ -9,7 +9,7 @@ import logging
 
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Any, Optional, Union
+from typing import Any, Optional, Union, cast
 
 import numpy as np
 import torch
@@ -17,6 +17,8 @@ import torch.nn.functional as F
 
 from PIL import Image
 from torch._prims_common import DeviceLikeType
+
+from nurec.utils.checkpoint_transfer import stage_checkpoint_module
 
 
 class BaseFeatureExtractor(ABC):
@@ -120,7 +122,7 @@ class SegformerFeatureExtractor(BaseFeatureExtractor):
         self.processor = transformers.SegformerImageProcessor.from_pretrained(pretrained_path, cache_dir=cache_dir)
         self.model = transformers.SegformerForSemanticSegmentation.from_pretrained(pretrained_path, cache_dir=cache_dir)
 
-        self.model = self.model.to(self.device)
+        stage_checkpoint_module(cast(torch.nn.Module, self.model), self.device)
         self.model.eval()
 
         # Create adaptive pooling for global features
@@ -173,10 +175,10 @@ class SegformerFeatureExtractor(BaseFeatureExtractor):
             inputs = self.processor(images=pil_images, return_tensors="pt")
 
             # Move tensors to device
-            inputs = {k: v.to(self.device) if hasattr(v, "to") else v for k, v in inputs.items()}
+            device_inputs = {k: v.to(self.device) if hasattr(v, "to") else v for k, v in inputs.items()}
 
             # Get model outputs with hidden states
-            outputs = self.model(**inputs, output_hidden_states=True)
+            outputs = self.model(**device_inputs, output_hidden_states=True)
 
             # Extract features from the last encoder layer
             encoder_features = outputs.hidden_states[-1]
@@ -304,7 +306,7 @@ class DINOv2FeatureExtractor(BaseFeatureExtractor):
         else:
             logging.info("DINOv2 processor configured: shortest_edge=%d", self._target_size)
 
-        self.model = self.model.to(self.device)
+        self.model = stage_checkpoint_module(self.model, self.device)
         self.model.eval()
 
     @property

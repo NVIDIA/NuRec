@@ -28,5 +28,6 @@ exports_files(
         "sam2",
         "torch",
         "transformer_engine",
+        "usd-core",
     ]
 ]
